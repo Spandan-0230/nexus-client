@@ -26,7 +26,7 @@ export function WindowTitleBar() {
         <div className="brand-badge" aria-hidden="true">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
             <path
-              d="M5 18V6L12 13L19 6V18"
+              d="M6 18V6L18 18V6"
               stroke="currentColor"
               strokeWidth="2.4"
               strokeLinecap="round"
@@ -41,11 +41,6 @@ export function WindowTitleBar() {
       </div>
 
       <div className="titlebar-right">
-        <div className="status-pill">
-          <span className="status-dot" />
-          <span>ORBIT · READY</span>
-        </div>
-
         <div className="window-controls">
           <button
             type="button"

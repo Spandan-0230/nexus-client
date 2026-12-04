@@ -1,5 +1,4 @@
 import { useState, type MouseEvent } from "react";
-import { FloatingBackground } from "./components/FloatingBackground";
 import { LoginCard } from "./components/LoginCard";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 
@@ -24,7 +23,6 @@ export default function App() {
       onMouseMove={handlePointerMove}
       onMouseLeave={handlePointerLeave}
     >
-      <FloatingBackground offsetX={pointerOffset.x} offsetY={pointerOffset.y} />
       <WindowTitleBar />
 
       <main className="auth-stage">

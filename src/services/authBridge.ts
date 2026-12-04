@@ -41,7 +41,7 @@ export async function loginWithCredentials(
     });
   }
   if (!identifier.trim()) {
-    throw new Error("Enter your email or phone number to continue.");
+    throw new Error("Enter your email to continue.");
   }
   if (password.length < 6) {
     throw new Error("Password must be at least 6 characters.");
@@ -67,7 +67,7 @@ export async function registerAccount(
     });
   }
   if (!identifier.trim()) {
-    throw new Error("Enter an email or phone number.");
+    throw new Error("Enter an email address.");
   }
   if (username.trim().length < 2) {
     throw new Error("Choose a handle of at least 2 characters.");
@@ -102,7 +102,7 @@ export async function requestPasswordReset(identifier: string): Promise<string> 
     return invoke<string>("request_password_reset", { identifier });
   }
   if (!identifier.trim()) {
-    throw new Error("Enter your email or phone number first.");
+    throw new Error("Enter your email address first.");
   }
   return `Recovery instructions queued for ${identifier.trim()}.`;
 }

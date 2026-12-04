@@ -21,7 +21,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
@@ -77,7 +77,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
         <div className="card-floating-pill">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path
-              d="M5 18V6L12 13L19 6V18"
+              d="M6 18V6L18 18V6"
               stroke="currentColor"
               strokeWidth="2.6"
               strokeLinecap="round"
@@ -110,15 +110,15 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
             <form className="auth-form" onSubmit={handleSubmit}>
               <div className="field-group">
                 <label className="field-label" htmlFor="auth-identifier">
-                  Email or Phone Number
+                  Email
                   <span className="field-required">*</span>
                 </label>
                 <div className="input-shell">
                   <input
                     id="auth-identifier"
                     className="input-control"
-                    type="text"
-                    autoComplete="username"
+                    type="email"
+                    autoComplete="email"
                     placeholder="name@domain.com"
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
@@ -237,8 +237,23 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                   className="oauth-btn"
                   onClick={() => void handleOAuth("google")}
                 >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z" />
+                  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                    />
                   </svg>
                   <span>Google</span>
                 </button>

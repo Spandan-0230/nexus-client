@@ -44,7 +44,7 @@ fn login_with_credentials(
 ) -> Result<AuthResponse, String> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() {
-        return Err("Enter your email or phone number to continue.".into());
+        return Err("Enter your email to continue.".into());
     }
     if password.len() < 6 {
         return Err("Password must be at least 6 characters.".into());
@@ -74,7 +74,7 @@ fn register_account(
     let trimmed_id = identifier.trim();
     let trimmed_user = username.trim();
     if trimmed_id.is_empty() {
-        return Err("Enter an email or phone number.".into());
+        return Err("Enter an email address.".into());
     }
     if trimmed_user.len() < 2 {
         return Err("Choose a handle of at least 2 characters.".into());
@@ -113,7 +113,7 @@ fn begin_oauth_login(provider: String) -> Result<AuthResponse, String> {
 fn request_password_reset(identifier: String) -> Result<String, String> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() {
-        return Err("Enter your email or phone number first.".into());
+        return Err("Enter your email address first.".into());
     }
     Ok(format!("Recovery instructions queued for {trimmed}."))
 }
