@@ -1,0 +1,26 @@
+{
+  "auth": {
+    "providers": {
+      "emailPassword": true,
+      "googleSignIn": {
+        "oAuthBrandDisplayName": "Nexus Client",
+        "supportEmail": "spandanbole777@gmail.com",
+        "authorizedRedirectUris": [
+          "https://studio-9065238273-1cb46.firebaseapp.com/__/auth/handler",
+          "http://localhost:1420"
+        ]
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "hosting": {
+    "public": "hosting",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ]
+  }
+}

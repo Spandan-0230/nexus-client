@@ -7,6 +7,12 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
+# Firebase & Env
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+.env*
+
 # Logs & OS
 *.log
 .DS_Store

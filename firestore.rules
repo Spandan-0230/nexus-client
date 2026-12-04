@@ -1,0 +1,191 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {uid} (must match authenticated Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable on update, must equal {uid} and request.auth.uid)
+    //   - email: string (required, 3..254 chars)
+    //   - username: string (required, matches ^[a-zA-Z0-9_]{3,20}$)
+    //   - usernameLower: string (required, matches ^[a-z0-9_]{3,20}$ and equals username.lower())
+    //   - providers: list<string> (required, 1..5 items, each item 1..64 chars)
+    //   - setupComplete: bool (required)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Collection: usernames
+    // Document ID: {usernameLower} (matches ^[a-z0-9_]{3,20}$)
+    // Fields:
+    //   - uid: string (required, immutable — updates disabled, must equal request.auth.uid)
+    //   - createdAt: timestamp (required, immutable — updates disabled)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if authenticated user owns the document path
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if authenticated user owns the existing document via its uid field
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate each auth provider string entry (prevents non-string elements and payload bloat)
+    function isValidProviderItem(provider) {
+      return provider is string &&
+             provider.size() >= 1 &&
+             provider.size() <= 64;
+    }
+
+    // Validate providers list: 1..5 bounded strings
+    function isValidProviders(providers) {
+      return providers is list &&
+             providers.size() >= 1 &&
+             providers.size() <= 5 &&
+             isValidProviderItem(providers[0]) &&
+             (providers.size() < 2 || isValidProviderItem(providers[1])) &&
+             (providers.size() < 3 || isValidProviderItem(providers[2])) &&
+             (providers.size() < 4 || isValidProviderItem(providers[3])) &&
+             (providers.size() < 5 || isValidProviderItem(providers[4]));
+    }
+
+    // Verify atomic username ownership after the write/batch completes
+    function hasUsernameOwnership(usernameLower) {
+      return getAfter(/databases/$(database)/documents/usernames/$(usernameLower)).data.uid == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      let allowedFields = [
+        'uid',
+        'email',
+        'username',
+        'usernameLower',
+        'providers',
+        'setupComplete',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.uid is string &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.email is string &&
+             data.email.size() >= 3 &&
+             data.email.size() <= 254 &&
+             data.username is string &&
+             data.username.matches('^[a-zA-Z0-9_]{3,20}$') &&
+             data.usernameLower is string &&
+             data.usernameLower.matches('^[a-z0-9_]{3,20}$') &&
+             data.usernameLower == data.username.lower() &&
+             isValidProviders(data.providers) &&
+             data.setupComplete is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameIndex(data) {
+      let requiredFields = ['uid', 'createdAt'];
+      return hasOnlyAllowedFields(requiredFields) &&
+             hasRequiredFields(requiredFields) &&
+             data.uid is string &&
+             data.uid == request.auth.uid &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Strictly private per-user profile documents
+    match /users/{uid} {
+      allow get: if isOwner(uid);
+      allow list: if false;
+
+      allow create: if isOwner(uid) &&
+                      uidUnchanged() &&
+                      isValidUser(request.resource.data, uid) &&
+                      hasUsernameOwnership(request.resource.data.usernameLower);
+
+      allow update: if isOwner(uid) &&
+                      uidNotModified() &&
+                      areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                      request.resource.data.createdAt == resource.data.createdAt &&
+                      isValidUser(request.resource.data, uid) &&
+                      hasUsernameOwnership(request.resource.data.usernameLower);
+
+      allow delete: if false;
+    }
+
+    // Global username uniqueness reservation index
+    // Public `get` explicitly supports pre-auth availability checks without exposing PII
+    // (only opaque uid and createdAt are stored); `list` is disabled to prevent scraping.
+    match /usernames/{usernameLower} {
+      allow get: if true;
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+                      !exists(/databases/$(database)/documents/usernames/$(usernameLower)) &&
+                      usernameLower.matches('^[a-z0-9_]{3,20}$') &&
+                      uidUnchanged() &&
+                      isValidUsernameIndex(request.resource.data);
+
+      allow update: if false;
+      allow delete: if isDocOwner();
+    }
+
+    // Default deny all other collections, subcollections, and documents
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
