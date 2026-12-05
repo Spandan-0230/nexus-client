@@ -393,9 +393,37 @@ export async function completeGoogleSetup(
   }
 }
 
+const AUTH_API_URL = (import.meta.env.VITE_AUTH_API_URL || "").replace(/\/$/, "");
+
 export async function sendPasswordReset(emailInput: string): Promise<string> {
   const email = emailInput.trim();
   if (!email) throw new Error("Enter your email address first.");
+
+  if (AUTH_API_URL) {
+    try {
+      const response = await fetch(`${AUTH_API_URL}/api/auth/password-reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (response.ok && payload.ok) {
+        return payload.message || `Password reset email sent to ${email}.`;
+      }
+      if (response.status >= 400 && response.status < 500 && payload.error) {
+        throw new Error(payload.error);
+      }
+    } catch (networkErr) {
+      if (networkErr instanceof Error && !(networkErr instanceof TypeError)) {
+        throw networkErr;
+      }
+    }
+  }
+
   try {
     await sendPasswordResetEmail(auth, email, {
       url: `https://${firebaseConfig.authDomain}/auth-action.html`,

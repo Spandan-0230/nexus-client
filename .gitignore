@@ -12,6 +12,8 @@ src-tauri/gen/
 firebase-debug.log*
 firestore-debug.log*
 .env*
+*firebase-adminsdk*.json
+service-account*.json
 
 # Logs & OS
 *.log
