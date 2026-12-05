@@ -49,33 +49,6 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    if (!oauthWaiting) return;
-
-    let graceTimer: number | undefined;
-    const handleWindowFocus = () => {
-      window.clearTimeout(graceTimer);
-      graceTimer = window.setTimeout(() => {
-        void cancelBrowserOAuth();
-        setOauthWaiting(null);
-        setSubmitting(false);
-        setFeedback({ kind: "info", text: "Browser sign-in cancelled." });
-      }, 1200);
-    };
-
-    const handleWindowBlur = () => {
-      window.clearTimeout(graceTimer);
-    };
-
-    window.addEventListener("focus", handleWindowFocus);
-    window.addEventListener("blur", handleWindowBlur);
-    return () => {
-      window.clearTimeout(graceTimer);
-      window.removeEventListener("focus", handleWindowFocus);
-      window.removeEventListener("blur", handleWindowBlur);
-    };
-  }, [oauthWaiting]);
-
-  useEffect(() => {
     const unsubscribe = subscribeToAuthState((state) => {
       if (!state) {
         setActiveProfile(null);

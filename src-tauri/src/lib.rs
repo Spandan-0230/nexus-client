@@ -73,6 +73,44 @@ const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
 </html>
 "##;
 
+const CALLBACK_CANCEL_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Nexus — Cancelled</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #000000;
+      color: #f7f7f8;
+      font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      padding: 24px;
+    }
+    .card {
+      max-width: 380px;
+      background: #0b0b0d;
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 26px 12px 26px 12px;
+      padding: 28px 26px;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0; font-size: 13.5px; color: #a0a0a5; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign-in cancelled</h1>
+    <p>You can close this tab and return to the Nexus app.</p>
+  </div>
+  <script>window.setTimeout(() => window.close(), 400);</script>
+</body>
+</html>
+"##;
+
 #[cfg(target_os = "windows")]
 fn open_system_browser(url: &str) -> Result<(), String> {
     Command::new("rundll32")
@@ -242,6 +280,9 @@ async fn start_oauth_browser_auth(
                             let tokens = parse_callback_query(&path);
                             send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_SUCCESS_HTML);
                             return Ok(tokens);
+                        } else if method == "GET" && path.starts_with("/cancel") {
+                            send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_CANCEL_HTML);
+                            return Err("Sign-in was cancelled.".into());
                         } else {
                             send_http_response(&mut stream, "404 Not Found", "text/plain", "Not Found");
                         }

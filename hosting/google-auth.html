@@ -56,6 +56,16 @@
     }
     .btn:hover:not(:disabled) { background: #f2f2f3; transform: translateY(-1px); }
     .btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .cancel {
+      margin-top: 10px;
+      background: transparent;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #a0a0a5;
+    }
+    .cancel:hover:not(:disabled) {
+      background: #151517;
+      color: #ffffff;
+    }
     .status {
       margin-top: 16px;
       font-size: 12.5px;
@@ -72,11 +82,12 @@
         <path d="M6 18V6L18 18V6" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </div>
-    <h1 id="title">Nexus Sign-In</h1>
-    <p id="desc">Redirecting to authentication...</p>
-    <button id="retryBtn" class="btn" type="button" style="display: none;">
-      <span id="retryLabel">Continue</span>
+    <h1 id="title">Continue to Nexus</h1>
+    <p id="desc">Sign in with your account in the browser to return securely to the Nexus desktop app.</p>
+    <button id="continueBtn" class="btn" type="button">
+      <span id="continueLabel">Continue</span>
     </button>
+    <button id="cancelBtn" class="btn cancel" type="button">Cancel</button>
     <div id="status" class="status"></div>
   </div>
 
@@ -86,47 +97,31 @@
       getAuth,
       GithubAuthProvider,
       GoogleAuthProvider,
-      getRedirectResult,
-      signInWithRedirect
+      signInWithPopup
     } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
 
     const params = new URLSearchParams(window.location.search);
-    const portFromUrl = params.get("port");
-    if (portFromUrl) {
-      sessionStorage.setItem("nexus_oauth_port", portFromUrl);
-    }
-    const callbackPort = portFromUrl || sessionStorage.getItem("nexus_oauth_port");
-
-    const providerFromUrl = params.get("provider");
-    if (providerFromUrl) {
-      sessionStorage.setItem("nexus_oauth_provider", providerFromUrl);
-    }
-    const providerKey = (providerFromUrl || sessionStorage.getItem("nexus_oauth_provider") || "google").toLowerCase();
+    const callbackPort = params.get("port");
+    const providerKey = (params.get("provider") || "google").toLowerCase();
     const providerLabel = providerKey === "github" ? "GitHub" : "Google";
 
     const firebaseConfig = {
-      apiKey: "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
+      apiKey: params.get("apiKey") || "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
       authDomain: "studio-9065238273-1cb46.firebaseapp.com",
       projectId: "studio-9065238273-1cb46",
       appId: "1:802314776330:web:57a919b4dce9cb8e3914f3"
     };
 
-    if (params.get("apiKey")) {
-      firebaseConfig.apiKey = params.get("apiKey");
-      sessionStorage.setItem("nexus_api_key", firebaseConfig.apiKey);
-    } else if (sessionStorage.getItem("nexus_api_key")) {
-      firebaseConfig.apiKey = sessionStorage.getItem("nexus_api_key");
-    }
-
     const titleEl = document.getElementById("title");
     const descEl = document.getElementById("desc");
     const statusEl = document.getElementById("status");
-    const retryBtn = document.getElementById("retryBtn");
-    const retryLabel = document.getElementById("retryLabel");
+    const continueBtn = document.getElementById("continueBtn");
+    const continueLabel = document.getElementById("continueLabel");
+    const cancelBtn = document.getElementById("cancelBtn");
 
     titleEl.textContent = `Nexus ${providerLabel} Sign-In`;
-    descEl.textContent = `Redirecting to ${providerLabel} authentication...`;
-    retryLabel.textContent = `Continue with ${providerLabel}`;
+    descEl.textContent = `Sign in with your ${providerLabel} account in the browser to return securely to Nexus.`;
+    continueLabel.textContent = `Continue with ${providerLabel}`;
 
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
@@ -142,49 +137,45 @@
       return gg;
     }
 
-    async function runAuth() {
-      try {
-        const result = await getRedirectResult(auth);
-        if (result) {
-          const credential =
-            providerKey === "github"
-              ? GithubAuthProvider.credentialFromResult(result)
-              : GoogleAuthProvider.credentialFromResult(result);
-          const idToken = credential?.idToken || "";
-          const accessToken = credential?.accessToken || "";
-          if (!callbackPort) {
-            descEl.textContent = "Signed in, but no desktop callback port was found. Please return to Nexus and retry.";
-            return;
-          }
-          descEl.textContent = `${providerLabel} verified! Returning to Nexus Desktop...`;
-          sessionStorage.removeItem("nexus_oauth_port");
-          sessionStorage.removeItem("nexus_oauth_provider");
-          const target = `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback?idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}`;
-          window.location.replace(target);
-          return;
-        }
-
-        if (portFromUrl) {
-          await signInWithRedirect(auth, createProvider());
-          return;
-        }
-
-        descEl.textContent = `Click below to continue signing in with ${providerLabel}.`;
-        retryBtn.style.display = "inline-flex";
-      } catch (err) {
-        descEl.textContent = `${providerLabel} sign-in could not complete automatically.`;
+    continueBtn.addEventListener("click", async () => {
+      if (!callbackPort) {
         statusEl.className = "status err";
-        statusEl.textContent = err?.message || "Authentication error";
-        retryBtn.style.display = "inline-flex";
+        statusEl.textContent = "Missing callback port. Reopen sign-in from Nexus.";
+        return;
       }
-    }
 
-    retryBtn.addEventListener("click", () => {
-      retryBtn.disabled = true;
-      signInWithRedirect(auth, createProvider());
+      continueBtn.disabled = true;
+      statusEl.className = "status";
+      statusEl.textContent = `Opening ${providerLabel} sign-in...`;
+
+      try {
+        const result = await signInWithPopup(auth, createProvider());
+        const credential =
+          providerKey === "github"
+            ? GithubAuthProvider.credentialFromResult(result)
+            : GoogleAuthProvider.credentialFromResult(result);
+        const idToken = credential?.idToken || "";
+        const accessToken = credential?.accessToken || "";
+
+        descEl.textContent = `${providerLabel} verified! Returning to Nexus Desktop...`;
+        const target = `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback?idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}`;
+        window.location.replace(target);
+      } catch (err) {
+        continueBtn.disabled = false;
+        statusEl.className = "status err";
+        statusEl.textContent = err?.message || `${providerLabel} sign-in failed. Try again.`;
+      }
     });
 
-    void runAuth();
+    cancelBtn.addEventListener("click", () => {
+      if (!callbackPort) {
+        window.close();
+        return;
+      }
+      continueBtn.disabled = true;
+      cancelBtn.disabled = true;
+      window.location.replace(`http://127.0.0.1:${encodeURIComponent(callbackPort)}/cancel`);
+    });
   </script>
 </body>
 </html>
