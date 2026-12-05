@@ -4,7 +4,7 @@ import { Minus, Square, X } from "lucide-react";
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-export function WindowTitleBar() {
+export function WindowControls() {
   const handleMinimize = async () => {
     if (!isTauriRuntime()) return;
     await getCurrentWindow().minimize();
@@ -20,6 +20,40 @@ export function WindowTitleBar() {
     await getCurrentWindow().close();
   };
 
+  return (
+    <div className="window-controls">
+      <button
+        type="button"
+        className="win-btn"
+        aria-label="Minimize window"
+        title="Minimize"
+        onClick={handleMinimize}
+      >
+        <Minus size={14} strokeWidth={2} />
+      </button>
+      <button
+        type="button"
+        className="win-btn"
+        aria-label="Maximize or restore window"
+        title="Maximize"
+        onClick={handleToggleMaximize}
+      >
+        <Square size={11.5} strokeWidth={2} />
+      </button>
+      <button
+        type="button"
+        className="win-btn win-btn--close"
+        aria-label="Close window"
+        title="Close"
+        onClick={handleClose}
+      >
+        <X size={14} strokeWidth={2} />
+      </button>
+    </div>
+  );
+}
+
+export function WindowTitleBar() {
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand">
@@ -41,35 +75,7 @@ export function WindowTitleBar() {
       </div>
 
       <div className="titlebar-right">
-        <div className="window-controls">
-          <button
-            type="button"
-            className="win-btn"
-            aria-label="Minimize window"
-            title="Minimize"
-            onClick={handleMinimize}
-          >
-            <Minus size={14} strokeWidth={2} />
-          </button>
-          <button
-            type="button"
-            className="win-btn"
-            aria-label="Maximize or restore window"
-            title="Maximize"
-            onClick={handleToggleMaximize}
-          >
-            <Square size={11.5} strokeWidth={2} />
-          </button>
-          <button
-            type="button"
-            className="win-btn win-btn--close"
-            aria-label="Close window"
-            title="Close"
-            onClick={handleClose}
-          >
-            <X size={14} strokeWidth={2} />
-          </button>
-        </div>
+        <WindowControls />
       </div>
     </header>
   );

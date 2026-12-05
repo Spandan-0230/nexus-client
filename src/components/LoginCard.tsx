@@ -2,11 +2,9 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   AtSign,
   Check,
-  CheckCircle2,
   Eye,
   EyeOff,
   Lock,
-  LogOut,
   User,
 } from "lucide-react";
 import {
@@ -19,7 +17,6 @@ import {
   sendPasswordReset,
   signInWithGitHub,
   signInWithGoogle,
-  subscribeToAuthState,
   validateUsernameFormat,
   type NexusUserProfile,
 } from "../services/authBridge";
@@ -30,12 +27,19 @@ type AuthMode = "login" | "register" | "reset" | "complete-setup";
 interface LoginCardProps {
   tiltX: number;
   tiltY: number;
+  initialSetup?: { userEmail: string; suggestedName: string } | null;
+  onAuthenticated: (profile: NexusUserProfile) => void;
 }
 
-export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
-  const [mode, setMode] = useState<AuthMode>("login");
-  const [email, setEmail] = useState("");
-  const [username, setUsername] = useState("");
+export function LoginCard({
+  tiltX,
+  tiltY,
+  initialSetup,
+  onAuthenticated,
+}: LoginCardProps) {
+  const [mode, setMode] = useState<AuthMode>(initialSetup ? "complete-setup" : "login");
+  const [email, setEmail] = useState(initialSetup?.userEmail ?? "");
+  const [username, setUsername] = useState(initialSetup?.suggestedName ?? "");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -45,31 +49,17 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
   const [usernameStatus, setUsernameStatus] = useState<
     "idle" | "checking" | "available" | "taken" | "invalid"
   >("idle");
-  const [activeProfile, setActiveProfile] = useState<NexusUserProfile | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   useEffect(() => {
-    const unsubscribe = subscribeToAuthState((state) => {
-      if (!state) {
-        setActiveProfile(null);
-        return;
-      }
-      if (state.status === "authenticated") {
-        setActiveProfile(state.profile);
-        setFeedback(null);
-      } else {
-        setActiveProfile(null);
-        setEmail(state.userEmail);
-        if (!username && state.suggestedName) {
-          setUsername(state.suggestedName);
-        }
-        setPassword("");
-        setConfirmPassword("");
-        setMode("complete-setup");
-      }
-    });
-    return unsubscribe;
-  }, []);
+    if (initialSetup) {
+      setEmail(initialSetup.userEmail);
+      setUsername((prev) => prev || initialSetup.suggestedName);
+      setPassword("");
+      setConfirmPassword("");
+      setMode("complete-setup");
+    }
+  }, [initialSetup]);
 
   useEffect(() => {
     if (mode !== "register" && mode !== "complete-setup") {
@@ -120,7 +110,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
       if (mode === "login") {
         const res = await loginWithEmail(email, password, rememberMe);
         if (res.status === "authenticated") {
-          setActiveProfile(res.profile);
+          onAuthenticated(res.profile);
         } else {
           setEmail(res.userEmail);
           setUsername(res.suggestedName);
@@ -130,12 +120,12 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
       } else if (mode === "register") {
         const res = await registerWithEmail(email, username, password);
         if (res.status === "authenticated") {
-          setActiveProfile(res.profile);
+          onAuthenticated(res.profile);
         }
       } else if (mode === "complete-setup") {
         const res = await completeGoogleSetup(username, password, confirmPassword);
         if (res.status === "authenticated") {
-          setActiveProfile(res.profile);
+          onAuthenticated(res.profile);
         }
       } else {
         const msg = await sendPasswordReset(email);
@@ -156,7 +146,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
     try {
       const res = await signInWithGoogle();
       if (res.status === "authenticated") {
-        setActiveProfile(res.profile);
+        onAuthenticated(res.profile);
       } else {
         setEmail(res.userEmail);
         setUsername(res.suggestedName);
@@ -184,7 +174,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
     try {
       const res = await signInWithGitHub();
       if (res.status === "authenticated") {
-        setActiveProfile(res.profile);
+        onAuthenticated(res.profile);
       } else {
         setEmail(res.userEmail);
         setUsername(res.suggestedName);
@@ -212,11 +202,10 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
     setFeedback({ kind: "info", text: "Browser sign-in cancelled." });
   };
 
-  const handleSignOut = async () => {
+  const handleSwitchAccount = async () => {
     setSubmitting(true);
     try {
       await logoutCurrentUser();
-      setActiveProfile(null);
       setPassword("");
       setConfirmPassword("");
       setMode("login");
@@ -267,57 +256,9 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
           <span>Nexus Access</span>
         </div>
 
-        {activeProfile ? (
-          <div className="cleared-panel">
-            <div className="cleared-badge">
-              <CheckCircle2 size={24} strokeWidth={2} />
-            </div>
-            <h1 className="auth-title">All cleared, @{activeProfile.username}</h1>
-            <p className="auth-subtitle">
-              Your Nexus identity is verified and linked cleanly across Firebase Auth &amp; Firestore.
-            </p>
-
-            <div className="cleared-meta-card">
-              <div className="cleared-meta-row">
-                <span className="cleared-label">Username</span>
-                <span className="cleared-value">@{activeProfile.username}</span>
-              </div>
-              <div className="cleared-meta-row">
-                <span className="cleared-label">Email</span>
-                <span className="cleared-value">{activeProfile.email}</span>
-              </div>
-              <div className="cleared-meta-row">
-                <span className="cleared-label">Linked Sign-In</span>
-                <span className="cleared-value">
-                  {activeProfile.providers
-                    .map((p) =>
-                      p === "google.com"
-                        ? "Google"
-                        : p === "github.com"
-                          ? "GitHub"
-                          : p === "password"
-                            ? "Email & Password"
-                            : p
-                    )
-                    .join(" · ")}
-                </span>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="oauth-btn cleared-signout-btn"
-              disabled={submitting}
-              onClick={() => void handleSignOut()}
-            >
-              <LogOut size={15} strokeWidth={2} />
-              <span>{submitting ? "Signing out..." : "Sign Out"}</span>
-            </button>
-          </div>
-        ) : (
-          <div className="auth-grid">
-            {/* Left Column: Email, Username, Password, OAuth */}
-            <div>
+        <div className="auth-grid">
+          {/* Left Column: Email, Username, Password, OAuth */}
+          <div>
               <div className="auth-header">
                 <h1 className="auth-title">
                   {mode === "login"
@@ -571,7 +512,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                       <button
                         type="button"
                         className="text-link"
-                        onClick={() => void handleSignOut()}
+                        onClick={() => void handleSwitchAccount()}
                       >
                         Cancel &amp; Log Out
                       </button>
@@ -588,10 +529,9 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
               </form>
             </div>
 
-            {/* Right Column: Floating QR Login Panel */}
-            <QrLoginPanel />
-          </div>
-        )}
+          {/* Right Column: Floating QR Login Panel */}
+          <QrLoginPanel />
+        </div>
       </section>
     </div>
   );
