@@ -397,7 +397,10 @@ export async function sendPasswordReset(emailInput: string): Promise<string> {
   const email = emailInput.trim();
   if (!email) throw new Error("Enter your email address first.");
   try {
-    await sendPasswordResetEmail(auth, email);
+    await sendPasswordResetEmail(auth, email, {
+      url: `https://${firebaseConfig.authDomain}/auth-action.html`,
+      handleCodeInApp: false,
+    });
     return `Password reset email sent to ${email}.`;
   } catch (err) {
     throw new Error(mapFirebaseError(err));
