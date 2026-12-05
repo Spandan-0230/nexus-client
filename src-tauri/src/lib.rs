@@ -2,8 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
+
+struct OAuthSessionState {
+    session_seq: Arc<AtomicU64>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,15 +73,17 @@ const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
 </html>
 "##;
 
+#[cfg(target_os = "windows")]
 fn open_system_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
-        return Ok(());
-    }
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -182,15 +190,29 @@ fn send_http_response(stream: &mut TcpStream, status: &str, content_type: &str, 
     let _ = stream.flush();
 }
 
-/// Launches the live Firebase-hosted Google OAuth page in the user's browser and awaits loopback callback.
+/// Cancels any active browser OAuth listener immediately.
 #[tauri::command]
-async fn start_google_browser_auth(
+fn cancel_oauth_browser_auth(state: State<'_, OAuthSessionState>) {
+    state.session_seq.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Launches the live Firebase-hosted OAuth page (Google or GitHub) in the user's browser and awaits loopback callback.
+#[tauri::command]
+async fn start_oauth_browser_auth(
     app: AppHandle,
+    state: State<'_, OAuthSessionState>,
+    provider: String,
     api_key: String,
     auth_domain: String,
-    _project_id: String,
-    _app_id: String,
 ) -> Result<GoogleBrowserTokens, String> {
+    let provider_name = match provider.as_str() {
+        "google" | "github" => provider,
+        _ => return Err("Unsupported OAuth provider.".into()),
+    };
+
+    let session_seq = Arc::clone(&state.session_seq);
+    let my_seq = session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
     let tokens = tauri::async_runtime::spawn_blocking(move || {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to start OAuth callback listener: {e}"))?;
@@ -204,12 +226,15 @@ async fn start_google_browser_auth(
             .port();
 
         let live_url = format!(
-            "https://{auth_domain}/google-auth.html?port={port}&apiKey={api_key}"
+            "https://{auth_domain}/google-auth.html?provider={provider_name}&port={port}&apiKey={api_key}"
         );
         open_system_browser(&live_url)?;
 
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
+            if session_seq.load(Ordering::SeqCst) != my_seq {
+                return Err("Sign-in cancelled.".into());
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Some((method, path)) = read_request_line(&mut stream) {
@@ -229,7 +254,7 @@ async fn start_google_browser_auth(
             }
         }
 
-        Err("Google sign-in timed out. Please try again.".into())
+        Err("Browser sign-in timed out. Please try again.".into())
     })
     .await
     .map_err(|e| format!("OAuth task failed: {e}"))??;
@@ -344,8 +369,12 @@ fn request_password_reset(identifier: String) -> Result<String, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(OAuthSessionState {
+            session_seq: Arc::new(AtomicU64::new(0)),
+        })
         .invoke_handler(tauri::generate_handler![
-            start_google_browser_auth,
+            start_oauth_browser_auth,
+            cancel_oauth_browser_auth,
             create_qr_session,
             login_with_credentials,
             register_account,

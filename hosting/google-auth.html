@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nexus — Google Sign-In</title>
+  <title>Nexus — OAuth Sign-In</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -72,16 +72,10 @@
         <path d="M6 18V6L18 18V6" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </div>
-    <h1>Nexus Google Sign-In</h1>
-    <p id="desc">Redirecting to Google authentication...</p>
+    <h1 id="title">Nexus Sign-In</h1>
+    <p id="desc">Redirecting to authentication...</p>
     <button id="retryBtn" class="btn" type="button" style="display: none;">
-      <svg width="17" height="17" viewBox="0 0 24 24">
-        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
-        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
-        <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
-        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
-      </svg>
-      <span>Continue with Google</span>
+      <span id="retryLabel">Continue</span>
     </button>
     <div id="status" class="status"></div>
   </div>
@@ -90,6 +84,7 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
     import {
       getAuth,
+      GithubAuthProvider,
       GoogleAuthProvider,
       getRedirectResult,
       signInWithRedirect
@@ -102,6 +97,13 @@
     }
     const callbackPort = portFromUrl || sessionStorage.getItem("nexus_oauth_port");
 
+    const providerFromUrl = params.get("provider");
+    if (providerFromUrl) {
+      sessionStorage.setItem("nexus_oauth_provider", providerFromUrl);
+    }
+    const providerKey = (providerFromUrl || sessionStorage.getItem("nexus_oauth_provider") || "google").toLowerCase();
+    const providerLabel = providerKey === "github" ? "GitHub" : "Google";
+
     const firebaseConfig = {
       apiKey: "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
       authDomain: "studio-9065238273-1cb46.firebaseapp.com",
@@ -109,7 +111,6 @@
       appId: "1:802314776330:web:57a919b4dce9cb8e3914f3"
     };
 
-    // Prefer query config if passed, otherwise use embedded app config.
     if (params.get("apiKey")) {
       firebaseConfig.apiKey = params.get("apiKey");
       sessionStorage.setItem("nexus_api_key", firebaseConfig.apiKey);
@@ -117,42 +118,61 @@
       firebaseConfig.apiKey = sessionStorage.getItem("nexus_api_key");
     }
 
+    const titleEl = document.getElementById("title");
     const descEl = document.getElementById("desc");
     const statusEl = document.getElementById("status");
     const retryBtn = document.getElementById("retryBtn");
+    const retryLabel = document.getElementById("retryLabel");
+
+    titleEl.textContent = `Nexus ${providerLabel} Sign-In`;
+    descEl.textContent = `Redirecting to ${providerLabel} authentication...`;
+    retryLabel.textContent = `Continue with ${providerLabel}`;
 
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: "select_account" });
+
+    function createProvider() {
+      if (providerKey === "github") {
+        const gh = new GithubAuthProvider();
+        gh.addScope("user:email");
+        return gh;
+      }
+      const gg = new GoogleAuthProvider();
+      gg.setCustomParameters({ prompt: "select_account" });
+      return gg;
+    }
 
     async function runAuth() {
       try {
         const result = await getRedirectResult(auth);
         if (result) {
-          const credential = GoogleAuthProvider.credentialFromResult(result);
+          const credential =
+            providerKey === "github"
+              ? GithubAuthProvider.credentialFromResult(result)
+              : GoogleAuthProvider.credentialFromResult(result);
           const idToken = credential?.idToken || "";
           const accessToken = credential?.accessToken || "";
           if (!callbackPort) {
             descEl.textContent = "Signed in, but no desktop callback port was found. Please return to Nexus and retry.";
             return;
           }
-          descEl.textContent = "Google verified! Returning to Nexus Desktop...";
+          descEl.textContent = `${providerLabel} verified! Returning to Nexus Desktop...`;
           sessionStorage.removeItem("nexus_oauth_port");
+          sessionStorage.removeItem("nexus_oauth_provider");
           const target = `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback?idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}`;
           window.location.replace(target);
           return;
         }
 
         if (portFromUrl) {
-          await signInWithRedirect(auth, provider);
+          await signInWithRedirect(auth, createProvider());
           return;
         }
 
-        descEl.textContent = "Click below to continue signing in with Google.";
+        descEl.textContent = `Click below to continue signing in with ${providerLabel}.`;
         retryBtn.style.display = "inline-flex";
       } catch (err) {
-        descEl.textContent = "Google sign-in could not complete automatically.";
+        descEl.textContent = `${providerLabel} sign-in could not complete automatically.`;
         statusEl.className = "status err";
         statusEl.textContent = err?.message || "Authentication error";
         retryBtn.style.display = "inline-flex";
@@ -161,7 +181,7 @@
 
     retryBtn.addEventListener("click", () => {
       retryBtn.disabled = true;
-      signInWithRedirect(auth, provider);
+      signInWithRedirect(auth, createProvider());
     });
 
     void runAuth();

@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   /* Monochrome Palette inspired by FloatView + BioSync Obsidian */
   --bg-window: #000000;
   --bg-surface: #0b0b0d;
@@ -508,6 +509,17 @@ input {
   font-weight: 400;
 }
 
+.input-control:-webkit-autofill,
+.input-control:-webkit-autofill:hover,
+.input-control:-webkit-autofill:focus,
+.input-control:-webkit-autofill:active {
+  -webkit-box-shadow: 0 0 0 1000px #141418 inset !important;
+  -webkit-text-fill-color: var(--text-primary) !important;
+  caret-color: var(--text-primary);
+  border-radius: 10px;
+  transition: background-color 5000s ease-in-out 0s;
+}
+
 .input-icon-end {
   position: absolute;
   right: 12px;
@@ -677,6 +689,19 @@ input {
   border-color: rgba(229, 72, 77, 0.45);
   background: rgba(229, 72, 77, 0.12);
   color: #ffb3b6;
+}
+
+.oauth-waiting-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
 }
 
 /* ================= Right Column: Floating QR Card (Image 1 + Image 3) ================= */

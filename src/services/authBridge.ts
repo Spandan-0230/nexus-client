@@ -5,6 +5,7 @@ import {
   createUserWithEmailAndPassword,
   deleteUser,
   EmailAuthProvider,
+  GithubAuthProvider,
   GoogleAuthProvider,
   linkWithCredential,
   onAuthStateChanged,
@@ -23,7 +24,7 @@ import {
   runTransaction,
   serverTimestamp,
 } from "firebase/firestore";
-import { auth, db, firebaseConfig, googleProvider } from "../lib/firebase";
+import { auth, db, firebaseConfig, githubProvider, googleProvider } from "../lib/firebase";
 
 export interface QrSessionResponse {
   sessionId: string;
@@ -75,7 +76,11 @@ function mapFirebaseError(err: unknown): string {
         return "Too many attempts. Please wait a moment and try again.";
       case "auth/popup-closed-by-user":
       case "auth/cancelled-popup-request":
-        return "Google sign-in window was closed before completing.";
+        return "Sign-in window was closed before completing.";
+      case "auth/account-exists-with-different-credential":
+        return "An account already exists with this email under another sign-in method.";
+      case "auth/operation-not-allowed":
+        return "This sign-in provider is not enabled in Firebase Authentication yet.";
       case "auth/popup-blocked":
         return "Popup was blocked. Allow popups for Nexus and try again.";
       case "auth/unauthorized-domain":
@@ -273,7 +278,10 @@ export async function registerWithEmail(
   }
 }
 
-export async function signInWithGoogle(): Promise<AuthFlowResult> {
+async function signInWithOAuthProvider(
+  providerName: "google" | "github"
+): Promise<AuthFlowResult> {
+  const label = providerName === "github" ? "GitHub" : "Google";
   try {
     await setPersistence(auth, browserLocalPersistence);
     let user: User;
@@ -282,25 +290,30 @@ export async function signInWithGoogle(): Promise<AuthFlowResult> {
       const tokens = await invoke<{
         idToken: string | null;
         accessToken: string | null;
-      }>("start_google_browser_auth", {
+      }>("start_oauth_browser_auth", {
+        provider: providerName,
         apiKey: firebaseConfig.apiKey,
         authDomain: firebaseConfig.authDomain,
-        projectId: firebaseConfig.projectId,
-        appId: firebaseConfig.appId,
       });
 
       if (!tokens.idToken && !tokens.accessToken) {
-        throw new Error("Google sign-in did not return an OAuth credential.");
+        throw new Error(`${label} sign-in did not return an OAuth credential.`);
       }
 
-      const credential = GoogleAuthProvider.credential(
-        tokens.idToken ?? null,
-        tokens.accessToken ?? null
-      );
+      const credential =
+        providerName === "github"
+          ? GithubAuthProvider.credential(tokens.accessToken ?? "")
+          : GoogleAuthProvider.credential(
+              tokens.idToken ?? null,
+              tokens.accessToken ?? null
+            );
       const cred = await signInWithCredential(auth, credential);
       user = cred.user;
     } else {
-      const cred = await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(
+        auth,
+        providerName === "github" ? githubProvider : googleProvider
+      );
       user = cred.user;
     }
 
@@ -329,6 +342,20 @@ export async function signInWithGoogle(): Promise<AuthFlowResult> {
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
+}
+
+export async function cancelBrowserOAuth(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("cancel_oauth_browser_auth").catch(() => undefined);
+  }
+}
+
+export async function signInWithGoogle(): Promise<AuthFlowResult> {
+  return signInWithOAuthProvider("google");
+}
+
+export async function signInWithGitHub(): Promise<AuthFlowResult> {
+  return signInWithOAuthProvider("github");
 }
 
 export async function completeGoogleSetup(
@@ -393,7 +420,9 @@ export async function completeGoogleSetup(
   }
 }
 
-const AUTH_API_URL = (import.meta.env.VITE_AUTH_API_URL || "").replace(/\/$/, "");
+const AUTH_API_URL = (
+  import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
+).replace(/\/$/, "");
 
 export async function sendPasswordReset(emailInput: string): Promise<string> {
   const email = emailInput.trim();
@@ -414,9 +443,7 @@ export async function sendPasswordReset(emailInput: string): Promise<string> {
       if (response.ok && payload.ok) {
         return payload.message || `Password reset email sent to ${email}.`;
       }
-      if (response.status >= 400 && response.status < 500 && payload.error) {
-        throw new Error(payload.error);
-      }
+      throw new Error(payload.error || "Unable to send password reset email.");
     } catch (networkErr) {
       if (networkErr instanceof Error && !(networkErr instanceof TypeError)) {
         throw networkErr;

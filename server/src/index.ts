@@ -36,7 +36,13 @@ function initFirebaseAdmin(): void {
 
   const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   if (rawJson) {
-    const parsed = JSON.parse(rawJson) as admin.ServiceAccount;
+    const jsonText = rawJson.startsWith("{")
+      ? rawJson
+      : Buffer.from(rawJson, "base64").toString("utf8");
+    const parsed = JSON.parse(jsonText) as admin.ServiceAccount & { private_key?: string };
+    if (parsed.private_key) {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
+    }
     admin.initializeApp({
       credential: admin.credential.cert(parsed),
     });
@@ -149,6 +155,8 @@ app.post("/api/auth/password-reset", async (req, res) => {
   }
 
   try {
+    await admin.auth().getUserByEmail(email);
+
     const firebaseLink = await admin.auth().generatePasswordResetLink(email, {
       url: ACTION_URL,
       handleCodeInApp: false,
@@ -169,14 +177,11 @@ app.post("/api/auth/password-reset", async (req, res) => {
       message: `Password reset email sent to ${email}.`,
     });
   } catch (err) {
-    const code =
-      typeof err === "object" && err !== null && "code" in err
-        ? String((err as { code: unknown }).code)
-        : "";
+    const e = err as { code?: unknown; errorInfo?: { code?: unknown } } | null;
+    const code = e ? String(e.code ?? e.errorInfo?.code ?? "") : "";
     if (code === "auth/user-not-found") {
-      res.json({
-        ok: true,
-        message: `If an account exists for ${email}, a reset link has been sent.`,
+      res.status(404).json({
+        error: "No account is registered with this email.",
       });
       return;
     }
@@ -186,6 +191,10 @@ app.post("/api/auth/password-reset", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Nexus Auth server listening on port ${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Nexus Auth server listening on port ${PORT}`);
+  });
+}
+
+export default app;

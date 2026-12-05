@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  ArrowRight,
   AtSign,
   Check,
   CheckCircle2,
@@ -11,13 +10,14 @@ import {
   User,
 } from "lucide-react";
 import {
-  beginOAuthLogin,
+  cancelBrowserOAuth,
   completeGoogleSetup,
   isUsernameAvailable,
   loginWithEmail,
   logoutCurrentUser,
   registerWithEmail,
   sendPasswordReset,
+  signInWithGitHub,
   signInWithGoogle,
   subscribeToAuthState,
   validateUsernameFormat,
@@ -41,11 +41,39 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [oauthWaiting, setOauthWaiting] = useState<"google" | "github" | null>(null);
   const [usernameStatus, setUsernameStatus] = useState<
     "idle" | "checking" | "available" | "taken" | "invalid"
   >("idle");
   const [activeProfile, setActiveProfile] = useState<NexusUserProfile | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!oauthWaiting) return;
+
+    let graceTimer: number | undefined;
+    const handleWindowFocus = () => {
+      window.clearTimeout(graceTimer);
+      graceTimer = window.setTimeout(() => {
+        void cancelBrowserOAuth();
+        setOauthWaiting(null);
+        setSubmitting(false);
+        setFeedback({ kind: "info", text: "Browser sign-in cancelled." });
+      }, 1200);
+    };
+
+    const handleWindowBlur = () => {
+      window.clearTimeout(graceTimer);
+    };
+
+    window.addEventListener("focus", handleWindowFocus);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.clearTimeout(graceTimer);
+      window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [oauthWaiting]);
 
   useEffect(() => {
     const unsubscribe = subscribeToAuthState((state) => {
@@ -150,6 +178,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
 
   const handleGoogleSignIn = async () => {
     setSubmitting(true);
+    setOauthWaiting("google");
     setFeedback(null);
     try {
       const res = await signInWithGoogle();
@@ -170,14 +199,44 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
       const text = err instanceof Error ? err.message : String(err);
       setFeedback({ kind: "error", text });
     } finally {
+      setOauthWaiting(null);
       setSubmitting(false);
     }
   };
 
   const handleGitHubClick = async () => {
+    setSubmitting(true);
+    setOauthWaiting("github");
     setFeedback(null);
-    const msg = await beginOAuthLogin("github");
-    setFeedback({ kind: "info", text: msg });
+    try {
+      const res = await signInWithGitHub();
+      if (res.status === "authenticated") {
+        setActiveProfile(res.profile);
+      } else {
+        setEmail(res.userEmail);
+        setUsername(res.suggestedName);
+        setPassword("");
+        setConfirmPassword("");
+        setMode("complete-setup");
+        setFeedback({
+          kind: "info",
+          text: "GitHub verified! Pick a unique username and password to finish setup.",
+        });
+      }
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      setFeedback({ kind: "error", text });
+    } finally {
+      setOauthWaiting(null);
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelOAuth = async () => {
+    await cancelBrowserOAuth();
+    setOauthWaiting(null);
+    setSubmitting(false);
+    setFeedback({ kind: "info", text: "Browser sign-in cancelled." });
   };
 
   const handleSignOut = async () => {
@@ -258,7 +317,15 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                 <span className="cleared-label">Linked Sign-In</span>
                 <span className="cleared-value">
                   {activeProfile.providers
-                    .map((p) => (p === "google.com" ? "Google" : p === "password" ? "Email & Password" : p))
+                    .map((p) =>
+                      p === "google.com"
+                        ? "Google"
+                        : p === "github.com"
+                          ? "GitHub"
+                          : p === "password"
+                            ? "Email & Password"
+                            : p
+                    )
                     .join(" · ")}
                 </span>
               </div>
@@ -304,7 +371,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                   <div className="verified-email-pill">
                     <AtSign size={14} strokeWidth={2} />
                     <span>{email}</span>
-                    <span className="verified-tag">Google Verified</span>
+                    <span className="verified-tag">OAuth Verified</span>
                   </div>
                 ) : (
                   <div className="field-group">
@@ -333,7 +400,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                   <div className="field-group">
                     <div className="field-label-row">
                       <label className="field-label" htmlFor="auth-username">
-                        Unique Username
+                        Username
                         <span className="field-required">*</span>
                       </label>
                       {renderUsernameHint()}
@@ -344,7 +411,7 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                         className="input-control"
                         type="text"
                         autoComplete="username"
-                        placeholder="spandan_01"
+                        placeholder="What we call you?"
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
                       />
@@ -429,11 +496,25 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                   </label>
                 )}
 
+                {oauthWaiting && (
+                  <div className="oauth-waiting-bar" role="status">
+                    <span>
+                      Waiting for {oauthWaiting === "github" ? "GitHub" : "Google"} in browser...
+                    </span>
+                    <button
+                      type="button"
+                      className="text-link"
+                      onClick={() => void handleCancelOAuth()}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
                 {feedback && (
                   <div
-                    className={`feedback-banner ${
-                      feedback.kind === "error" ? "feedback-banner--error" : ""
-                    }`}
+                    className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""
+                      }`}
                     role="status"
                   >
                     {feedback.text}
@@ -445,14 +526,13 @@ export function LoginCard({ tiltX, tiltY }: LoginCardProps) {
                     {submitting
                       ? "Connecting..."
                       : mode === "login"
-                        ? "Log In to Station"
+                        ? "Log In"
                         : mode === "register"
-                          ? "Create Station Account"
+                          ? "Create Account"
                           : mode === "complete-setup"
                             ? "Complete Setup & Enter"
                             : "Send Recovery Link"}
                   </span>
-                  <ArrowRight size={16} strokeWidth={2.2} />
                 </button>
 
                 {mode !== "complete-setup" && (
