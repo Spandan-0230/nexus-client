@@ -24,6 +24,8 @@ pub struct QrSessionResponse {
 pub struct GoogleBrowserTokens {
     pub id_token: Option<String>,
     pub access_token: Option<String>,
+    pub conflict_provider: Option<String>,
+    pub link_email: Option<String>,
 }
 
 const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
@@ -164,6 +166,8 @@ fn percent_decode(input: &str) -> String {
 fn parse_callback_query(path: &str) -> GoogleBrowserTokens {
     let mut id_token: Option<String> = None;
     let mut access_token: Option<String> = None;
+    let mut conflict_provider: Option<String> = None;
+    let mut link_email: Option<String> = None;
     if let Some((_, query)) = path.split_once('?') {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -172,6 +176,8 @@ fn parse_callback_query(path: &str) -> GoogleBrowserTokens {
                     match k {
                         "idToken" => id_token = Some(decoded),
                         "accessToken" => access_token = Some(decoded),
+                        "conflictProvider" => conflict_provider = Some(decoded),
+                        "linkEmail" => link_email = Some(decoded),
                         _ => {}
                     }
                 }
@@ -181,6 +187,8 @@ fn parse_callback_query(path: &str) -> GoogleBrowserTokens {
     GoogleBrowserTokens {
         id_token,
         access_token,
+        conflict_provider,
+        link_email,
     }
 }
 

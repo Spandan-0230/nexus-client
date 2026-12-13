@@ -44,12 +44,15 @@ export default function App() {
       if (state.status === "authenticated") {
         setProfile(state.profile);
         setPendingSetup(null);
-      } else {
+      } else if (state.status === "needs_setup") {
         setProfile(null);
         setPendingSetup({
           userEmail: state.userEmail,
           suggestedName: state.suggestedName,
         });
+      } else {
+        setProfile(null);
+        setPendingSetup(null);
       }
     });
 

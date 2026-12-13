@@ -9,7 +9,8 @@ import {
 } from "lucide-react";
 import {
   cancelBrowserOAuth,
-  completeGoogleSetup,
+  clearPendingOAuthLink,
+  completeOAuthSetup,
   isUsernameAvailable,
   loginWithEmail,
   logoutCurrentUser,
@@ -95,10 +96,26 @@ export function LoginCard({
   }, [username, mode]);
 
   const switchMode = (next: AuthMode) => {
+    if (next === "register" || next === "reset") {
+      clearPendingOAuthLink();
+    }
     setMode(next);
     setFeedback(null);
     setPassword("");
     setConfirmPassword("");
+  };
+
+  const applyNeedsLinkState = (userEmail: string, pendingProvider: "google" | "github") => {
+    if (userEmail) setEmail(userEmail);
+    setPassword("");
+    setConfirmPassword("");
+    setMode("login");
+    const pendingLabel = pendingProvider === "github" ? "GitHub" : "Google";
+    const altLabel = pendingProvider === "github" ? "Google" : "GitHub";
+    setFeedback({
+      kind: "info",
+      text: `An account already exists for ${userEmail || "this email"}. Log in with your password or ${altLabel} once to link ${pendingLabel}.`,
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -111,6 +128,8 @@ export function LoginCard({
         const res = await loginWithEmail(email, password, rememberMe);
         if (res.status === "authenticated") {
           onAuthenticated(res.profile);
+        } else if (res.status === "needs_link") {
+          applyNeedsLinkState(res.userEmail, res.pendingProvider);
         } else {
           setEmail(res.userEmail);
           setUsername(res.suggestedName);
@@ -123,7 +142,7 @@ export function LoginCard({
           onAuthenticated(res.profile);
         }
       } else if (mode === "complete-setup") {
-        const res = await completeGoogleSetup(username, password, confirmPassword);
+        const res = await completeOAuthSetup(username, password, confirmPassword);
         if (res.status === "authenticated") {
           onAuthenticated(res.profile);
         }
@@ -139,14 +158,17 @@ export function LoginCard({
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleOAuthSignIn = async (provider: "google" | "github") => {
+    const label = provider === "github" ? "GitHub" : "Google";
     setSubmitting(true);
-    setOauthWaiting("google");
+    setOauthWaiting(provider);
     setFeedback(null);
     try {
-      const res = await signInWithGoogle();
+      const res = provider === "github" ? await signInWithGitHub() : await signInWithGoogle();
       if (res.status === "authenticated") {
         onAuthenticated(res.profile);
+      } else if (res.status === "needs_link") {
+        applyNeedsLinkState(res.userEmail, res.pendingProvider);
       } else {
         setEmail(res.userEmail);
         setUsername(res.suggestedName);
@@ -155,7 +177,7 @@ export function LoginCard({
         setMode("complete-setup");
         setFeedback({
           kind: "info",
-          text: "Google verified! Pick a unique username and password to finish setup.",
+          text: `${label} verified! Pick a unique username and password to finish setup.`,
         });
       }
     } catch (err) {
@@ -167,36 +189,13 @@ export function LoginCard({
     }
   };
 
-  const handleGitHubClick = async () => {
-    setSubmitting(true);
-    setOauthWaiting("github");
-    setFeedback(null);
-    try {
-      const res = await signInWithGitHub();
-      if (res.status === "authenticated") {
-        onAuthenticated(res.profile);
-      } else {
-        setEmail(res.userEmail);
-        setUsername(res.suggestedName);
-        setPassword("");
-        setConfirmPassword("");
-        setMode("complete-setup");
-        setFeedback({
-          kind: "info",
-          text: "GitHub verified! Pick a unique username and password to finish setup.",
-        });
-      }
-    } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      setFeedback({ kind: "error", text });
-    } finally {
-      setOauthWaiting(null);
-      setSubmitting(false);
-    }
-  };
+  const handleGoogleSignIn = () => handleOAuthSignIn("google");
+
+  const handleGitHubClick = () => handleOAuthSignIn("github");
 
   const handleCancelOAuth = async () => {
     await cancelBrowserOAuth();
+    clearPendingOAuthLink();
     setOauthWaiting(null);
     setSubmitting(false);
     setFeedback({ kind: "info", text: "Browser sign-in cancelled." });
@@ -205,6 +204,7 @@ export function LoginCard({
   const handleSwitchAccount = async () => {
     setSubmitting(true);
     try {
+      clearPendingOAuthLink();
       await logoutCurrentUser();
       setPassword("");
       setConfirmPassword("");

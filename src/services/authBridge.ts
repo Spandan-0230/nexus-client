@@ -16,6 +16,7 @@ import {
   signInWithPopup,
   signOut,
   updateProfile,
+  type AuthCredential,
   type User,
 } from "firebase/auth";
 import {
@@ -43,12 +44,25 @@ export interface NexusUserProfile {
 
 export type AuthFlowResult =
   | { status: "authenticated"; profile: NexusUserProfile; message: string }
-  | { status: "needs_setup"; userEmail: string; suggestedName: string };
+  | { status: "needs_setup"; userEmail: string; suggestedName: string; providerLabel?: string }
+  | { status: "needs_link"; userEmail: string; pendingProvider: "google" | "github" };
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+interface PendingOAuthLink {
+  provider: "google" | "github";
+  email: string;
+  credential: AuthCredential;
+}
+
+let pendingOAuthLink: PendingOAuthLink | null = null;
+
+export function clearPendingOAuthLink(): void {
+  pendingOAuthLink = null;
+}
 
 export function validateUsernameFormat(raw: string): string | null {
   const trimmed = raw.trim();
@@ -86,7 +100,7 @@ function mapFirebaseError(err: unknown): string {
       case "auth/unauthorized-domain":
         return "This origin is not in Firebase Authorized Domains yet.";
       case "auth/requires-recent-login":
-        return "Please sign in with Google again to finish setting your password.";
+        return "Please sign in again to finish setting your password.";
       case "permission-denied":
         return "Firestore rejected this operation. Ensure Firestore rules are deployed.";
       default:
@@ -171,11 +185,28 @@ async function claimUsernameAndSaveProfile(
     }
 
     const existingCreatedAt = userSnap.exists() ? userSnap.data()?.createdAt : null;
+    const prevUsernameLower = userSnap.exists()
+      ? String(userSnap.data()?.usernameLower ?? "")
+      : "";
 
-    tx.set(unameRef, {
-      uid: user.uid,
-      createdAt: serverTimestamp(),
-    });
+    let oldUnameRef: ReturnType<typeof doc> | null = null;
+    let canDeleteOldUname = false;
+    if (prevUsernameLower && prevUsernameLower !== usernameLower) {
+      oldUnameRef = doc(db, "usernames", prevUsernameLower);
+      const oldUnameSnap = await tx.get(oldUnameRef);
+      canDeleteOldUname = oldUnameSnap.exists() && oldUnameSnap.data()?.uid === user.uid;
+    }
+
+    if (oldUnameRef && canDeleteOldUname) {
+      tx.delete(oldUnameRef);
+    }
+
+    if (!unameSnap.exists()) {
+      tx.set(unameRef, {
+        uid: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     tx.set(userRef, {
       uid: user.uid,
@@ -201,6 +232,59 @@ async function claimUsernameAndSaveProfile(
   };
 }
 
+function buildOAuthCredential(
+  providerName: "google" | "github",
+  idToken: string | null,
+  accessToken: string | null
+): AuthCredential | null {
+  if (providerName === "github") {
+    return accessToken ? GithubAuthProvider.credential(accessToken) : null;
+  }
+  if (!idToken && !accessToken) return null;
+  return GoogleAuthProvider.credential(idToken ?? null, accessToken ?? null);
+}
+
+async function applyPendingOAuthLinkIfAny(
+  user: User,
+  existingProfile: NexusUserProfile | null
+): Promise<{ profile: NexusUserProfile | null; linkedLabel: string | null }> {
+  const pending = pendingOAuthLink;
+  if (!pending) {
+    return { profile: existingProfile, linkedLabel: null };
+  }
+
+  const userEmail = (user.email ?? "").trim().toLowerCase();
+  const pendingEmail = pending.email.trim().toLowerCase();
+  if (pendingEmail && userEmail && pendingEmail !== userEmail) {
+    return { profile: existingProfile, linkedLabel: null };
+  }
+
+  pendingOAuthLink = null;
+  try {
+    await linkWithCredential(user, pending.credential);
+  } catch (linkErr) {
+    const code =
+      typeof linkErr === "object" && linkErr !== null && "code" in linkErr
+        ? String((linkErr as { code: unknown }).code)
+        : "";
+    if (code !== "auth/provider-already-linked") {
+      throw linkErr;
+    }
+  }
+
+  const linkedLabel = pending.provider === "github" ? "GitHub" : "Google";
+  if (existingProfile && existingProfile.setupComplete && existingProfile.username) {
+    const synced = await claimUsernameAndSaveProfile(
+      user,
+      existingProfile.username,
+      `${pending.provider}.com`
+    );
+    return { profile: synced, linkedLabel };
+  }
+
+  return { profile: existingProfile, linkedLabel };
+}
+
 export async function loginWithEmail(
   emailInput: string,
   password: string,
@@ -216,7 +300,11 @@ export async function loginWithEmail(
       rememberMe ? browserLocalPersistence : browserSessionPersistence
     );
     const cred = await signInWithEmailAndPassword(auth, email, password);
-    const profile = await fetchUserProfile(cred.user.uid);
+    const initialProfile = await fetchUserProfile(cred.user.uid);
+    const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
+      cred.user,
+      initialProfile
+    );
 
     if (!profile || !profile.setupComplete || !profile.username) {
       return {
@@ -225,13 +313,16 @@ export async function loginWithEmail(
         suggestedName: (cred.user.displayName ?? email.split("@")[0] ?? "")
           .replace(/[^a-zA-Z0-9_]/g, "")
           .slice(0, 20),
+        providerLabel: linkedLabel ?? undefined,
       };
     }
 
     return {
       status: "authenticated",
       profile,
-      message: `Signed in as @${profile.username}.`,
+      message: linkedLabel
+        ? `Signed in and linked ${linkedLabel} to @${profile.username}.`
+        : `Signed in as @${profile.username}.`,
     };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
@@ -284,40 +375,121 @@ async function signInWithOAuthProvider(
   const label = providerName === "github" ? "GitHub" : "Google";
   try {
     await setPersistence(auth, browserLocalPersistence);
-    let user: User;
+    let user: User | null = null;
+    let desktopCredential: AuthCredential | null = null;
 
     if (isTauriRuntime()) {
       const tokens = await invoke<{
         idToken: string | null;
         accessToken: string | null;
+        conflictProvider: string | null;
+        linkEmail: string | null;
       }>("start_oauth_browser_auth", {
         provider: providerName,
         apiKey: firebaseConfig.apiKey,
         authDomain: firebaseConfig.authDomain,
       });
 
-      if (!tokens.idToken && !tokens.accessToken) {
+      desktopCredential = buildOAuthCredential(
+        providerName,
+        tokens.idToken,
+        tokens.accessToken
+      );
+
+      if (tokens.conflictProvider) {
+        const conflictEmail = tokens.linkEmail ?? "";
+        if (desktopCredential) {
+          pendingOAuthLink = {
+            provider: providerName,
+            email: conflictEmail,
+            credential: desktopCredential,
+          };
+          return {
+            status: "needs_link",
+            userEmail: conflictEmail,
+            pendingProvider: providerName,
+          };
+        }
+        throw new Error(
+          `An account already exists${conflictEmail ? ` for ${conflictEmail}` : ""} under another sign-in method. Sign in with your existing method instead.`
+        );
+      }
+
+      if (!desktopCredential) {
         throw new Error(`${label} sign-in did not return an OAuth credential.`);
       }
 
-      const credential =
-        providerName === "github"
-          ? GithubAuthProvider.credential(tokens.accessToken ?? "")
-          : GoogleAuthProvider.credential(
-              tokens.idToken ?? null,
-              tokens.accessToken ?? null
-            );
-      const cred = await signInWithCredential(auth, credential);
-      user = cred.user;
+      try {
+        const cred = await signInWithCredential(auth, desktopCredential);
+        user = cred.user;
+      } catch (credErr) {
+        const code =
+          typeof credErr === "object" && credErr !== null && "code" in credErr
+            ? String((credErr as { code: unknown }).code)
+            : "";
+        if (code === "auth/account-exists-with-different-credential") {
+          const emailFromErr = String(
+            (credErr as { customData?: { email?: unknown } })?.customData?.email ?? ""
+          );
+          pendingOAuthLink = {
+            provider: providerName,
+            email: emailFromErr,
+            credential: desktopCredential,
+          };
+          return {
+            status: "needs_link",
+            userEmail: emailFromErr,
+            pendingProvider: providerName,
+          };
+        }
+        throw credErr;
+      }
     } else {
-      const cred = await signInWithPopup(
-        auth,
-        providerName === "github" ? githubProvider : googleProvider
-      );
-      user = cred.user;
+      try {
+        const cred = await signInWithPopup(
+          auth,
+          providerName === "github" ? githubProvider : googleProvider
+        );
+        user = cred.user;
+      } catch (popupErr) {
+        const code =
+          typeof popupErr === "object" && popupErr !== null && "code" in popupErr
+            ? String((popupErr as { code: unknown }).code)
+            : "";
+        if (code === "auth/account-exists-with-different-credential") {
+          const pendingCred =
+            providerName === "github"
+              ? GithubAuthProvider.credentialFromError(popupErr as never)
+              : GoogleAuthProvider.credentialFromError(popupErr as never);
+          const emailFromErr = String(
+            (popupErr as { customData?: { email?: unknown } })?.customData?.email ?? ""
+          );
+          if (pendingCred) {
+            pendingOAuthLink = {
+              provider: providerName,
+              email: emailFromErr,
+              credential: pendingCred,
+            };
+            return {
+              status: "needs_link",
+              userEmail: emailFromErr,
+              pendingProvider: providerName,
+            };
+          }
+        }
+        throw popupErr;
+      }
     }
 
-    const profile = await fetchUserProfile(user.uid);
+    if (!user) {
+      throw new Error(`${label} authentication did not complete.`);
+    }
+
+    const initialProfile = await fetchUserProfile(user.uid);
+    const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
+      user,
+      initialProfile
+    );
     const hasPasswordLinked = user.providerData.some(
       (provider) => provider.providerId === "password"
     );
@@ -326,7 +498,9 @@ async function signInWithOAuthProvider(
       return {
         status: "authenticated",
         profile,
-        message: `Signed in as @${profile.username}.`,
+        message: linkedLabel
+          ? `Signed in and linked ${linkedLabel} to @${profile.username}.`
+          : `Signed in as @${profile.username}.`,
       };
     }
 
@@ -338,6 +512,7 @@ async function signInWithOAuthProvider(
       status: "needs_setup",
       userEmail: user.email ?? "",
       suggestedName: baseSuggestion,
+      providerLabel: label,
     };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
@@ -358,14 +533,14 @@ export async function signInWithGitHub(): Promise<AuthFlowResult> {
   return signInWithOAuthProvider("github");
 }
 
-export async function completeGoogleSetup(
+export async function completeOAuthSetup(
   usernameInput: string,
   password: string,
   confirmPassword: string
 ): Promise<AuthFlowResult> {
   const user = auth.currentUser;
   if (!user) {
-    throw new Error("Your sign-in session expired. Please sign in with Google again.");
+    throw new Error("Your sign-in session expired. Please sign in again.");
   }
 
   const username = usernameInput.trim();
@@ -387,7 +562,9 @@ export async function completeGoogleSetup(
 
     const email = user.email;
     if (!email) {
-      throw new Error("Google account did not return an email address.");
+      throw new Error(
+        "Your OAuth provider did not return an email address. Make sure your account email is visible/verified and try again."
+      );
     }
 
     const alreadyHasPassword = user.providerData.some(
@@ -419,6 +596,8 @@ export async function completeGoogleSetup(
     throw new Error(mapFirebaseError(err));
   }
 }
+
+export const completeGoogleSetup = completeOAuthSetup;
 
 const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
@@ -463,6 +642,7 @@ export async function sendPasswordReset(emailInput: string): Promise<string> {
 }
 
 export async function logoutCurrentUser(): Promise<void> {
+  pendingOAuthLink = null;
   await signOut(auth);
 }
 
@@ -496,12 +676,4 @@ export function subscribeToAuthState(
       onUpdate(null);
     }
   });
-}
-
-export async function beginOAuthLogin(provider: "github"): Promise<string> {
-  if (isTauriRuntime()) {
-    const res = await invoke<{ message: string }>("begin_oauth_login", { provider });
-    return res.message;
-  }
-  return "GitHub OAuth can be enabled in Firebase Console next — use Email or Google for now.";
 }

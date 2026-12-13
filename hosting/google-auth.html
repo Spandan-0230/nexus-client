@@ -161,6 +161,25 @@
         const target = `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback?idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}`;
         window.location.replace(target);
       } catch (err) {
+        if (err?.code === "auth/account-exists-with-different-credential") {
+          const pendingCred =
+            providerKey === "github"
+              ? GithubAuthProvider.credentialFromError(err)
+              : GoogleAuthProvider.credentialFromError(err);
+          const idToken = pendingCred?.idToken || "";
+          const accessToken = pendingCred?.accessToken || "";
+          const linkEmail = err?.customData?.email || "";
+
+          descEl.textContent = "Account exists for this email. Returning to Nexus to link your login...";
+          const target =
+            `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback` +
+            `?idToken=${encodeURIComponent(idToken)}` +
+            `&accessToken=${encodeURIComponent(accessToken)}` +
+            `&conflictProvider=${encodeURIComponent(providerKey)}` +
+            `&linkEmail=${encodeURIComponent(linkEmail)}`;
+          window.location.replace(target);
+          return;
+        }
         continueBtn.disabled = false;
         statusEl.className = "status err";
         statusEl.textContent = err?.message || `${providerLabel} sign-in failed. Try again.`;
