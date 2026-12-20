@@ -1,12 +1,6 @@
+import { useEffect, useState, type FormEvent } from "react";
 import {
-  useEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type FormEvent,
-  type KeyboardEvent,
-} from "react";
-import {
+  AlertTriangle,
   AtSign,
   Check,
   Eye,
@@ -21,10 +15,12 @@ import {
   cancelBrowserOAuth,
   clearPendingOAuthLink,
   completeOAuthSetup,
+  confirmAccountRecovery,
   evaluatePasswordStrength,
   isUsernameAvailable,
   loginWithEmail,
   logoutCurrentUser,
+  requestAccountRecoveryOtp,
   requestEmailRegistrationOtp,
   resendEmailRegistrationOtp,
   sendPasswordReset,
@@ -34,15 +30,27 @@ import {
   validateUsernameFormat,
   verifyEmailOtpAndCreateAccount,
   type NexusUserProfile,
+  type PendingDeletionInfo,
 } from "../services/authBridge";
+import { OtpCodeInput } from "./OtpCodeInput";
 import { QrLoginPanel } from "./QrLoginPanel";
 
-type AuthMode = "login" | "register" | "verify-otp" | "reset" | "complete-setup";
+type AuthMode =
+  | "login"
+  | "register"
+  | "verify-otp"
+  | "reset"
+  | "complete-setup"
+  | "recover-account";
 
 interface LoginCardProps {
   tiltX: number;
   tiltY: number;
   initialSetup?: { userEmail: string; suggestedName: string } | null;
+  initialPendingDeletion?: PendingDeletionInfo | null;
+  initialNotice?: { kind: "info" | "error"; text: string } | null;
+  onNoticeConsumed?: () => void;
+  onClearPendingDeletion?: () => void;
   onAuthenticated: (profile: NexusUserProfile) => void;
 }
 
@@ -55,15 +63,39 @@ function formatMmSs(totalSecs: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatTimeRemaining(purgeAt: number): string {
+  const diffMs = Math.max(0, purgeAt - Date.now());
+  const totalHours = Math.ceil(diffMs / (60 * 60 * 1000));
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  if (days > 0) {
+    return `${days} day${days === 1 ? "" : "s"}${hours > 0 ? ` ${hours} hr${hours === 1 ? "" : "s"}` : ""} remaining`;
+  }
+  if (totalHours > 0) {
+    return `${totalHours} hour${totalHours === 1 ? "" : "s"} remaining`;
+  }
+  return "Less than 1 hour remaining";
+}
+
 export function LoginCard({
   tiltX,
   tiltY,
   initialSetup,
+  initialPendingDeletion,
+  initialNotice,
+  onNoticeConsumed,
+  onClearPendingDeletion,
   onAuthenticated,
 }: LoginCardProps) {
-  const [mode, setMode] = useState<AuthMode>(initialSetup ? "complete-setup" : "login");
-  const [email, setEmail] = useState(initialSetup?.userEmail ?? "");
-  const [username, setUsername] = useState(initialSetup?.suggestedName ?? "");
+  const [mode, setMode] = useState<AuthMode>(
+    initialPendingDeletion ? "recover-account" : initialSetup ? "complete-setup" : "login"
+  );
+  const [email, setEmail] = useState(
+    initialPendingDeletion?.email ?? initialSetup?.userEmail ?? ""
+  );
+  const [username, setUsername] = useState(
+    initialPendingDeletion?.username ?? initialSetup?.suggestedName ?? ""
+  );
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -78,11 +110,37 @@ export function LoginCard({
   const [resendCountdown, setResendCountdown] = useState(0);
   const [otpExpiresSecs, setOtpExpiresSecs] = useState(0);
   const [otpUsernameConflict, setOtpUsernameConflict] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [deletionInfo, setDeletionInfo] = useState<PendingDeletionInfo | null>(
+    initialPendingDeletion ?? null
+  );
+  const [recoverStep, setRecoverStep] = useState<"prompt" | "password" | "otp">("prompt");
+  const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(
+    initialNotice ?? null
+  );
 
-  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const otpValue = otpDigits.join("");
   const passwordStrength = evaluatePasswordStrength(password);
+
+  useEffect(() => {
+    if (initialNotice) {
+      setFeedback(initialNotice);
+      onNoticeConsumed?.();
+    }
+  }, [initialNotice, onNoticeConsumed]);
+
+  useEffect(() => {
+    if (initialPendingDeletion) {
+      setDeletionInfo(initialPendingDeletion);
+      setEmail(initialPendingDeletion.email);
+      setUsername(initialPendingDeletion.username);
+      setPassword("");
+      setConfirmPassword("");
+      setOtpDigits(EMPTY_OTP);
+      setRecoverStep("prompt");
+      setFeedback(null);
+      setMode("recover-account");
+    }
+  }, [initialPendingDeletion]);
 
   useEffect(() => {
     if (initialSetup) {
@@ -96,22 +154,15 @@ export function LoginCard({
   }, [initialSetup]);
 
   useEffect(() => {
-    if (mode !== "verify-otp") return;
-    const focusTimer = window.setTimeout(() => {
-      otpInputRefs.current[0]?.focus();
-    }, 60);
-    return () => window.clearTimeout(focusTimer);
-  }, [mode]);
-
-  useEffect(() => {
-    if (mode !== "verify-otp") return;
+    const isOtpScreen = mode === "verify-otp" || (mode === "recover-account" && recoverStep === "otp");
+    if (!isOtpScreen) return;
     if (resendCountdown <= 0 && otpExpiresSecs <= 0) return;
     const timer = window.setInterval(() => {
       setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
       setOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [mode, resendCountdown > 0, otpExpiresSecs > 0]);
+  }, [mode, recoverStep, resendCountdown > 0, otpExpiresSecs > 0]);
 
   useEffect(() => {
     if (mode !== "register" && mode !== "complete-setup") {
@@ -150,6 +201,11 @@ export function LoginCard({
     if (next === "register" || next === "reset") {
       clearPendingOAuthLink();
     }
+    if (next !== "recover-account") {
+      setDeletionInfo(null);
+      setRecoverStep("prompt");
+      onClearPendingDeletion?.();
+    }
     setMode(next);
     setFeedback(null);
     setOtpUsernameConflict(false);
@@ -160,6 +216,18 @@ export function LoginCard({
       setResendCountdown(0);
       setOtpExpiresSecs(0);
     }
+  };
+
+  const enterPendingDeletionState = (info: PendingDeletionInfo) => {
+    setDeletionInfo(info);
+    setEmail(info.email);
+    setUsername(info.username);
+    setPassword("");
+    setConfirmPassword("");
+    setOtpDigits(EMPTY_OTP);
+    setRecoverStep("prompt");
+    setFeedback(null);
+    setMode("recover-account");
   };
 
   const applyNeedsLinkState = (userEmail: string, pendingProvider: "google" | "github") => {
@@ -175,80 +243,21 @@ export function LoginCard({
     });
   };
 
-  const applyOtpPaste = (raw: string, startIndex = 0) => {
-    const cleaned = raw.replace(/\D/g, "");
-    if (!cleaned) return;
-    setOtpDigits((prev) => {
-      const next = [...prev];
-      const offset = cleaned.length >= 6 ? 0 : startIndex;
-      const chars = cleaned.slice(0, 6 - offset).split("");
-      chars.forEach((ch, idx) => {
-        next[offset + idx] = ch;
-      });
-      const focusIdx = Math.min(5, offset + chars.length - 1);
-      window.setTimeout(() => {
-        otpInputRefs.current[focusIdx]?.focus();
-      }, 0);
-      return next;
-    });
-  };
-
-  const handleOtpDigitChange = (index: number, raw: string) => {
-    const digits = raw.replace(/\D/g, "");
-    if (!digits) {
-      setOtpDigits((prev) => {
-        const next = [...prev];
-        next[index] = "";
-        return next;
-      });
-      return;
-    }
-
-    if (digits.length > 1) {
-      applyOtpPaste(digits, index);
-      return;
-    }
-
-    setOtpDigits((prev) => {
-      const next = [...prev];
-      next[index] = digits;
-      return next;
-    });
-    if (index < 5) {
-      otpInputRefs.current[index + 1]?.focus();
-    }
-  };
-
-  const handleOtpKeyDown = (index: number, e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Backspace" && !otpDigits[index] && index > 0) {
-      e.preventDefault();
-      setOtpDigits((prev) => {
-        const next = [...prev];
-        next[index - 1] = "";
-        return next;
-      });
-      otpInputRefs.current[index - 1]?.focus();
-    } else if (e.key === "ArrowLeft" && index > 0) {
-      e.preventDefault();
-      otpInputRefs.current[index - 1]?.focus();
-    } else if (e.key === "ArrowRight" && index < 5) {
-      e.preventDefault();
-      otpInputRefs.current[index + 1]?.focus();
-    }
-  };
-
-  const handleOtpPaste = (index: number, e: ClipboardEvent<HTMLInputElement>) => {
-    e.preventDefault();
-    applyOtpPaste(e.clipboardData.getData("text"), index);
-  };
-
   const handleResendOtp = async () => {
     if (resendCountdown > 0 || resendingOtp || submitting) return;
     setResendingOtp(true);
     setFeedback(null);
     setOtpUsernameConflict(false);
     try {
-      const dispatch = await resendEmailRegistrationOtp(email, username);
+      const dispatch =
+        mode === "recover-account"
+          ? await requestAccountRecoveryOtp(email, password)
+          : await resendEmailRegistrationOtp(email, username);
+      if ("alreadyActive" in dispatch && dispatch.alreadyActive) {
+        switchMode("login");
+        setFeedback({ kind: "info", text: dispatch.message });
+        return;
+      }
       setEmail(dispatch.email);
       setOtpDigits(EMPTY_OTP);
       setResendCountdown(dispatch.resendAfterSecs);
@@ -257,13 +266,11 @@ export function LoginCard({
         kind: "info",
         text: `New 6-digit code sent to ${dispatch.email}. Check your inbox or spam folder.`,
       });
-      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 40);
     } catch (err) {
       if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
         setResendCountdown(err.retryAfterSecs);
       }
-      const text = err instanceof Error ? err.message : String(err);
-      setFeedback({ kind: "error", text });
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setResendingOtp(false);
     }
@@ -271,6 +278,12 @@ export function LoginCard({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (mode === "recover-account" && recoverStep === "prompt") {
+      setRecoverStep("password");
+      setFeedback(null);
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
     setOtpUsernameConflict(false);
@@ -280,6 +293,11 @@ export function LoginCard({
         const res = await loginWithEmail(email, password, rememberMe);
         if (res.status === "authenticated") {
           onAuthenticated(res.profile);
+        } else if (res.status === "pending_deletion") {
+          enterPendingDeletionState(res.info);
+        } else if (res.status === "purged") {
+          setPassword("");
+          setFeedback({ kind: "error", text: res.message });
         } else if (res.status === "needs_link") {
           applyNeedsLinkState(res.userEmail, res.pendingProvider);
         } else {
@@ -315,6 +333,33 @@ export function LoginCard({
         if (res.status === "authenticated") {
           onAuthenticated(res.profile);
         }
+      } else if (mode === "recover-account") {
+        if (recoverStep === "password") {
+          const dispatch = await requestAccountRecoveryOtp(email, password);
+          if (dispatch.alreadyActive) {
+            switchMode("login");
+            setFeedback({ kind: "info", text: dispatch.message });
+            return;
+          }
+          setOtpDigits(EMPTY_OTP);
+          setResendCountdown(dispatch.resendAfterSecs);
+          setOtpExpiresSecs(dispatch.expiresInSecs);
+          setRecoverStep("otp");
+          setFeedback({
+            kind: "info",
+            text: `Recovery code sent to ${dispatch.email}. Paste it below to cancel deletion.`,
+          });
+        } else {
+          const res = await confirmAccountRecovery(email, password, otpValue, true);
+          if (res.status === "authenticated") {
+            onAuthenticated(res.profile);
+          } else if (res.status === "needs_setup") {
+            setEmail(res.userEmail);
+            setUsername(res.suggestedName);
+            setPassword("");
+            setMode("complete-setup");
+          }
+        }
       } else if (mode === "complete-setup") {
         const res = await completeOAuthSetup(username, password, confirmPassword);
         if (res.status === "authenticated") {
@@ -328,20 +373,31 @@ export function LoginCard({
       if (mode === "register" && err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
         setResendCountdown(err.retryAfterSecs);
       }
-      if (mode === "verify-otp" && err instanceof AuthApiError) {
+      if ((mode === "verify-otp" || (mode === "recover-account" && recoverStep === "otp")) && err instanceof AuthApiError) {
         if (err.code === "username-taken") {
           setOtpUsernameConflict(true);
         } else if (err.code === "otp-invalid") {
           setOtpDigits(EMPTY_OTP);
-          window.setTimeout(() => otpInputRefs.current[0]?.focus(), 40);
-        } else if (err.code === "otp-expired" || err.code === "otp-exhausted" || err.code === "otp-missing") {
+        } else if (err.code === "account-purged") {
+          switchMode("login");
+          setFeedback({ kind: "error", text: err.message });
+          return;
+        } else if (
+          err.code === "otp-expired" ||
+          err.code === "otp-exhausted" ||
+          err.code === "otp-missing"
+        ) {
           setOtpDigits(EMPTY_OTP);
           setOtpExpiresSecs(0);
           setResendCountdown(0);
         }
       }
-      const text = err instanceof Error ? err.message : String(err);
-      setFeedback({ kind: "error", text });
+      if (mode === "recover-account" && err instanceof AuthApiError && err.code === "account-purged") {
+        switchMode("login");
+        setFeedback({ kind: "error", text: err.message });
+        return;
+      }
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setSubmitting(false);
     }
@@ -356,6 +412,10 @@ export function LoginCard({
       const res = provider === "github" ? await signInWithGitHub() : await signInWithGoogle();
       if (res.status === "authenticated") {
         onAuthenticated(res.profile);
+      } else if (res.status === "pending_deletion") {
+        enterPendingDeletionState(res.info);
+      } else if (res.status === "purged") {
+        setFeedback({ kind: "error", text: res.message });
       } else if (res.status === "needs_link") {
         applyNeedsLinkState(res.userEmail, res.pendingProvider);
       } else {
@@ -370,17 +430,12 @@ export function LoginCard({
         });
       }
     } catch (err) {
-      const text = err instanceof Error ? err.message : String(err);
-      setFeedback({ kind: "error", text });
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setOauthWaiting(null);
       setSubmitting(false);
     }
   };
-
-  const handleGoogleSignIn = () => handleOAuthSignIn("google");
-
-  const handleGitHubClick = () => handleOAuthSignIn("github");
 
   const handleCancelOAuth = async () => {
     await cancelBrowserOAuth();
@@ -446,7 +501,13 @@ export function LoginCard({
   const showPasswordStrength =
     (mode === "register" || mode === "complete-setup") && password.length > 0;
   const showOAuthRow = mode === "login" || mode === "register" || mode === "reset";
-  const isVerifyDisabled = submitting || resendingOtp || (mode === "verify-otp" && otpValue.length < 6);
+  const isOtpStep =
+    mode === "verify-otp" || (mode === "recover-account" && recoverStep === "otp");
+  const isPrimaryDisabled =
+    submitting ||
+    resendingOtp ||
+    (isOtpStep && otpValue.length < 6) ||
+    (mode === "recover-account" && recoverStep === "password" && !password);
 
   return (
     <div
@@ -470,7 +531,7 @@ export function LoginCard({
         </div>
 
         <div className="auth-grid">
-          {/* Left Column: Email, Username, Password, OTP Verification, OAuth */}
+          {/* Left Column: Email, Username, Password, OTP Verification, Recovery, OAuth */}
           <div>
             <div className="auth-header">
               <h1 className="auth-title">
@@ -480,9 +541,11 @@ export function LoginCard({
                     ? "Create account"
                     : mode === "verify-otp"
                       ? "Verify your email"
-                      : mode === "complete-setup"
-                        ? "Final account setup"
-                        : "Reset password"}
+                      : mode === "recover-account"
+                        ? "Recover account?"
+                        : mode === "complete-setup"
+                          ? "Final account setup"
+                          : "Reset password"}
               </h1>
               <p className="auth-subtitle">
                 {mode === "login"
@@ -491,9 +554,15 @@ export function LoginCard({
                     ? "Use any email address — we'll send a 6-digit verification code."
                     : mode === "verify-otp"
                       ? "Paste the 6-digit code from your inbox to create your account."
-                      : mode === "complete-setup"
-                        ? "Choose your unique username and password to finish."
-                        : "Enter your registered email and we will send a reset link."}
+                      : mode === "recover-account"
+                        ? recoverStep === "prompt"
+                          ? "This account is currently scheduled for deletion."
+                          : recoverStep === "password"
+                            ? "Confirm your password to receive a recovery OTP."
+                            : "Paste the 6-digit recovery code to cancel deletion."
+                        : mode === "complete-setup"
+                          ? "Choose your unique username and password to finish."
+                          : "Enter your registered email and we will send a reset link."}
               </p>
             </div>
 
@@ -517,6 +586,28 @@ export function LoginCard({
                     Change
                   </button>
                 </div>
+              ) : mode === "recover-account" ? (
+                <>
+                  <div className="danger-notice">
+                    <AlertTriangle size={16} strokeWidth={2.2} />
+                    <span>
+                      {deletionInfo ? (
+                        <>
+                          Scheduled for permanent deletion on{" "}
+                          <strong>{new Date(deletionInfo.purgeAt).toLocaleString()}</strong> (
+                          {formatTimeRemaining(deletionInfo.purgeAt)}).
+                        </>
+                      ) : (
+                        "Scheduled for permanent deletion within 7 days."
+                      )}
+                    </span>
+                  </div>
+                  <div className="verified-email-pill">
+                    <AtSign size={14} strokeWidth={2} />
+                    <span className="verified-email-text">{email}</span>
+                    {username && <span className="verified-tag">@{username}</span>}
+                  </div>
+                </>
               ) : (
                 <div className="field-group">
                   <div className="field-label-row">
@@ -569,11 +660,11 @@ export function LoginCard({
                 </div>
               )}
 
-              {mode === "verify-otp" && (
+              {isOtpStep && (
                 <div className="field-group">
                   <div className="field-label-row">
-                    <label className="field-label" htmlFor="otp-digit-0">
-                      6-Digit Verification Code
+                    <label className="field-label" htmlFor={mode === "recover-account" ? "rec-otp-0" : "otp-digit-0"}>
+                      6-Digit {mode === "recover-account" ? "Recovery" : "Verification"} Code
                       <span className="field-required">*</span>
                     </label>
                     <span className={`field-hint ${otpExpiresSecs === 0 ? "field-hint--err" : ""}`}>
@@ -583,33 +674,32 @@ export function LoginCard({
                     </span>
                   </div>
 
-                  <div className="otp-grid" role="group" aria-label="6-digit verification code">
-                    {otpDigits.map((digit, index) => (
-                      <input
-                        key={index}
-                        id={`otp-digit-${index}`}
-                        ref={(el) => {
-                          otpInputRefs.current[index] = el;
-                        }}
-                        className="otp-box"
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete={index === 0 ? "one-time-code" : "off"}
-                        maxLength={6}
-                        aria-label={`Verification digit ${index + 1}`}
-                        value={digit}
-                        disabled={submitting || resendingOtp}
-                        onChange={(e) => handleOtpDigitChange(index, e.target.value)}
-                        onKeyDown={(e) => handleOtpKeyDown(index, e)}
-                        onPaste={(e) => handleOtpPaste(index, e)}
-                      />
-                    ))}
-                  </div>
+                  <OtpCodeInput
+                    idPrefix={mode === "recover-account" ? "rec-otp" : "otp-digit"}
+                    digits={otpDigits}
+                    onChange={setOtpDigits}
+                    disabled={submitting || resendingOtp}
+                  />
 
                   <div className="otp-meta-row">
-                    <span className="field-hint">
-                      Claiming <strong>@{username.trim()}</strong>
-                    </span>
+                    {mode === "recover-account" ? (
+                      <button
+                        type="button"
+                        className="text-link"
+                        disabled={submitting || resendingOtp}
+                        onClick={() => {
+                          setRecoverStep("password");
+                          setOtpDigits(EMPTY_OTP);
+                          setFeedback(null);
+                        }}
+                      >
+                        Back
+                      </button>
+                    ) : (
+                      <span className="field-hint">
+                        Claiming <strong>@{username.trim()}</strong>
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="text-link otp-resend-btn"
@@ -629,7 +719,10 @@ export function LoginCard({
                 </div>
               )}
 
-              {mode !== "reset" && mode !== "verify-otp" && (
+              {(mode === "login" ||
+                mode === "register" ||
+                mode === "complete-setup" ||
+                (mode === "recover-account" && recoverStep === "password")) && (
                 <div className="field-group">
                   <div className="field-label-row">
                     <label className="field-label" htmlFor="auth-password">
@@ -639,6 +732,14 @@ export function LoginCard({
                       <span className="field-required">*</span>
                     </label>
                     {mode === "login" ? (
+                      <button
+                        type="button"
+                        className="text-link"
+                        onClick={() => switchMode("reset")}
+                      >
+                        Forgot password?
+                      </button>
+                    ) : mode === "recover-account" ? (
                       <button
                         type="button"
                         className="text-link"
@@ -657,7 +758,11 @@ export function LoginCard({
                       id="auth-password"
                       className="input-control"
                       type={showPassword ? "text" : "password"}
-                      autoComplete={mode === "login" ? "current-password" : "new-password"}
+                      autoComplete={
+                        mode === "login" || mode === "recover-account"
+                          ? "current-password"
+                          : "new-password"
+                      }
                       placeholder="••••••••••••"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
@@ -757,25 +862,44 @@ export function LoginCard({
                 </div>
               )}
 
-              <button type="submit" className="primary-btn" disabled={isVerifyDisabled}>
-                <span>
-                  {submitting
-                    ? mode === "register"
-                      ? "Sending Code..."
-                      : mode === "verify-otp"
-                        ? "Verifying..."
-                        : "Connecting..."
-                    : mode === "login"
-                      ? "Log In"
-                      : mode === "register"
-                        ? "Send Verification Code"
-                        : mode === "verify-otp"
-                          ? "Verify & Create Account"
-                          : mode === "complete-setup"
-                            ? "Complete Setup & Enter"
-                            : "Send Recovery Link"}
-                </span>
-              </button>
+              {mode === "recover-account" && recoverStep === "prompt" ? (
+                <div className="recovery-actions">
+                  <button type="submit" className="primary-btn">
+                    <span>Yes, Recover Account</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="modal-secondary-btn"
+                    onClick={() => switchMode("login")}
+                  >
+                    Keep Deleted &amp; Return
+                  </button>
+                </div>
+              ) : (
+                <button type="submit" className="primary-btn" disabled={isPrimaryDisabled}>
+                  <span>
+                    {submitting
+                      ? mode === "register" || (mode === "recover-account" && recoverStep === "password")
+                        ? "Sending Code..."
+                        : isOtpStep
+                          ? "Verifying..."
+                          : "Connecting..."
+                      : mode === "login"
+                        ? "Log In"
+                        : mode === "register"
+                          ? "Send Verification Code"
+                          : mode === "verify-otp"
+                            ? "Verify & Create Account"
+                            : mode === "recover-account"
+                              ? recoverStep === "password"
+                                ? "Send Recovery OTP"
+                                : "Verify & Recover Account"
+                              : mode === "complete-setup"
+                                ? "Complete Setup & Enter"
+                                : "Send Recovery Link"}
+                  </span>
+                </button>
+              )}
 
               {showOAuthRow && (
                 <>
@@ -788,7 +912,7 @@ export function LoginCard({
                       type="button"
                       className="oauth-btn"
                       disabled={submitting}
-                      onClick={() => void handleGoogleSignIn()}
+                      onClick={() => void handleOAuthSignIn("google")}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
                         <path
@@ -815,7 +939,7 @@ export function LoginCard({
                       type="button"
                       className="oauth-btn"
                       disabled={submitting}
-                      onClick={() => void handleGitHubClick()}
+                      onClick={() => void handleOAuthSignIn("github")}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
@@ -849,6 +973,15 @@ export function LoginCard({
                       Log In
                     </button>
                   </>
+                ) : mode === "recover-account" ? (
+                  recoverStep !== "prompt" ? (
+                    <>
+                      Changed your mind?{" "}
+                      <button type="button" className="text-link" onClick={() => switchMode("login")}>
+                        Back to Log In
+                      </button>
+                    </>
+                  ) : null
                 ) : mode === "complete-setup" ? (
                   <>
                     Want to switch accounts?{" "}

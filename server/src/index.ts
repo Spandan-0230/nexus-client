@@ -13,6 +13,9 @@ const PORT = Number(process.env.PORT || 4000);
 const ACTION_URL =
   process.env.FIREBASE_ACTION_URL ||
   "https://studio-9065238273-1cb46.firebaseapp.com/auth-action.html";
+const FIREBASE_WEB_API_KEY =
+  process.env.FIREBASE_WEB_API_KEY?.trim() ||
+  "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
@@ -22,14 +25,20 @@ const RATE_WINDOW_MS = 15 * 60 * 1000;
 const RESET_RATE_MAX_REQUESTS = 5;
 const OTP_SEND_RATE_MAX_REQUESTS = 8;
 const OTP_VERIFY_RATE_MAX_REQUESTS = 15;
+const STATUS_RATE_MAX_REQUESTS = 40;
+const RECOVER_LINK_RATE_MAX_REQUESTS = 15;
 
 const OTP_COLLECTION = "email_otps";
+const PENDING_DELETIONS_COLLECTION = "pending_deletions";
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 45 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_LOCK_MS = 15 * 1000;
+const DELETION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
+
+type OtpPurpose = "register" | "delete" | "recover";
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -70,12 +79,12 @@ function isValidEmail(email: string): boolean {
   return email.length >= 3 && email.length <= 254 && EMAIL_REGEX.test(email);
 }
 
-function hashEmailKey(emailLower: string): string {
-  return crypto.createHash("sha256").update(`nexus-email:${emailLower}`).digest("hex");
+function hashEmailKey(purpose: OtpPurpose, emailLower: string): string {
+  return crypto.createHash("sha256").update(`nexus-${purpose}:${emailLower}`).digest("hex");
 }
 
-function hashOtp(emailLower: string, salt: string, otp: string): string {
-  return crypto.createHash("sha256").update(`${salt}:${otp}:${emailLower}`).digest("hex");
+function hashSecret(salt: string, value: string, context: string): string {
+  return crypto.createHash("sha256").update(`${salt}:${value}:${context}`).digest("hex");
 }
 
 function generateOtp(): string {
@@ -124,6 +133,10 @@ function buildEmailExistsMessage(userRecord: admin.auth.UserRecord): {
     error: `An account with this email already exists${suffix}. Log in instead or reset your password.`,
     providers: rawProviders,
   };
+}
+
+function formatUtcDate(ms: number): string {
+  return new Date(ms).toUTCString().replace("GMT", "UTC");
 }
 
 function initFirebaseAdmin(): void {
@@ -197,9 +210,15 @@ function buildCustomActionLink(firebaseLink: string): string {
   return target.toString();
 }
 
-function renderResetEmailHtml(resetLink: string, recipientEmail: string): string {
-  const safeLink = escapeHtml(resetLink);
-  const safeEmail = escapeHtml(recipientEmail);
+function buildRecoveryActionLink(uid: string, token: string): string {
+  const target = new URL(ACTION_URL);
+  target.searchParams.set("mode", "recoverDeletedAccount");
+  target.searchParams.set("uid", uid);
+  target.searchParams.set("token", token);
+  return target.toString();
+}
+
+function renderEmailShell(badgeText: string, title: string, innerHtml: string): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="UTF-8" /></head>
@@ -208,18 +227,10 @@ function renderResetEmailHtml(resetLink: string, recipientEmail: string): string
     <tr>
       <td style="padding:32px 28px;">
         <div style="display:inline-block;padding:6px 14px;border-radius:999px;background-color:#ffffff;color:#0a0a0a;font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;margin-bottom:20px;">
-          N &middot; NEXUS ACCESS
+          ${escapeHtml(badgeText)}
         </div>
-        <h1 style="margin:0 0 10px;font-size:22px;line-height:1.25;color:#f7f7f8;">Reset your password</h1>
-        <p style="margin:0 0 22px;font-size:14px;line-height:1.55;color:#a0a0a5;">
-          We received a request to reset the password for <strong style="color:#ffffff;">${safeEmail}</strong>. Click below to choose a new password.
-        </p>
-        <a href="${safeLink}" style="display:inline-block;padding:13px 24px;border-radius:11px;background-color:#ffffff;color:#0a0a0a;font-size:14px;font-weight:700;text-decoration:none;">
-          Reset Password &rarr;
-        </a>
-        <p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#6b6b70;">
-          If you didn't request this, you can safely ignore this email. This link expires automatically.
-        </p>
+        <h1 style="margin:0 0 10px;font-size:22px;line-height:1.25;color:#f7f7f8;">${escapeHtml(title)}</h1>
+        ${innerHtml}
       </td>
     </tr>
   </table>
@@ -227,38 +238,504 @@ function renderResetEmailHtml(resetLink: string, recipientEmail: string): string
 </html>`;
 }
 
-function renderOtpEmailHtml(otp: string, recipientEmail: string, username: string): string {
+function renderResetEmailHtml(resetLink: string, recipientEmail: string): string {
+  const safeLink = escapeHtml(resetLink);
+  const safeEmail = escapeHtml(recipientEmail);
+  return renderEmailShell(
+    "N · NEXUS ACCESS",
+    "Reset your password",
+    `<p style="margin:0 0 22px;font-size:14px;line-height:1.55;color:#a0a0a5;">
+       We received a request to reset the password for <strong style="color:#ffffff;">${safeEmail}</strong>. Click below to choose a new password.
+     </p>
+     <a href="${safeLink}" style="display:inline-block;padding:13px 24px;border-radius:11px;background-color:#ffffff;color:#0a0a0a;font-size:14px;font-weight:700;text-decoration:none;">
+       Reset Password &rarr;
+     </a>
+     <p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#6b6b70;">
+       If you didn't request this, you can safely ignore this email. This link expires automatically.
+     </p>`
+  );
+}
+
+function renderOtpEmailHtml(
+  otp: string,
+  recipientEmail: string,
+  username: string,
+  purpose: OtpPurpose
+): string {
   const safeEmail = escapeHtml(recipientEmail);
   const safeUsername = escapeHtml(username);
   const spacedOtp = escapeHtml(otp.split("").join(" "));
-  return `<!doctype html>
-<html lang="en">
-<head><meta charset="UTF-8" /></head>
-<body style="margin:0;padding:32px 16px;background-color:#000000;color:#f7f7f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:460px;margin:0 auto;background-color:#0b0b0d;border:1px solid #26262a;border-radius:24px;">
-    <tr>
-      <td style="padding:32px 28px;">
-        <div style="display:inline-block;padding:6px 14px;border-radius:999px;background-color:#ffffff;color:#0a0a0a;font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;margin-bottom:20px;">
-          N &middot; NEXUS ACCESS
-        </div>
-        <h1 style="margin:0 0 10px;font-size:22px;line-height:1.25;color:#f7f7f8;">Verify your email</h1>
-        <p style="margin:0 0 20px;font-size:14px;line-height:1.55;color:#a0a0a5;">
-          Enter this 6-digit code in the Nexus app to finish creating <strong style="color:#ffffff;">@${safeUsername}</strong> with <strong style="color:#ffffff;">${safeEmail}</strong>.
-        </p>
-        <div style="margin:0 0 20px;padding:18px 16px;border-radius:14px;background-color:#141418;border:1px solid #2d2d33;text-align:center;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:30px;font-weight:700;letter-spacing:0.18em;color:#ffffff;">
-          ${spacedOtp}
-        </div>
-        <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;color:#a0a0a5;">
-          This code expires in <strong style="color:#f7f7f8;">10 minutes</strong> and can only be used once.
-        </p>
-        <p style="margin:0;font-size:12px;line-height:1.5;color:#6b6b70;">
-          If you didn't request this code, ignore this email. Never share your verification code with anyone.
-        </p>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+
+  const title =
+    purpose === "delete"
+      ? "Confirm account deletion"
+      : purpose === "recover"
+        ? "Recover your account"
+        : "Verify your email";
+
+  const intro =
+    purpose === "delete"
+      ? `Enter this 6-digit code in Nexus to schedule deletion for <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>). You will have <strong style="color:#f7f7f8;">7 days</strong> to recover it before permanent removal.`
+      : purpose === "recover"
+        ? `Enter this 6-digit code in Nexus to cancel deletion and recover <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>).`
+        : `Enter this 6-digit code in the Nexus app to finish creating <strong style="color:#ffffff;">@${safeUsername}</strong> with <strong style="color:#ffffff;">${safeEmail}</strong>.`;
+
+  const footer =
+    purpose === "delete"
+      ? "If you did NOT request deletion, do not share this code and reset your password immediately."
+      : "If you didn't request this code, ignore this email. Never share your verification code with anyone.";
+
+  return renderEmailShell(
+    "N · NEXUS SECURITY",
+    title,
+    `<p style="margin:0 0 20px;font-size:14px;line-height:1.55;color:#a0a0a5;">${intro}</p>
+     <div style="margin:0 0 20px;padding:18px 16px;border-radius:14px;background-color:#141418;border:1px solid #2d2d33;text-align:center;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:30px;font-weight:700;letter-spacing:0.18em;color:#ffffff;">
+       ${spacedOtp}
+     </div>
+     <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;color:#a0a0a5;">
+       This code expires in <strong style="color:#f7f7f8;">10 minutes</strong> and can only be used once.
+     </p>
+     <p style="margin:0;font-size:12px;line-height:1.5;color:#6b6b70;">${footer}</p>`
+  );
+}
+
+function renderDeletionScheduledEmailHtml(
+  recipientEmail: string,
+  username: string,
+  purgeAtMs: number,
+  recoveryLink: string
+): string {
+  const safeEmail = escapeHtml(recipientEmail);
+  const safeUsername = escapeHtml(username);
+  const safeDate = escapeHtml(formatUtcDate(purgeAtMs));
+  const safeLink = escapeHtml(recoveryLink);
+
+  return renderEmailShell(
+    "N · ACCOUNT DELETION",
+    "Your account is scheduled for deletion",
+    `<p style="margin:0 0 14px;font-size:14px;line-height:1.55;color:#a0a0a5;">
+       Your Nexus account <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>) has been scheduled for deletion.
+     </p>
+     <div style="margin:0 0 20px;padding:12px 14px;border-radius:12px;background-color:#141418;border:1px solid #3c1f22;color:#ffb3b6;font-size:13px;line-height:1.5;">
+       <strong>7-day recovery window:</strong> You have until <strong>${safeDate}</strong> to recover your account. After that, your profile and username will be permanently deleted.
+     </div>
+     <p style="margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#a0a0a5;">
+       If you did <strong style="color:#ffffff;">not</strong> request this deletion—or changed your mind—you can cancel deletion and recover your account immediately in your browser:
+     </p>
+     <a href="${safeLink}" style="display:inline-block;padding:13px 24px;border-radius:11px;background-color:#ffffff;color:#0a0a0a;font-size:14px;font-weight:700;text-decoration:none;">
+       Recover Account Immediately &rarr;
+     </a>
+     <p style="margin:22px 0 0;font-size:12px;line-height:1.5;color:#6b6b70;">
+       You can also recover inside the Nexus app by logging in before the 7-day window ends and verifying with your password and a 6-digit email code.
+     </p>`
+  );
+}
+
+function renderAccountRecoveredEmailHtml(
+  recipientEmail: string,
+  username: string,
+  viaBrowser: boolean
+): string {
+  const safeEmail = escapeHtml(recipientEmail);
+  const safeUsername = escapeHtml(username);
+  const methodNote = viaBrowser
+    ? "using the immediate recovery link in your email"
+    : "inside the Nexus app";
+
+  return renderEmailShell(
+    "N · ACCOUNT RECOVERED",
+    "Deletion cancelled",
+    `<p style="margin:0 0 16px;font-size:14px;line-height:1.55;color:#a0a0a5;">
+       Your Nexus account <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>) has been recovered ${methodNote}. The 7-day deletion timer has been removed.
+     </p>
+     <p style="margin:0;font-size:12.5px;line-height:1.5;color:#6b6b70;">
+       If you did not request the original deletion, we strongly recommend resetting your password right away from the Nexus login screen.
+     </p>`
+  );
+}
+
+async function verifyBearerIdToken(req: express.Request): Promise<admin.auth.DecodedIdToken | null> {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  if (!token) return null;
+  try {
+    return await admin.auth().verifyIdToken(token, true);
+  } catch {
+    return null;
+  }
+}
+
+async function verifyFirebasePassword(
+  email: string,
+  password: string
+): Promise<{ ok: true; uid: string } | { ok: false; error: string }> {
+  const resp = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email,
+        password,
+        returnSecureToken: false,
+      }),
+    }
+  );
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    localId?: string;
+    error?: { message?: string };
+  };
+
+  if (resp.ok && data.localId) {
+    return { ok: true, uid: data.localId };
+  }
+
+  const msg = String(data.error?.message || "");
+  if (
+    msg.includes("INVALID_LOGIN_CREDENTIALS") ||
+    msg.includes("INVALID_PASSWORD") ||
+    msg.includes("EMAIL_NOT_FOUND")
+  ) {
+    return { ok: false, error: "Incorrect password." };
+  }
+  if (msg.includes("TOO_MANY_ATTEMPTS_TRY_LATER")) {
+    return { ok: false, error: "Too many password attempts. Please wait a moment and try again." };
+  }
+  if (msg.includes("USER_DISABLED")) {
+    return { ok: false, error: "This account is currently disabled." };
+  }
+  return { ok: false, error: "Could not verify password. Please try again." };
+}
+
+async function purgeAccountPermanently(
+  uid: string,
+  fallbackUsernameLower?: string,
+  fallbackEmail?: string
+): Promise<void> {
+  const db = admin.firestore();
+  const userRef = db.collection("users").doc(uid);
+  const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(uid);
+
+  const [userSnap, pendingSnap] = await Promise.all([userRef.get(), pendingRef.get()]);
+  const usernameLower = String(
+    userSnap.data()?.usernameLower ||
+      pendingSnap.data()?.usernameLower ||
+      fallbackUsernameLower ||
+      ""
+  ).toLowerCase();
+  const emailLower = normalizeEmail(
+    userSnap.data()?.email || pendingSnap.data()?.email || fallbackEmail || ""
+  );
+
+  if (usernameLower) {
+    const unameRef = db.collection("usernames").doc(usernameLower);
+    await db
+      .runTransaction(async (tx) => {
+        const unameSnap = await tx.get(unameRef);
+        if (unameSnap.exists && unameSnap.data()?.uid === uid) {
+          tx.delete(unameRef);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  const deletes: Promise<unknown>[] = [
+    userRef.delete().catch(() => undefined),
+    pendingRef.delete().catch(() => undefined),
+  ];
+
+  if (emailLower) {
+    for (const purpose of ["register", "delete", "recover"] as OtpPurpose[]) {
+      deletes.push(
+        db.collection(OTP_COLLECTION).doc(hashEmailKey(purpose, emailLower)).delete().catch(() => undefined)
+      );
+    }
+  }
+
+  await Promise.all(deletes);
+
+  try {
+    await admin.auth().deleteUser(uid);
+  } catch (err) {
+    if (extractFirebaseErrorCode(err) !== "auth/user-not-found") {
+      throw err;
+    }
+  }
+}
+
+async function getActivePendingDeletion(uid: string): Promise<
+  | { state: "none" }
+  | { state: "purged" }
+  | {
+      state: "pending";
+      data: {
+        uid: string;
+        email: string;
+        username: string;
+        usernameLower: string;
+        purgeAt: number;
+        requestedAt: number;
+      };
+    }
+> {
+  const db = admin.firestore();
+  const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(uid);
+  const snap = await pendingRef.get();
+  if (!snap.exists) return { state: "none" };
+
+  const raw = snap.data() ?? {};
+  const purgeAt = Number(raw.purgeAt ?? 0);
+  const requestedAt = Number(raw.requestedAt ?? 0);
+  const email = normalizeEmail(raw.email);
+  const username = String(raw.username ?? "");
+  const usernameLower = String(raw.usernameLower ?? "").toLowerCase();
+
+  if (!purgeAt || Date.now() >= purgeAt) {
+    await purgeAccountPermanently(uid, usernameLower, email);
+    return { state: "purged" };
+  }
+
+  return {
+    state: "pending",
+    data: {
+      uid,
+      email,
+      username,
+      usernameLower,
+      purgeAt,
+      requestedAt,
+    },
+  };
+}
+
+async function issueScopedOtp(opts: {
+  purpose: OtpPurpose;
+  email: string;
+  username: string;
+  uid?: string;
+}): Promise<{ ok: true; expiresInSecs: number; resendAfterSecs: number } | { ok: false; status: number; error: string; retryAfterSecs?: number }> {
+  const db = admin.firestore();
+  const emailHash = hashEmailKey(opts.purpose, opts.email);
+  const otpRef = db.collection(OTP_COLLECTION).doc(emailHash);
+  const existingOtpSnap = await otpRef.get();
+  const now = Date.now();
+
+  if (existingOtpSnap.exists) {
+    const resendAvailableAt = Number(existingOtpSnap.data()?.resendAvailableAt ?? 0);
+    if (resendAvailableAt > now) {
+      const retryAfterSecs = Math.max(1, Math.ceil((resendAvailableAt - now) / 1000));
+      return {
+        ok: false,
+        status: 429,
+        error: `Please wait ${retryAfterSecs}s before requesting another code.`,
+        retryAfterSecs,
+      };
+    }
+  }
+
+  const otp = generateOtp();
+  const salt = crypto.randomBytes(16).toString("hex");
+  const otpHash = hashSecret(salt, otp, `${opts.purpose}:${opts.email}`);
+  const expiresAt = now + OTP_TTL_MS;
+  const resendAvailableAt = now + OTP_RESEND_COOLDOWN_MS;
+
+  await otpRef.set({
+    purpose: opts.purpose,
+    emailHash,
+    uid: opts.uid || "",
+    usernameLower: opts.username.toLowerCase(),
+    salt,
+    otpHash,
+    expiresAt,
+    resendAvailableAt,
+    attempts: 0,
+    verifyingUntil: 0,
+    createdAt: now,
+  });
+
+  const subject =
+    opts.purpose === "delete"
+      ? "Confirm your Nexus account deletion"
+      : opts.purpose === "recover"
+        ? "Recover your Nexus account"
+        : "Your Nexus verification code";
+
+  const textBody =
+    opts.purpose === "delete"
+      ? `Your Nexus account deletion verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes. Once confirmed, you have 7 days to recover your account before permanent deletion.\n\nIf you did not request this, do not share this code and reset your password immediately.`
+      : opts.purpose === "recover"
+        ? `Your Nexus account recovery code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and cancels your scheduled account deletion.`
+        : `Your Nexus verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and can only be used once. Never share this code with anyone.`;
+
+  try {
+    const { from, transporter } = createMailer();
+    await transporter.sendMail({
+      from,
+      to: opts.email,
+      subject,
+      text: textBody,
+      html: renderOtpEmailHtml(otp, opts.email, opts.username, opts.purpose),
+    });
+  } catch (mailErr) {
+    await otpRef.delete().catch(() => undefined);
+    throw mailErr;
+  }
+
+  return {
+    ok: true,
+    expiresInSecs: Math.floor(OTP_TTL_MS / 1000),
+    resendAfterSecs: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+  };
+}
+
+async function consumeScopedOtpCheck(opts: {
+  purpose: OtpPurpose;
+  email: string;
+  otp: string;
+  expectedUid?: string;
+  checkUsernameFree?: string;
+}): Promise<
+  | { status: "ok"; otpRef: FirebaseFirestore.DocumentReference }
+  | { status: "error"; http: number; error: string; code: string }
+> {
+  const db = admin.firestore();
+  const otpRef = db.collection(OTP_COLLECTION).doc(hashEmailKey(opts.purpose, opts.email));
+  const unameRef = opts.checkUsernameFree
+    ? db.collection("usernames").doc(opts.checkUsernameFree.toLowerCase())
+    : null;
+
+  const result = await db.runTransaction<{
+    status: "ok" | "error";
+    http?: number;
+    error?: string;
+    code?: string;
+  }>(async (tx) => {
+    const reads: Promise<FirebaseFirestore.DocumentSnapshot>[] = [tx.get(otpRef)];
+    if (unameRef) reads.push(tx.get(unameRef));
+    const [otpSnap, unameSnap] = await Promise.all(reads);
+
+    if (!otpSnap.exists) {
+      return {
+        status: "error",
+        http: 400,
+        error: "No active verification code found. Request a new code.",
+        code: "otp-missing",
+      };
+    }
+
+    const data = otpSnap.data() ?? {};
+    const now = Date.now();
+    const storedPurpose = String(data.purpose ?? "register");
+    const storedUid = String(data.uid ?? "");
+    const expiresAt = Number(data.expiresAt ?? 0);
+    const attempts = Number(data.attempts ?? 0);
+    const verifyingUntil = Number(data.verifyingUntil ?? 0);
+    const salt = String(data.salt ?? "");
+    const storedHash = String(data.otpHash ?? "");
+
+    if (storedPurpose !== opts.purpose) {
+      return {
+        status: "error",
+        http: 400,
+        error: "Verification code does not match this action. Request a new code.",
+        code: "otp-missing",
+      };
+    }
+
+    if (opts.expectedUid && storedUid && storedUid !== opts.expectedUid) {
+      return {
+        status: "error",
+        http: 403,
+        error: "Verification code belongs to a different account.",
+        code: "otp-missing",
+      };
+    }
+
+    if (!expiresAt || now > expiresAt) {
+      tx.delete(otpRef);
+      return {
+        status: "error",
+        http: 400,
+        error: "This verification code has expired. Request a new code.",
+        code: "otp-expired",
+      };
+    }
+
+    if (attempts >= OTP_MAX_ATTEMPTS) {
+      tx.delete(otpRef);
+      return {
+        status: "error",
+        http: 429,
+        error: "Too many incorrect attempts. Request a new verification code.",
+        code: "otp-exhausted",
+      };
+    }
+
+    if (verifyingUntil > now) {
+      return {
+        status: "error",
+        http: 409,
+        error: "Verification is already in progress. Please wait a moment.",
+        code: "otp-busy",
+      };
+    }
+
+    // Legacy register OTPs created before purpose namespacing hashed `${salt}:${otp}:${email}`
+    const candidateHash = hashSecret(salt, opts.otp, `${opts.purpose}:${opts.email}`);
+    const legacyHash =
+      opts.purpose === "register"
+        ? hashSecret(salt, opts.otp, opts.email)
+        : "";
+    const matched =
+      safeEqualHex(storedHash, candidateHash) ||
+      (Boolean(legacyHash) && safeEqualHex(storedHash, legacyHash));
+
+    if (!matched) {
+      const nextAttempts = attempts + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        tx.delete(otpRef);
+        return {
+          status: "error",
+          http: 429,
+          error: "Too many incorrect attempts. Request a new verification code.",
+          code: "otp-exhausted",
+        };
+      }
+      tx.update(otpRef, { attempts: nextAttempts });
+      const left = OTP_MAX_ATTEMPTS - nextAttempts;
+      return {
+        status: "error",
+        http: 400,
+        error: `Invalid verification code. ${left} attempt${left === 1 ? "" : "s"} remaining.`,
+        code: "otp-invalid",
+      };
+    }
+
+    if (unameSnap?.exists) {
+      return {
+        status: "error",
+        http: 409,
+        error: `Username @${opts.checkUsernameFree} was just taken. Go back and pick another username.`,
+        code: "username-taken",
+      };
+    }
+
+    tx.update(otpRef, { verifyingUntil: now + OTP_LOCK_MS });
+    return { status: "ok" };
+  });
+
+  if (result.status === "error") {
+    return {
+      status: "error",
+      http: result.http ?? 400,
+      error: result.error ?? "Verification failed.",
+      code: result.code ?? "otp-invalid",
+    };
+  }
+
+  return { status: "ok", otpRef };
 }
 
 initFirebaseAdmin();
@@ -271,6 +748,8 @@ app.use(express.json({ limit: "16kb" }));
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "nexus-auth-server" });
 });
+
+/* ================= Email-Only Registration OTP ================= */
 
 app.post("/api/auth/email-otp/send", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
@@ -296,89 +775,69 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
   }
 
   const usernameLower = username.toLowerCase();
-  const emailHash = hashEmailKey(email);
   const db = admin.firestore();
-  const otpRef = db.collection(OTP_COLLECTION).doc(emailHash);
 
   try {
     try {
       const existingUser = await admin.auth().getUserByEmail(email);
-      const { error, providers } = buildEmailExistsMessage(existingUser);
-      res.status(409).json({
-        error,
-        code: "auth/email-already-in-use",
-        providers,
-      });
-      return;
+      const pendingState = await getActivePendingDeletion(existingUser.uid);
+      if (pendingState.state === "pending") {
+        res.status(409).json({
+          error:
+            "This email belongs to an account scheduled for deletion (7-day recovery window). Log in to recover it instead.",
+          code: "account-pending-deletion",
+        });
+        return;
+      }
+      if (pendingState.state === "none") {
+        const { error, providers } = buildEmailExistsMessage(existingUser);
+        res.status(409).json({
+          error,
+          code: "auth/email-already-in-use",
+          providers,
+        });
+        return;
+      }
     } catch (lookupErr) {
       if (extractFirebaseErrorCode(lookupErr) !== "auth/user-not-found") {
         throw lookupErr;
       }
     }
 
-    const [unameSnap, existingOtpSnap] = await Promise.all([
-      db.collection("usernames").doc(usernameLower).get(),
-      otpRef.get(),
-    ]);
-
+    const unameSnap = await db.collection("usernames").doc(usernameLower).get();
     if (unameSnap.exists) {
-      res.status(409).json({
-        error: `Username @${username} is already taken.`,
-        code: "username-taken",
-      });
-      return;
-    }
-
-    const now = Date.now();
-    if (existingOtpSnap.exists) {
-      const resendAvailableAt = Number(existingOtpSnap.data()?.resendAvailableAt ?? 0);
-      if (resendAvailableAt > now) {
-        const retryAfterSecs = Math.max(1, Math.ceil((resendAvailableAt - now) / 1000));
-        res.status(429).json({
-          error: `Please wait ${retryAfterSecs}s before requesting another code.`,
-          retryAfterSecs,
+      const ownerUid = String(unameSnap.data()?.uid ?? "");
+      const ownerPending = ownerUid ? await getActivePendingDeletion(ownerUid) : { state: "none" as const };
+      if (ownerPending.state !== "purged") {
+        res.status(409).json({
+          error:
+            ownerPending.state === "pending"
+              ? `Username @${username} is temporarily reserved during a 7-day deletion window.`
+              : `Username @${username} is already taken.`,
+          code: "username-taken",
         });
         return;
       }
     }
 
-    const otp = generateOtp();
-    const salt = crypto.randomBytes(16).toString("hex");
-    const otpHash = hashOtp(email, salt, otp);
-    const expiresAt = now + OTP_TTL_MS;
-    const resendAvailableAt = now + OTP_RESEND_COOLDOWN_MS;
-
-    await otpRef.set({
-      emailHash,
-      usernameLower,
-      salt,
-      otpHash,
-      expiresAt,
-      resendAvailableAt,
-      attempts: 0,
-      verifyingUntil: 0,
-      createdAt: now,
+    const dispatch = await issueScopedOtp({
+      purpose: "register",
+      email,
+      username,
     });
-
-    try {
-      const { from, transporter } = createMailer();
-      await transporter.sendMail({
-        from,
-        to: email,
-        subject: "Your Nexus verification code",
-        text: `Your Nexus verification code for @${username} (${email}) is: ${otp}\n\nThis code expires in 10 minutes and can only be used once. Never share this code with anyone.`,
-        html: renderOtpEmailHtml(otp, email, username),
+    if (!dispatch.ok) {
+      res.status(dispatch.status).json({
+        error: dispatch.error,
+        retryAfterSecs: dispatch.retryAfterSecs,
       });
-    } catch (mailErr) {
-      await otpRef.delete().catch(() => undefined);
-      throw mailErr;
+      return;
     }
 
     res.json({
       ok: true,
       email,
-      expiresInSecs: Math.floor(OTP_TTL_MS / 1000),
-      resendAfterSecs: Math.floor(OTP_RESEND_COOLDOWN_MS / 1000),
+      expiresInSecs: dispatch.expiresInSecs,
+      resendAfterSecs: dispatch.resendAfterSecs,
       message: `Verification code sent to ${email}.`,
     });
   } catch (err) {
@@ -429,119 +888,46 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
   }
 
   const usernameLower = username.toLowerCase();
-  const emailHash = hashEmailKey(email);
   const db = admin.firestore();
-  const otpRef = db.collection(OTP_COLLECTION).doc(emailHash);
   const unameRef = db.collection("usernames").doc(usernameLower);
 
-  type CheckOutcome =
-    | { status: "ok" }
-    | { status: "error"; http: number; error: string; code?: string };
-
   let createdUid: string | null = null;
-  let lockAcquired = false;
+  let lockRef: FirebaseFirestore.DocumentReference | null = null;
 
   try {
-    const check = await db.runTransaction<CheckOutcome>(async (tx) => {
-      const [otpSnap, unameSnap] = await Promise.all([tx.get(otpRef), tx.get(unameRef)]);
-      if (!otpSnap.exists) {
-        return {
-          status: "error",
-          http: 400,
-          error: "No active verification code found. Request a new code.",
-          code: "otp-missing",
-        };
-      }
-
-      const data = otpSnap.data() ?? {};
-      const now = Date.now();
-      const expiresAt = Number(data.expiresAt ?? 0);
-      const attempts = Number(data.attempts ?? 0);
-      const verifyingUntil = Number(data.verifyingUntil ?? 0);
-      const salt = String(data.salt ?? "");
-      const storedHash = String(data.otpHash ?? "");
-
-      if (!expiresAt || now > expiresAt) {
-        tx.delete(otpRef);
-        return {
-          status: "error",
-          http: 400,
-          error: "This verification code has expired. Request a new code.",
-          code: "otp-expired",
-        };
-      }
-
-      if (attempts >= OTP_MAX_ATTEMPTS) {
-        tx.delete(otpRef);
-        return {
-          status: "error",
-          http: 429,
-          error: "Too many incorrect attempts. Request a new verification code.",
-          code: "otp-exhausted",
-        };
-      }
-
-      if (verifyingUntil > now) {
-        return {
-          status: "error",
-          http: 409,
-          error: "Verification is already in progress. Please wait a moment.",
-        };
-      }
-
-      const candidateHash = hashOtp(email, salt, otp);
-      if (!safeEqualHex(storedHash, candidateHash)) {
-        const nextAttempts = attempts + 1;
-        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
-          tx.delete(otpRef);
-          return {
-            status: "error",
-            http: 429,
-            error: "Too many incorrect attempts. Request a new verification code.",
-            code: "otp-exhausted",
-          };
-        }
-        tx.update(otpRef, { attempts: nextAttempts });
-        const left = OTP_MAX_ATTEMPTS - nextAttempts;
-        return {
-          status: "error",
-          http: 400,
-          error: `Invalid verification code. ${left} attempt${left === 1 ? "" : "s"} remaining.`,
-          code: "otp-invalid",
-        };
-      }
-
-      if (unameSnap.exists) {
-        return {
-          status: "error",
-          http: 409,
-          error: `Username @${username} was just taken. Go back and pick another username.`,
-          code: "username-taken",
-        };
-      }
-
-      tx.update(otpRef, { verifyingUntil: now + OTP_LOCK_MS });
-      return { status: "ok" };
+    const check = await consumeScopedOtpCheck({
+      purpose: "register",
+      email,
+      otp,
+      checkUsernameFree: username,
     });
-
     if (check.status === "error") {
       res.status(check.http).json({ error: check.error, code: check.code });
       return;
     }
-
-    lockAcquired = true;
+    lockRef = check.otpRef;
 
     try {
       const existingUser = await admin.auth().getUserByEmail(email);
-      await otpRef.delete().catch(() => undefined);
-      lockAcquired = false;
-      const { error, providers } = buildEmailExistsMessage(existingUser);
-      res.status(409).json({
-        error,
-        code: "auth/email-already-in-use",
-        providers,
-      });
-      return;
+      const pendingState = await getActivePendingDeletion(existingUser.uid);
+      if (pendingState.state !== "purged") {
+        await lockRef.delete().catch(() => undefined);
+        lockRef = null;
+        if (pendingState.state === "pending") {
+          res.status(409).json({
+            error: "This email belongs to an account scheduled for deletion. Log in to recover it instead.",
+            code: "account-pending-deletion",
+          });
+          return;
+        }
+        const { error, providers } = buildEmailExistsMessage(existingUser);
+        res.status(409).json({
+          error,
+          code: "auth/email-already-in-use",
+          providers,
+        });
+        return;
+      }
     } catch (lookupErr) {
       if (extractFirebaseErrorCode(lookupErr) !== "auth/user-not-found") {
         throw lookupErr;
@@ -558,11 +944,14 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
 
     const userRef = db.collection("users").doc(userRecord.uid);
     const serverNow = admin.firestore.FieldValue.serverTimestamp();
+    const otpRefToDelete = check.otpRef;
 
     await db.runTransaction(async (tx) => {
       const freshUnameSnap = await tx.get(unameRef);
       if (freshUnameSnap.exists) {
-        const conflictErr = new Error(`Username @${username} was just taken. Go back and pick another username.`);
+        const conflictErr = new Error(
+          `Username @${username} was just taken. Go back and pick another username.`
+        );
         (conflictErr as { code?: string }).code = "username-taken";
         throw conflictErr;
       }
@@ -583,10 +972,10 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
         updatedAt: serverNow,
       });
 
-      tx.delete(otpRef);
+      tx.delete(otpRefToDelete);
     });
 
-    lockAcquired = false;
+    lockRef = null;
     createdUid = null;
 
     res.status(201).json({
@@ -605,8 +994,8 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
     if (createdUid) {
       await admin.auth().deleteUser(createdUid).catch(() => undefined);
     }
-    if (lockAcquired) {
-      await otpRef.update({ verifyingUntil: 0 }).catch(() => undefined);
+    if (lockRef) {
+      await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
     }
 
     const code = extractFirebaseErrorCode(err);
@@ -638,6 +1027,517 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
   }
 });
 
+/* ================= Account Status & 7-Day Soft Deletion ================= */
+
+app.post("/api/auth/account/status", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("acct-status", clientIp, STATUS_RATE_MAX_REQUESTS)) {
+    res.status(429).json({ error: "Too many status requests." });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  try {
+    const state = await getActivePendingDeletion(decoded.uid);
+    if (state.state === "none") {
+      res.json({ ok: true, status: "active" });
+      return;
+    }
+    if (state.state === "purged") {
+      res.json({ ok: true, status: "purged" });
+      return;
+    }
+    res.json({
+      ok: true,
+      status: "pending_deletion",
+      email: state.data.email,
+      username: state.data.username,
+      purgeAt: state.data.purgeAt,
+      requestedAt: state.data.requestedAt,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to check account status.";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/auth/account/delete/send-otp", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("del-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many deletion requests. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!password) {
+    res.status(400).json({ error: "Enter your current password to continue." });
+    return;
+  }
+
+  try {
+    const userRecord = await admin.auth().getUser(decoded.uid);
+    const email = normalizeEmail(userRecord.email);
+    if (!email) {
+      res.status(400).json({ error: "Account email is missing." });
+      return;
+    }
+
+    const hasPassword = userRecord.providerData.some((p) => p.providerId === "password");
+    if (!hasPassword) {
+      res.status(400).json({
+        error: "Please set a password on your account before requesting deletion.",
+      });
+      return;
+    }
+
+    const pwCheck = await verifyFirebasePassword(email, password);
+    if (!pwCheck.ok || pwCheck.uid !== decoded.uid) {
+      res.status(401).json({ error: pwCheck.ok ? "Incorrect password." : pwCheck.error });
+      return;
+    }
+
+    const userSnap = await admin.firestore().collection("users").doc(decoded.uid).get();
+    const username = String(userSnap.data()?.username || userRecord.displayName || email.split("@")[0]);
+
+    const dispatch = await issueScopedOtp({
+      purpose: "delete",
+      email,
+      username,
+      uid: decoded.uid,
+    });
+    if (!dispatch.ok) {
+      res.status(dispatch.status).json({
+        error: dispatch.error,
+        retryAfterSecs: dispatch.retryAfterSecs,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      email,
+      expiresInSecs: dispatch.expiresInSecs,
+      resendAfterSecs: dispatch.resendAfterSecs,
+      message: `Deletion verification code sent to ${email}.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to send deletion verification code.";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/auth/account/delete/confirm", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("del-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many deletion attempts. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const otp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\s+/g, "") : "";
+  if (!password) {
+    res.status(400).json({ error: "Enter your current password." });
+    return;
+  }
+  if (!OTP_REGEX.test(otp)) {
+    res.status(400).json({ error: "Enter the 6-digit verification code from your email." });
+    return;
+  }
+
+  let lockRef: FirebaseFirestore.DocumentReference | null = null;
+  try {
+    const userRecord = await admin.auth().getUser(decoded.uid);
+    const email = normalizeEmail(userRecord.email);
+    if (!email) {
+      res.status(400).json({ error: "Account email is missing." });
+      return;
+    }
+
+    const pwCheck = await verifyFirebasePassword(email, password);
+    if (!pwCheck.ok || pwCheck.uid !== decoded.uid) {
+      res.status(401).json({ error: pwCheck.ok ? "Incorrect password." : pwCheck.error });
+      return;
+    }
+
+    const check = await consumeScopedOtpCheck({
+      purpose: "delete",
+      email,
+      otp,
+      expectedUid: decoded.uid,
+    });
+    if (check.status === "error") {
+      res.status(check.http).json({ error: check.error, code: check.code });
+      return;
+    }
+    lockRef = check.otpRef;
+
+    const db = admin.firestore();
+    const userSnap = await db.collection("users").doc(decoded.uid).get();
+    const username = String(userSnap.data()?.username || userRecord.displayName || email.split("@")[0]);
+    const usernameLower = String(userSnap.data()?.usernameLower || username.toLowerCase());
+
+    const now = Date.now();
+    const purgeAt = now + DELETION_GRACE_MS;
+    const recoveryToken = crypto.randomBytes(32).toString("base64url");
+    const recoverySalt = crypto.randomBytes(16).toString("hex");
+    const recoveryTokenHash = hashSecret(recoverySalt, recoveryToken, `recover-link:${decoded.uid}`);
+
+    const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(decoded.uid);
+    await db.runTransaction(async (tx) => {
+      tx.set(pendingRef, {
+        uid: decoded.uid,
+        email,
+        username,
+        usernameLower,
+        requestedAt: now,
+        purgeAt,
+        recoverySalt,
+        recoveryTokenHash,
+      });
+      tx.delete(lockRef!);
+    });
+    lockRef = null;
+
+    await admin.auth().revokeRefreshTokens(decoded.uid).catch(() => undefined);
+
+    const recoveryLink = buildRecoveryActionLink(decoded.uid, recoveryToken);
+    try {
+      const { from, transporter } = createMailer();
+      await transporter.sendMail({
+        from,
+        to: email,
+        subject: "Your Nexus account is scheduled for deletion (7 days to recover)",
+        text: `Your Nexus account @${username} (${email}) is scheduled for deletion.\n\nYou have 7 days (until ${formatUtcDate(purgeAt)}) to recover your account before permanent deletion.\n\nIf you did NOT request this deletion or want to cancel immediately, open this link in your browser:\n\n${recoveryLink}\n\nYou can also log in inside the Nexus app within 7 days to recover it using your password and a 6-digit email OTP.`,
+        html: renderDeletionScheduledEmailHtml(email, username, purgeAt, recoveryLink),
+      });
+    } catch {
+      // Deletion is already safely scheduled; do not fail confirmation on transient email alert issues.
+    }
+
+    res.json({
+      ok: true,
+      purgeAt,
+      message: "Account scheduled for deletion. You have 7 days to recover it before permanent removal.",
+    });
+  } catch (err) {
+    if (lockRef) {
+      await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
+    }
+    const message = err instanceof Error ? err.message : "Failed to schedule account deletion.";
+    res.status(500).json({ error: message });
+  }
+});
+
+/* ================= Account Recovery (In-App Password+OTP & Browser Link) ================= */
+
+app.post("/api/auth/account/recover/send-otp", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("rec-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many recovery requests. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
+
+  const email = normalizeEmail(req.body?.email);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: "Enter a valid email address." });
+    return;
+  }
+  if (!password) {
+    res.status(400).json({ error: "Enter your account password to recover." });
+    return;
+  }
+
+  try {
+    const pwCheck = await verifyFirebasePassword(email, password);
+    if (!pwCheck.ok) {
+      res.status(401).json({ error: pwCheck.error });
+      return;
+    }
+
+    const pendingState = await getActivePendingDeletion(pwCheck.uid);
+    if (pendingState.state === "purged") {
+      res.status(410).json({
+        error: "The 7-day recovery window has expired and this account was permanently deleted.",
+        code: "account-purged",
+      });
+      return;
+    }
+    if (pendingState.state === "none") {
+      res.json({
+        ok: true,
+        alreadyActive: true,
+        message: "This account is already active. You can log in now.",
+      });
+      return;
+    }
+
+    const dispatch = await issueScopedOtp({
+      purpose: "recover",
+      email,
+      username: pendingState.data.username || email.split("@")[0],
+      uid: pwCheck.uid,
+    });
+    if (!dispatch.ok) {
+      res.status(dispatch.status).json({
+        error: dispatch.error,
+        retryAfterSecs: dispatch.retryAfterSecs,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      email,
+      expiresInSecs: dispatch.expiresInSecs,
+      resendAfterSecs: dispatch.resendAfterSecs,
+      message: `Recovery verification code sent to ${email}.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to send recovery code.";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/auth/account/recover/confirm", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("rec-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many recovery attempts. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
+
+  const email = normalizeEmail(req.body?.email);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const otp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\s+/g, "") : "";
+
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: "Enter a valid email address." });
+    return;
+  }
+  if (!password) {
+    res.status(400).json({ error: "Enter your account password." });
+    return;
+  }
+  if (!OTP_REGEX.test(otp)) {
+    res.status(400).json({ error: "Enter the 6-digit recovery code from your email." });
+    return;
+  }
+
+  let lockRef: FirebaseFirestore.DocumentReference | null = null;
+  try {
+    const pwCheck = await verifyFirebasePassword(email, password);
+    if (!pwCheck.ok) {
+      res.status(401).json({ error: pwCheck.error });
+      return;
+    }
+
+    const pendingState = await getActivePendingDeletion(pwCheck.uid);
+    if (pendingState.state === "purged") {
+      res.status(410).json({
+        error: "The 7-day recovery window has expired and this account was permanently deleted.",
+        code: "account-purged",
+      });
+      return;
+    }
+
+    const check = await consumeScopedOtpCheck({
+      purpose: "recover",
+      email,
+      otp,
+      expectedUid: pwCheck.uid,
+    });
+    if (check.status === "error") {
+      res.status(check.http).json({ error: check.error, code: check.code });
+      return;
+    }
+    lockRef = check.otpRef;
+
+    const db = admin.firestore();
+    const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(pwCheck.uid);
+    await db.runTransaction(async (tx) => {
+      tx.delete(pendingRef);
+      tx.delete(lockRef!);
+    });
+    lockRef = null;
+
+    const username =
+      pendingState.state === "pending"
+        ? pendingState.data.username
+        : email.split("@")[0];
+
+    try {
+      const { from, transporter } = createMailer();
+      await transporter.sendMail({
+        from,
+        to: email,
+        subject: "Your Nexus account has been recovered",
+        text: `Your Nexus account @${username} (${email}) has been recovered inside the Nexus app. The 7-day deletion timer has been removed.\n\nIf you did not request the original deletion, reset your password right away.`,
+        html: renderAccountRecoveredEmailHtml(email, username, false),
+      });
+    } catch {
+      // Recovery already succeeded.
+    }
+
+    res.json({
+      ok: true,
+      message: `Welcome back! @${username} has been recovered and deletion was cancelled.`,
+    });
+  } catch (err) {
+    if (lockRef) {
+      await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
+    }
+    const message = err instanceof Error ? err.message : "Failed to recover account.";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/auth/account/recover-link", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("rec-link", clientIp, RECOVER_LINK_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many recovery link attempts. Please wait a few minutes and try again.",
+    });
+    return;
+  }
+
+  const uid = typeof req.body?.uid === "string" ? req.body.uid.trim() : "";
+  const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
+  if (!uid || !token || token.length < 20) {
+    res.status(400).json({ error: "Invalid recovery link." });
+    return;
+  }
+
+  const db = admin.firestore();
+  const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(uid);
+
+  try {
+    const snap = await pendingRef.get();
+    if (!snap.exists) {
+      res.status(404).json({
+        error: "This recovery link has already been used or no deletion is currently pending.",
+      });
+      return;
+    }
+
+    const raw = snap.data() ?? {};
+    const purgeAt = Number(raw.purgeAt ?? 0);
+    const email = normalizeEmail(raw.email);
+    const username = String(raw.username ?? "");
+    const usernameLower = String(raw.usernameLower ?? "").toLowerCase();
+    const recoverySalt = String(raw.recoverySalt ?? "");
+    const storedHash = String(raw.recoveryTokenHash ?? "");
+
+    if (!purgeAt || Date.now() >= purgeAt) {
+      await purgeAccountPermanently(uid, usernameLower, email);
+      res.status(410).json({
+        error: "The 7-day recovery window has expired and this account has been permanently deleted.",
+      });
+      return;
+    }
+
+    const candidateHash = hashSecret(recoverySalt, token, `recover-link:${uid}`);
+    if (!safeEqualHex(storedHash, candidateHash)) {
+      res.status(403).json({ error: "Invalid or expired recovery token." });
+      return;
+    }
+
+    await db.runTransaction(async (tx) => {
+      tx.delete(pendingRef);
+      if (email) {
+        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("recover", email)));
+        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("delete", email)));
+      }
+    });
+
+    try {
+      const { from, transporter } = createMailer();
+      if (email) {
+        await transporter.sendMail({
+          from,
+          to: email,
+          subject: "Your Nexus account has been recovered",
+          text: `Your Nexus account @${username} (${email}) has been recovered immediately via your email recovery link. The 7-day deletion timer has been removed.\n\nIf you did not request the original deletion, please reset your password right away.`,
+          html: renderAccountRecoveredEmailHtml(email, username, true),
+        });
+      }
+    } catch {
+      // Recovery already succeeded.
+    }
+
+    res.json({
+      ok: true,
+      email,
+      username,
+      message: `Account @${username} has been recovered and the 7-day deletion timer is cancelled.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not recover account.";
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post("/api/auth/account/purge-expired", async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  if (!cronSecret || req.headers.authorization !== `Bearer ${cronSecret}`) {
+    res.status(401).json({ error: "Unauthorized." });
+    return;
+  }
+
+  try {
+    const now = Date.now();
+    const expiredSnap = await admin
+      .firestore()
+      .collection(PENDING_DELETIONS_COLLECTION)
+      .where("purgeAt", "<=", now)
+      .limit(50)
+      .get();
+
+    let purged = 0;
+    for (const docSnap of expiredSnap.docs) {
+      const data = docSnap.data();
+      await purgeAccountPermanently(
+        docSnap.id,
+        String(data.usernameLower ?? ""),
+        String(data.email ?? "")
+      );
+      purged += 1;
+    }
+
+    res.json({ ok: true, purged });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to purge expired accounts.";
+    res.status(500).json({ error: message });
+  }
+});
+
+/* ================= Password Reset ================= */
+
 app.post("/api/auth/password-reset", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
   if (isRateLimited("reset", clientIp, RESET_RATE_MAX_REQUESTS)) {
@@ -652,7 +1552,14 @@ app.post("/api/auth/password-reset", async (req, res) => {
   }
 
   try {
-    await admin.auth().getUserByEmail(email);
+    const userRecord = await admin.auth().getUserByEmail(email);
+    const pendingState = await getActivePendingDeletion(userRecord.uid);
+    if (pendingState.state === "purged") {
+      res.status(404).json({
+        error: "No account is registered with this email.",
+      });
+      return;
+    }
 
     const firebaseLink = await admin.auth().generatePasswordResetLink(email, {
       url: ACTION_URL,

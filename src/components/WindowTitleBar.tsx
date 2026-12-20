@@ -4,7 +4,11 @@ import { Minus, Square, X } from "lucide-react";
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-export function WindowControls() {
+interface WindowControlsProps {
+  variant?: "default" | "circular";
+}
+
+export function WindowControls({ variant = "default" }: WindowControlsProps) {
   const handleMinimize = async () => {
     if (!isTauriRuntime()) return;
     await getCurrentWindow().minimize();
@@ -20,11 +24,15 @@ export function WindowControls() {
     await getCurrentWindow().close();
   };
 
+  const btnClass = variant === "circular" ? "dash-icon-btn" : "win-btn";
+  const closeClass =
+    variant === "circular" ? "dash-icon-btn dash-icon-btn--close" : "win-btn win-btn--close";
+
   return (
     <div className="window-controls">
       <button
         type="button"
-        className="win-btn"
+        className={btnClass}
         aria-label="Minimize window"
         title="Minimize"
         onClick={handleMinimize}
@@ -33,7 +41,7 @@ export function WindowControls() {
       </button>
       <button
         type="button"
-        className="win-btn"
+        className={btnClass}
         aria-label="Maximize or restore window"
         title="Maximize"
         onClick={handleToggleMaximize}
@@ -42,7 +50,7 @@ export function WindowControls() {
       </button>
       <button
         type="button"
-        className="win-btn win-btn--close"
+        className={closeClass}
         aria-label="Close window"
         title="Close"
         onClick={handleClose}

@@ -40,10 +40,19 @@ export interface NexusUserProfile {
   setupComplete: boolean;
 }
 
+export interface PendingDeletionInfo {
+  email: string;
+  username: string;
+  purgeAt: number;
+  requestedAt: number;
+}
+
 export type AuthFlowResult =
   | { status: "authenticated"; profile: NexusUserProfile; message: string }
   | { status: "needs_setup"; userEmail: string; suggestedName: string; providerLabel?: string }
-  | { status: "needs_link"; userEmail: string; pendingProvider: "google" | "github" };
+  | { status: "needs_link"; userEmail: string; pendingProvider: "google" | "github" }
+  | { status: "pending_deletion"; info: PendingDeletionInfo }
+  | { status: "purged"; message: string };
 
 export interface OtpDispatchResult {
   email: string;
@@ -371,6 +380,14 @@ export async function loginWithEmail(
       rememberMe ? browserLocalPersistence : browserSessionPersistence
     );
     const cred = await signInWithEmailAndPassword(auth, email, password);
+
+    const deletionState = await checkPendingDeletionStatus(cred.user);
+    if (deletionState) {
+      pendingOAuthLink = null;
+      await signOut(auth).catch(() => undefined);
+      return deletionState;
+    }
+
     const initialProfile = await fetchUserProfile(cred.user.uid);
     const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
       cred.user,
@@ -402,7 +419,8 @@ export async function loginWithEmail(
 
 async function postAuthApi<T extends Record<string, unknown>>(
   endpoint: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  bearerToken?: string
 ): Promise<T> {
   if (!AUTH_API_URL) {
     throw new AuthApiError(
@@ -412,11 +430,16 @@ async function postAuthApi<T extends Record<string, unknown>>(
     );
   }
 
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+
   let response: Response;
   try {
     response = await fetch(`${AUTH_API_URL}${endpoint}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
     });
   } catch {
@@ -440,7 +463,7 @@ async function postAuthApi<T extends Record<string, unknown>>(
 
   if (response.status === 404 && !payload.error) {
     throw new AuthApiError(
-      "Email verification endpoint is not deployed on the server yet. Deploy the latest server/ update to Vercel and try again.",
+      "Verification endpoint is not deployed on the server yet. Deploy the latest server/ update to Vercel and try again.",
       404,
       "endpoint-not-deployed"
     );
@@ -452,6 +475,189 @@ async function postAuthApi<T extends Record<string, unknown>>(
     payload.code,
     typeof payload.retryAfterSecs === "number" ? payload.retryAfterSecs : undefined
   );
+}
+
+async function checkPendingDeletionStatus(
+  user: User
+): Promise<Extract<AuthFlowResult, { status: "pending_deletion" | "purged" }> | null> {
+  if (!AUTH_API_URL) return null;
+  try {
+    const idToken = await user.getIdToken();
+    const payload = await postAuthApi<{
+      ok: boolean;
+      status: "active" | "pending_deletion" | "purged";
+      email?: string;
+      username?: string;
+      purgeAt?: number;
+      requestedAt?: number;
+    }>("/api/auth/account/status", {}, idToken);
+
+    if (payload.status === "pending_deletion" && payload.purgeAt) {
+      return {
+        status: "pending_deletion",
+        info: {
+          email: payload.email || user.email || "",
+          username: payload.username || user.displayName || "",
+          purgeAt: payload.purgeAt,
+          requestedAt: payload.requestedAt || Date.now(),
+        },
+      };
+    }
+
+    if (payload.status === "purged") {
+      return {
+        status: "purged",
+        message: "This account was permanently deleted after the 7-day grace period.",
+      };
+    }
+
+    return null;
+  } catch (err) {
+    if (
+      err instanceof AuthApiError &&
+      (err.code === "network-error" || err.code === "endpoint-not-deployed")
+    ) {
+      return null;
+    }
+    return null;
+  }
+}
+
+export async function requestAccountDeletionOtp(
+  password: string
+): Promise<OtpDispatchResult> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error("Your session expired. Please sign in again.");
+  }
+  if (!password) {
+    throw new Error("Enter your current password to continue.");
+  }
+
+  const idToken = await user.getIdToken();
+  const payload = await postAuthApi<{
+    ok: boolean;
+    email?: string;
+    expiresInSecs?: number;
+    resendAfterSecs?: number;
+    message?: string;
+  }>("/api/auth/account/delete/send-otp", { password }, idToken);
+
+  const fallbackEmail = user.email || "";
+  return {
+    email: payload.email || fallbackEmail,
+    expiresInSecs: Number(payload.expiresInSecs ?? 600),
+    resendAfterSecs: Number(payload.resendAfterSecs ?? 45),
+    message: payload.message || `Deletion verification code sent to ${fallbackEmail}.`,
+  };
+}
+
+export async function confirmAccountDeletion(
+  password: string,
+  otpInput: string
+): Promise<{ purgeAt: number; message: string }> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error("Your session expired. Please sign in again.");
+  }
+  if (!password) {
+    throw new Error("Enter your current password.");
+  }
+  const otp = otpInput.replace(/\s+/g, "");
+  if (!OTP_REGEX.test(otp)) {
+    throw new Error("Enter the 6-digit verification code sent to your email.");
+  }
+
+  const idToken = await user.getIdToken();
+  const payload = await postAuthApi<{
+    ok: boolean;
+    purgeAt: number;
+    message?: string;
+  }>("/api/auth/account/delete/confirm", { password, otp }, idToken);
+
+  pendingOAuthLink = null;
+  await signOut(auth).catch(() => undefined);
+
+  return {
+    purgeAt: payload.purgeAt,
+    message:
+      payload.message ||
+      "Account scheduled for deletion. You have 7 days to recover it before permanent removal.",
+  };
+}
+
+export async function requestAccountRecoveryOtp(
+  emailInput: string,
+  password: string
+): Promise<OtpDispatchResult & { alreadyActive?: boolean }> {
+  const email = emailInput.trim().toLowerCase();
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
+  if (!password) throw new Error("Enter your account password.");
+
+  const payload = await postAuthApi<{
+    ok: boolean;
+    alreadyActive?: boolean;
+    email?: string;
+    expiresInSecs?: number;
+    resendAfterSecs?: number;
+    message?: string;
+  }>("/api/auth/account/recover/send-otp", { email, password });
+
+  return {
+    alreadyActive: Boolean(payload.alreadyActive),
+    email: payload.email || email,
+    expiresInSecs: Number(payload.expiresInSecs ?? 600),
+    resendAfterSecs: Number(payload.resendAfterSecs ?? 45),
+    message: payload.message || `Recovery code sent to ${email}.`,
+  };
+}
+
+export async function confirmAccountRecovery(
+  emailInput: string,
+  password: string,
+  otpInput: string,
+  rememberMe = true
+): Promise<AuthFlowResult> {
+  const email = emailInput.trim().toLowerCase();
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
+  if (!password) throw new Error("Enter your account password.");
+  const otp = otpInput.replace(/\s+/g, "");
+  if (!OTP_REGEX.test(otp)) {
+    throw new Error("Enter the 6-digit recovery code sent to your email.");
+  }
+
+  const payload = await postAuthApi<{
+    ok: boolean;
+    message?: string;
+  }>("/api/auth/account/recover/confirm", { email, password, otp });
+
+  try {
+    await setPersistence(
+      auth,
+      rememberMe ? browserLocalPersistence : browserSessionPersistence
+    );
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const profile = await fetchUserProfile(cred.user.uid);
+    if (!profile || !profile.setupComplete || !profile.username) {
+      return {
+        status: "needs_setup",
+        userEmail: cred.user.email ?? email,
+        suggestedName: (cred.user.displayName ?? email.split("@")[0] ?? "")
+          .replace(/[^a-zA-Z0-9_]/g, "")
+          .slice(0, 20),
+      };
+    }
+
+    return {
+      status: "authenticated",
+      profile,
+      message: payload.message || `Welcome back! @${profile.username} has been recovered.`,
+    };
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
 }
 
 export async function requestEmailRegistrationOtp(
@@ -674,6 +880,13 @@ async function signInWithOAuthProvider(
       throw new Error(`${label} authentication did not complete.`);
     }
 
+    const deletionState = await checkPendingDeletionStatus(user);
+    if (deletionState) {
+      pendingOAuthLink = null;
+      await signOut(auth).catch(() => undefined);
+      return deletionState;
+    }
+
     const initialProfile = await fetchUserProfile(user.uid);
     const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
       user,
@@ -835,6 +1048,14 @@ export function subscribeToAuthState(
       return;
     }
     try {
+      const deletionState = await checkPendingDeletionStatus(user);
+      if (deletionState) {
+        pendingOAuthLink = null;
+        await signOut(auth).catch(() => undefined);
+        onUpdate(deletionState);
+        return;
+      }
+
       const profile = await fetchUserProfile(user.uid);
       const hasPassword = user.providerData.some((p) => p.providerId === "password");
       if (profile && profile.setupComplete && profile.username && hasPassword) {

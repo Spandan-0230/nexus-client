@@ -6,6 +6,7 @@ import {
   logoutCurrentUser,
   subscribeToAuthState,
   type NexusUserProfile,
+  type PendingDeletionInfo,
 } from "./services/authBridge";
 
 export default function App() {
@@ -16,6 +17,8 @@ export default function App() {
     userEmail: string;
     suggestedName: string;
   } | null>(null);
+  const [pendingDeletion, setPendingDeletion] = useState<PendingDeletionInfo | null>(null);
+  const [authNotice, setAuthNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [blackout, setBlackout] = useState(false);
   const transitionTimerRef = useRef<number | null>(null);
 
@@ -27,6 +30,8 @@ export default function App() {
     transitionTimerRef.current = window.setTimeout(() => {
       setProfile(nextProfile);
       setPendingSetup(null);
+      setPendingDeletion(null);
+      setAuthNotice(null);
       window.setTimeout(() => {
         setBlackout(false);
       }, 60);
@@ -44,12 +49,23 @@ export default function App() {
       if (state.status === "authenticated") {
         setProfile(state.profile);
         setPendingSetup(null);
+        setPendingDeletion(null);
       } else if (state.status === "needs_setup") {
         setProfile(null);
+        setPendingDeletion(null);
         setPendingSetup({
           userEmail: state.userEmail,
           suggestedName: state.suggestedName,
         });
+      } else if (state.status === "pending_deletion") {
+        setProfile(null);
+        setPendingSetup(null);
+        setPendingDeletion(state.info);
+      } else if (state.status === "purged") {
+        setProfile(null);
+        setPendingSetup(null);
+        setPendingDeletion(null);
+        setAuthNotice({ kind: "error", text: state.message });
       } else {
         setProfile(null);
         setPendingSetup(null);
@@ -88,6 +104,25 @@ export default function App() {
     await logoutCurrentUser();
     setProfile(null);
     setPendingSetup(null);
+    setPendingDeletion(null);
+    setAuthNotice(null);
+    window.setTimeout(() => {
+      setBlackout(false);
+    }, 60);
+  };
+
+  const handleAccountDeleted = async (message: string) => {
+    if (transitionTimerRef.current) {
+      window.clearTimeout(transitionTimerRef.current);
+    }
+    setBlackout(true);
+    await new Promise<void>((resolve) => {
+      transitionTimerRef.current = window.setTimeout(resolve, 300);
+    });
+    setProfile(null);
+    setPendingSetup(null);
+    setPendingDeletion(null);
+    setAuthNotice({ kind: "info", text: message });
     window.setTimeout(() => {
       setBlackout(false);
     }, 60);
@@ -102,7 +137,11 @@ export default function App() {
       {!authReady ? (
         <div className="startup-black" />
       ) : profile ? (
-        <Dashboard profile={profile} onLogout={handleLogout} />
+        <Dashboard
+          profile={profile}
+          onLogout={handleLogout}
+          onAccountDeleted={handleAccountDeleted}
+        />
       ) : (
         <>
           <WindowTitleBar />
@@ -111,6 +150,10 @@ export default function App() {
               tiltX={pointerOffset.x}
               tiltY={-pointerOffset.y}
               initialSetup={pendingSetup}
+              initialPendingDeletion={pendingDeletion}
+              initialNotice={authNotice}
+              onNoticeConsumed={() => setAuthNotice(null)}
+              onClearPendingDeletion={() => setPendingDeletion(null)}
               onAuthenticated={transitionToProfile}
             />
           </main>

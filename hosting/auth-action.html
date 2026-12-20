@@ -433,6 +433,23 @@
         </form>
       </div>
 
+      <!-- Account recovery confirmation view -->
+      <div id="recoverView" class="state-center hidden">
+        <div class="state-badge">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+        </div>
+        <h1 class="auth-title">Recover your account</h1>
+        <p class="auth-subtitle" style="margin-bottom:20px;">
+          Cancel the scheduled deletion immediately and restore full access to your Nexus account. If you didn&apos;t request deletion, we recommend changing your password afterward.
+        </p>
+        <div id="recoverError" class="feedback-banner feedback-banner--error hidden" style="width:100%;margin-bottom:14px;text-align:left;" role="alert"></div>
+        <button id="recoverConfirmBtn" type="button" class="primary-btn" style="width:100%;">
+          <span>Recover Account Immediately</span>
+        </button>
+      </div>
+
       <!-- Success state -->
       <div id="successView" class="state-center hidden">
         <div class="state-badge">
@@ -473,6 +490,9 @@
     const params = new URLSearchParams(window.location.search);
     const mode = params.get("mode");
     const oobCode = params.get("oobCode");
+    const recoveryUid = params.get("uid");
+    const recoveryToken = params.get("token");
+    const AUTH_API_URL = "https://nexus-client-eta.vercel.app";
 
     const firebaseConfig = {
       apiKey: params.get("apiKey") || "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
@@ -486,6 +506,9 @@
 
     const loadingView = document.getElementById("loadingView");
     const resetView = document.getElementById("resetView");
+    const recoverView = document.getElementById("recoverView");
+    const recoverConfirmBtn = document.getElementById("recoverConfirmBtn");
+    const recoverError = document.getElementById("recoverError");
     const successView = document.getElementById("successView");
     const errorView = document.getElementById("errorView");
 
@@ -531,7 +554,7 @@
     newPasswordEl.addEventListener("input", () => updateStrength(newPasswordEl.value));
 
     function showOnly(view) {
-      [loadingView, resetView, successView, errorView].forEach((el) => el.classList.add("hidden"));
+      [loadingView, resetView, recoverView, successView, errorView].forEach((el) => el.classList.add("hidden"));
       view.classList.remove("hidden");
     }
 
@@ -589,7 +612,42 @@
       }
     });
 
+    recoverConfirmBtn.addEventListener("click", async () => {
+      recoverError.classList.add("hidden");
+      recoverConfirmBtn.disabled = true;
+      recoverConfirmBtn.querySelector("span").textContent = "Recovering...";
+      try {
+        const resp = await fetch(`${AUTH_API_URL}/api/auth/account/recover-link`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uid: recoveryUid, token: recoveryToken }),
+        });
+        const payload = await resp.json().catch(() => ({}));
+        if (!resp.ok || !payload.ok) {
+          throw new Error(payload.error || "Could not recover account.");
+        }
+        successTitle.textContent = "Account recovered";
+        successText.textContent =
+          `Your account${payload.username ? " @" + payload.username : ""} has been recovered and the 7-day deletion timer is cancelled. Return to Nexus to sign in. If you did not request deletion, reset your password right away.`;
+        showOnly(successView);
+      } catch (err) {
+        recoverConfirmBtn.disabled = false;
+        recoverConfirmBtn.querySelector("span").textContent = "Recover Account Immediately";
+        recoverError.textContent = err?.message || "Could not recover account.";
+        recoverError.classList.remove("hidden");
+      }
+    });
+
     async function init() {
+      if (mode === "recoverDeletedAccount") {
+        if (!recoveryUid || !recoveryToken) {
+          showError("Missing recovery credentials. Please open the full link from your deletion email.");
+          return;
+        }
+        showOnly(recoverView);
+        return;
+      }
+
       if (!oobCode || !mode) {
         showError("Missing security action code. Please open the full link from your email.");
         return;
