@@ -22,9 +22,24 @@ import {
   X,
 } from "lucide-react";
 import { DeleteAccountModal } from "./DeleteAccountModal";
-import { SelfDmInfoPanel, SelfDmView, type SelfMessage } from "./SelfDmView";
+import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
+import {
+  deleteEncryptedSelfMessage,
+  inspectSyncVault,
+  migrateLegacyLocalMessages,
+  setupNewSyncVault,
+  subscribeSelfMessages,
+  unlockExistingSyncVault,
+  uploadEncryptedMedia,
+  upsertEncryptedSelfMessage,
+  type AttachmentMeta,
+  type ReplyRef,
+  type SelfMessage,
+  type VaultStatus,
+} from "../services/chatSync";
+import { getOrCreateIdentityKeyPair, type VaultMeta } from "../services/e2ee";
 
 interface DashboardProps {
   profile: NexusUserProfile;
@@ -40,22 +55,13 @@ interface NavEntry {
   tab: FriendsTab;
 }
 
-function loadStoredMessages(storageKey: string): SelfMessage[] {
+function readBoolPref(key: string, fallback: boolean): boolean {
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is SelfMessage =>
-        item !== null &&
-        typeof item === "object" &&
-        typeof item.id === "string" &&
-        typeof item.text === "string" &&
-        typeof item.timestamp === "string"
-    );
+    const raw = localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return raw === "1";
   } catch {
-    return [];
+    return fallback;
   }
 }
 
@@ -77,27 +83,137 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const [loggingOut, setLoggingOut] = useState(false);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
 
-  const storageKey = `nexus_self_dm_${profile.uid}`;
-  const [selfMessages, setSelfMessages] = useState<SelfMessage[]>(() =>
-    loadStoredMessages(storageKey)
+  const savedSpacePrefKey = `nexus_saved_space_open_${profile.uid}`;
+  const skipDeletePrefKey = `nexus_skip_delete_msg_confirm_${profile.uid}`;
+
+  const [savedSpaceOpen, setSavedSpaceOpen] = useState(() =>
+    readBoolPref(savedSpacePrefKey, true)
+  );
+  const [skipDeleteConfirm, setSkipDeleteConfirm] = useState(() =>
+    readBoolPref(skipDeletePrefKey, false)
   );
 
+  // Zero-knowledge encrypted Firestore sync state
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus>("checking");
+  const [vaultMeta, setVaultMeta] = useState<VaultMeta | null>(null);
+  const [vaultKey, setVaultKey] = useState<CryptoKey | null>(null);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [vaultAttempt, setVaultAttempt] = useState(0);
+  const [selfMessages, setSelfMessages] = useState<SelfMessage[]>([]);
+  const [decryptFailures, setDecryptFailures] = useState(0);
+
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const messagesRef = useRef<SelfMessage[]>([]);
+  messagesRef.current = selfMessages;
 
   const displayName = profile.username || profile.email.split("@")[0] || "User";
   const initial = displayName.charAt(0).toUpperCase();
 
   useEffect(() => {
-    setSelfMessages(loadStoredMessages(storageKey));
-  }, [storageKey]);
+    setSavedSpaceOpen(readBoolPref(savedSpacePrefKey, true));
+  }, [savedSpacePrefKey]);
 
   useEffect(() => {
+    setSkipDeleteConfirm(readBoolPref(skipDeletePrefKey, false));
+  }, [skipDeletePrefKey]);
+
+  // Inspect vault state (auto-unlocks silently when device key is already cached in IndexedDB)
+  useEffect(() => {
+    let active = true;
+    setVaultStatus("checking");
+    setVaultError(null);
+    setVaultKey(null);
+    setVaultMeta(null);
+
+    void inspectSyncVault(profile.uid).then((result) => {
+      if (!active) return;
+      if (result.status === "needs_setup") {
+        setVaultStatus("needs_setup");
+      } else if (result.status === "needs_unlock") {
+        setVaultMeta(result.meta);
+        setVaultStatus("needs_unlock");
+      } else if (result.status === "unlocked") {
+        setVaultMeta(result.meta);
+        setVaultKey(result.key);
+        setVaultStatus("unlocked");
+        void getOrCreateIdentityKeyPair(profile.uid);
+        void migrateLegacyLocalMessages(profile.uid, result.key);
+      } else {
+        setVaultError(result.message);
+        setVaultStatus("error");
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [profile.uid, vaultAttempt]);
+
+  // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
+  useEffect(() => {
+    if (vaultStatus !== "unlocked" || !vaultKey) return;
+    const unsubscribe = subscribeSelfMessages(
+      profile.uid,
+      vaultKey,
+      (msgs, failures) => {
+        setSelfMessages(msgs);
+        setDecryptFailures(failures);
+      },
+      (errMsg) => {
+        setVaultError(errMsg);
+      }
+    );
+    return () => unsubscribe();
+  }, [profile.uid, vaultStatus, vaultKey]);
+
+  const handleSetupVault = useCallback(
+    async (passphrase: string) => {
+      const { meta, key } = await setupNewSyncVault(profile.uid, passphrase);
+      setVaultMeta(meta);
+      setVaultKey(key);
+      setVaultStatus("unlocked");
+      setVaultError(null);
+      void getOrCreateIdentityKeyPair(profile.uid);
+      await migrateLegacyLocalMessages(profile.uid, key);
+    },
+    [profile.uid]
+  );
+
+  const handleUnlockVault = useCallback(
+    async (passphrase: string) => {
+      if (!vaultMeta) {
+        throw new Error("Vault metadata not loaded yet. Please retry.");
+      }
+      const key = await unlockExistingSyncVault(profile.uid, passphrase, vaultMeta);
+      setVaultKey(key);
+      setVaultStatus("unlocked");
+      setVaultError(null);
+      void getOrCreateIdentityKeyPair(profile.uid);
+      await migrateLegacyLocalMessages(profile.uid, key);
+    },
+    [profile.uid, vaultMeta]
+  );
+
+  const handleToggleSavedSpace = useCallback(() => {
+    setSavedSpaceOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(savedSpacePrefKey, next ? "1" : "0");
+      } catch {
+        // ignore storage quota failures
+      }
+      return next;
+    });
+  }, [savedSpacePrefKey]);
+
+  const handleConfirmSkipDelete = useCallback(() => {
+    setSkipDeleteConfirm(true);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(selfMessages));
+      localStorage.setItem(skipDeletePrefKey, "1");
     } catch {
       // ignore storage quota failures
     }
-  }, [selfMessages, storageKey]);
+  }, [skipDeletePrefKey]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -142,14 +258,6 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const canGoBack = historyIndex > 0;
   const canGoForward = historyIndex < navHistory.length - 1;
 
-  const handleGoBack = () => {
-    if (canGoBack) setHistoryIndex((i) => i - 1);
-  };
-
-  const handleGoForward = () => {
-    if (canGoForward) setHistoryIndex((i) => i + 1);
-  };
-
   const showSelfDmRow = useMemo(() => {
     const q = convoQuery.trim().toLowerCase();
     if (!q) return true;
@@ -161,37 +269,100 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     );
   }, [convoQuery, displayName]);
 
-  const handleSendSelfMessage = useCallback((text: string) => {
-    const nowDate = new Date();
-    const timestamp = nowDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    setSelfMessages((prev) => [
-      ...prev,
-      {
-        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  const handleSendSelfMessage = useCallback(
+    async (
+      text: string,
+      files: File[],
+      replyTo: ReplyRef | undefined,
+      onProgress: (label: string, pct: number) => void
+    ) => {
+      if (!vaultKey) {
+        throw new Error("Encrypted vault is locked.");
+      }
+
+      const attachments: AttachmentMeta[] = [];
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        const prefix =
+          files.length > 1
+            ? `Encrypting & uploading ${file.name} (${i + 1}/${files.length})`
+            : `Encrypting & uploading ${file.name}`;
+        onProgress(prefix, Math.round((i / files.length) * 100));
+        const uploaded = await uploadEncryptedMedia(profile.uid, vaultKey, file, (chunkPct) => {
+          const overall = Math.round(((i + chunkPct / 100) / files.length) * 100);
+          onProgress(prefix, overall);
+        });
+        attachments.push(uploaded);
+      }
+
+      const nowDate = new Date();
+      const timestamp = nowDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const msg: SelfMessage = {
+        id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
         text,
         timestamp,
         createdAt: nowDate.toISOString(),
-      },
-    ]);
-  }, []);
+        ...(replyTo ? { replyTo } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      };
 
-  const handleEditSelfMessage = useCallback((id: string, text: string) => {
-    setSelfMessages((prev) =>
-      prev.map((msg) =>
-        msg.id === id ? { ...msg, text, editedAt: new Date().toISOString() } : msg
-      )
-    );
-  }, []);
+      await upsertEncryptedSelfMessage(profile.uid, vaultKey, msg, true);
+    },
+    [profile.uid, vaultKey]
+  );
 
-  const handleDeleteSelfMessage = useCallback((id: string) => {
-    setSelfMessages((prev) => prev.filter((msg) => msg.id !== id));
-  }, []);
+  const handleEditSelfMessage = useCallback(
+    async (id: string, text: string) => {
+      if (!vaultKey) return;
+      const target = messagesRef.current.find((m) => m.id === id);
+      if (!target) return;
+      await upsertEncryptedSelfMessage(
+        profile.uid,
+        vaultKey,
+        { ...target, text, editedAt: new Date().toISOString() },
+        false
+      );
+    },
+    [profile.uid, vaultKey]
+  );
 
-  const handleTogglePin = useCallback((id: string) => {
-    setSelfMessages((prev) =>
-      prev.map((msg) => (msg.id === id ? { ...msg, pinned: !msg.pinned } : msg))
-    );
-  }, []);
+  const handleSaveNote = useCallback(
+    async (id: string, note: string | undefined) => {
+      if (!vaultKey) return;
+      const target = messagesRef.current.find((m) => m.id === id);
+      if (!target) return;
+      const updated: SelfMessage = { ...target };
+      if (note) {
+        updated.note = note;
+      } else {
+        delete updated.note;
+      }
+      await upsertEncryptedSelfMessage(profile.uid, vaultKey, updated, false);
+    },
+    [profile.uid, vaultKey]
+  );
+
+  const handleDeleteSelfMessage = useCallback(
+    async (msg: SelfMessage) => {
+      await deleteEncryptedSelfMessage(profile.uid, msg);
+    },
+    [profile.uid]
+  );
+
+  const handleTogglePin = useCallback(
+    async (id: string) => {
+      if (!vaultKey) return;
+      const target = messagesRef.current.find((m) => m.id === id);
+      if (!target) return;
+      await upsertEncryptedSelfMessage(
+        profile.uid,
+        vaultKey,
+        { ...target, pinned: !target.pinned },
+        false
+      );
+    },
+    [profile.uid, vaultKey]
+  );
 
   const handleAddFriendSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -224,9 +395,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             aria-label="Back"
             title="Back"
             disabled={!canGoBack}
-            onClick={handleGoBack}
+            onClick={() => canGoBack && setHistoryIndex((i) => i - 1)}
           >
-            <ArrowLeft size={16} strokeWidth={1.9} />
+            <ArrowLeft size={14} strokeWidth={1.9} />
           </button>
           <button
             type="button"
@@ -234,9 +405,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             aria-label="Forward"
             title="Forward"
             disabled={!canGoForward}
-            onClick={handleGoForward}
+            onClick={() => canGoForward && setHistoryIndex((i) => i + 1)}
           >
-            <ArrowRight size={16} strokeWidth={1.9} />
+            <ArrowRight size={14} strokeWidth={1.9} />
           </button>
         </div>
 
@@ -247,10 +418,10 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
         <div className="dash-topbar-right">
           <button type="button" className="dash-icon-btn" aria-label="Inbox" title="Inbox">
-            <Inbox size={16} strokeWidth={1.9} />
+            <Inbox size={14} strokeWidth={1.9} />
           </button>
           <button type="button" className="dash-icon-btn" aria-label="Help" title="Help">
-            <HelpCircle size={16} strokeWidth={1.9} />
+            <HelpCircle size={14} strokeWidth={1.9} />
           </button>
           <span className="dash-topbar-divider" aria-hidden="true" />
           <WindowControls variant="circular" />
@@ -283,7 +454,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
               aria-label="Add workspace"
               title="Add workspace"
             >
-              <Plus size={19} strokeWidth={1.9} />
+              <Plus size={17} strokeWidth={1.9} />
             </button>
           </div>
 
@@ -293,14 +464,13 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             aria-label="Explore workspaces"
             title="Explore workspaces"
           >
-            <Compass size={19} strokeWidth={1.8} />
+            <Compass size={17} strokeWidth={1.8} />
           </button>
         </nav>
 
         {/* 2. Direct Messages Sidebar */}
         <aside aria-label="Direct messages" className="dash-sidebar">
           <div className="dash-sidebar-top">
-            {/* Command Search */}
             <form
               role="search"
               className="dash-input-box dash-sidebar-search"
@@ -309,7 +479,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                 if (showSelfDmRow) navigate("me");
               }}
             >
-              <Search size={15} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+              <Search size={13} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
               <input
                 id="conversation-search"
                 type="search"
@@ -330,7 +500,6 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
               )}
             </form>
 
-            {/* Primary Navigation */}
             <div className="dash-nav-group">
               <button
                 type="button"
@@ -338,14 +507,13 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                 onClick={() => navigate("friends")}
               >
                 <span className="dash-nav-item-label">
-                  <Users size={17} strokeWidth={1.9} />
+                  <Users size={15} strokeWidth={1.9} />
                   <span>Friends</span>
                 </span>
                 {activeView === "friends" && <span className="dash-active-dot" aria-hidden="true" />}
               </button>
             </div>
 
-            {/* Direct Messages List */}
             <div className="dash-dm-section">
               <div className="dash-dm-section-head">
                 <span className="dash-label-caps">DIRECT MESSAGES</span>
@@ -394,7 +562,6 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             </div>
           </div>
 
-          {/* Bottom User Profile Card + Floating Settings Popover */}
           <div className="dash-user-card-wrap" ref={popoverRef}>
             {settingsOpen && (
               <div className="dash-settings-popover" role="dialog" aria-label="Account actions">
@@ -448,7 +615,11 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   title={muted ? "Unmute" : "Mute"}
                   onClick={() => setMuted((prev) => !prev)}
                 >
-                  {muted ? <MicOff size={15} strokeWidth={1.9} /> : <Mic size={15} strokeWidth={1.9} />}
+                  {muted ? (
+                    <MicOff size={13.5} strokeWidth={1.9} />
+                  ) : (
+                    <Mic size={13.5} strokeWidth={1.9} />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -459,9 +630,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   onClick={() => setDeafened((prev) => !prev)}
                 >
                   {deafened ? (
-                    <HeadphoneOff size={15} strokeWidth={1.9} />
+                    <HeadphoneOff size={13.5} strokeWidth={1.9} />
                   ) : (
-                    <Headphones size={15} strokeWidth={1.9} />
+                    <Headphones size={13.5} strokeWidth={1.9} />
                   )}
                 </button>
                 <button
@@ -472,220 +643,245 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   title="User Settings"
                   onClick={() => setSettingsOpen((prev) => !prev)}
                 >
-                  <Settings size={15} strokeWidth={1.9} />
+                  <Settings size={13.5} strokeWidth={1.9} />
                 </button>
               </div>
             </div>
           </div>
         </aside>
 
-        {/* 3. Main Workspace */}
-        <main className="dash-main">
-          {activeView === "friends" ? (
-            <>
-              {/* Modern Page Header */}
-              <div className="dash-main-header">
-                <div className="dash-main-header-left">
-                  <div className="dash-title-group">
-                    <Users size={20} strokeWidth={1.9} aria-hidden="true" />
-                    <h1 className="dash-headline-md">Friends</h1>
+        {/* 3 & 4. Main Workspace + Smooth Toggleable Right Context Drawer */}
+        <div className="dash-stage-wrap">
+          <main className="dash-main">
+            {activeView === "friends" ? (
+              <>
+                <div className="dash-main-header">
+                  <div className="dash-main-header-left">
+                    <div className="dash-title-group">
+                      <Users size={16} strokeWidth={1.9} aria-hidden="true" />
+                      <h1 className="dash-headline-md">Friends</h1>
+                    </div>
+
+                    <div role="tablist" aria-label="Friend filters" className="dash-segmented">
+                      <button
+                        role="tab"
+                        type="button"
+                        aria-selected={friendsTab === "online"}
+                        className={`dash-seg-tab ${friendsTab === "online" ? "is-active" : ""}`}
+                        onClick={() => navigate("friends", "online")}
+                      >
+                        Online
+                      </button>
+                      <button
+                        role="tab"
+                        type="button"
+                        aria-selected={friendsTab === "all"}
+                        className={`dash-seg-tab ${friendsTab === "all" ? "is-active" : ""}`}
+                        onClick={() => navigate("friends", "all")}
+                      >
+                        All
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Segmented Pill Switcher */}
-                  <div role="tablist" aria-label="Friend filters" className="dash-segmented">
+                  <div className="dash-main-header-right">
                     <button
-                      role="tab"
                       type="button"
-                      aria-selected={friendsTab === "online"}
-                      className={`dash-seg-tab ${friendsTab === "online" ? "is-active" : ""}`}
-                      onClick={() => navigate("friends", "online")}
+                      className="dash-circle-action dash-tooltip-btn"
+                      data-tooltip="New group DM"
+                      aria-label="New group DM"
+                      onClick={() => navigate("friends", "add")}
                     >
-                      Online
+                      <MessageSquarePlus size={14} strokeWidth={1.9} />
                     </button>
+
                     <button
-                      role="tab"
                       type="button"
-                      aria-selected={friendsTab === "all"}
-                      className={`dash-seg-tab ${friendsTab === "all" ? "is-active" : ""}`}
-                      onClick={() => navigate("friends", "all")}
+                      className={`dash-primary-pill ${friendsTab === "add" ? "is-active-tab" : ""}`}
+                      onClick={() => navigate("friends", "add")}
                     >
-                      All
+                      <UserPlus size={13.5} strokeWidth={2.1} aria-hidden="true" />
+                      <span>Add Friend</span>
                     </button>
                   </div>
                 </div>
 
-                <div className="dash-main-header-right">
-                  <button
-                    type="button"
-                    className="dash-circle-action"
-                    aria-label="New group DM"
-                    title="New group DM"
-                    onClick={() => navigate("friends", "add")}
-                  >
-                    <MessageSquarePlus size={16} strokeWidth={1.9} />
-                  </button>
+                {friendsTab === "online" && (
+                  <section role="tabpanel" className="dash-friends-panel">
+                    <div className="dash-search-status-row">
+                      <div className="dash-input-box dash-friends-search">
+                        <Search
+                          size={14}
+                          strokeWidth={1.9}
+                          className="dash-input-icon"
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="friends-search"
+                          type="search"
+                          aria-label="Search friends"
+                          placeholder="Search"
+                          value={friendsSearch}
+                          onChange={(e) => setFriendsSearch(e.target.value)}
+                        />
+                        {friendsSearch && (
+                          <button
+                            type="button"
+                            className="dash-input-clear"
+                            aria-label="Clear friends search"
+                            onClick={() => setFriendsSearch("")}
+                          >
+                            <X size={13} strokeWidth={2} />
+                          </button>
+                        )}
+                      </div>
 
-                  <button
-                    type="button"
-                    className={`dash-primary-pill ${friendsTab === "add" ? "is-active-tab" : ""}`}
-                    onClick={() => navigate("friends", "add")}
-                  >
-                    <UserPlus size={15} strokeWidth={2.1} aria-hidden="true" />
-                    <span>Add Friend</span>
-                  </button>
-                </div>
-              </div>
+                      <span className="dash-count-pill">ONLINE — 0</span>
+                    </div>
 
-              {/* Tab Panels */}
-              {friendsTab === "online" && (
-                <section role="tabpanel" className="dash-friends-panel">
-                  <div className="dash-search-status-row">
-                    <div className="dash-input-box dash-friends-search">
-                      <Search
-                        size={16}
-                        strokeWidth={1.9}
-                        className="dash-input-icon"
-                        aria-hidden="true"
-                      />
+                    <div className="dash-empty-center">
+                      <article className="dash-empty-card">
+                        <div className="dash-empty-icon-well">
+                          <UserSearch size={18} strokeWidth={1.8} aria-hidden="true" />
+                        </div>
+                        <div className="dash-empty-copy">
+                          <h2>No one is online right now.</h2>
+                          <p>
+                            When your friends come online, they&apos;ll appear here for quick chat
+                            or voice.
+                          </p>
+                        </div>
+                      </article>
+                    </div>
+                  </section>
+                )}
+
+                {friendsTab === "all" && (
+                  <section role="tabpanel" className="dash-friends-panel">
+                    <div className="dash-all-header">
+                      <span className="dash-label-caps dash-tabular">ALL FRIENDS — 0</span>
+                    </div>
+
+                    <div className="dash-empty-center">
+                      <article className="dash-empty-card">
+                        <div className="dash-empty-icon-well">
+                          <UserPlus size={18} strokeWidth={1.8} aria-hidden="true" />
+                        </div>
+                        <div className="dash-empty-copy">
+                          <h2>Your friend list is empty.</h2>
+                          <p>Add someone by their username to start a direct conversation.</p>
+                        </div>
+                      </article>
+                    </div>
+                  </section>
+                )}
+
+                {friendsTab === "add" && (
+                  <section role="tabpanel" className="dash-friends-panel dash-add-panel">
+                    <div className="dash-add-heading">
+                      <h2>Add Friend</h2>
+                      <p>You can add friends with their Nexus username.</p>
+                    </div>
+
+                    <form className="dash-add-form" onSubmit={handleAddFriendSubmit}>
                       <input
-                        id="friends-search"
-                        type="search"
-                        aria-label="Search friends"
-                        placeholder="Search"
-                        value={friendsSearch}
-                        onChange={(e) => setFriendsSearch(e.target.value)}
+                        type="text"
+                        aria-label="Enter a username"
+                        placeholder="You can add friends with their username."
+                        value={addFriendInput}
+                        onChange={(e) => {
+                          setAddFriendInput(e.target.value);
+                          if (addFriendNotice) setAddFriendNotice(null);
+                        }}
                       />
-                      {friendsSearch && (
-                        <button
-                          type="button"
-                          className="dash-input-clear"
-                          aria-label="Clear friends search"
-                          onClick={() => setFriendsSearch("")}
-                        >
-                          <X size={13} strokeWidth={2} />
-                        </button>
-                      )}
+                      <button
+                        type="submit"
+                        className="dash-primary-pill"
+                        disabled={!addFriendInput.trim()}
+                      >
+                        Send Request
+                      </button>
+                    </form>
+
+                    {addFriendNotice && (
+                      <div className="dash-inline-notice" role="status">
+                        {addFriendNotice}
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            ) : (
+              <SelfDmView
+                uid={profile.uid}
+                displayName={displayName}
+                initial={initial}
+                messages={selfMessages}
+                vaultStatus={vaultStatus}
+                vaultKey={vaultKey}
+                vaultError={vaultError}
+                decryptFailures={decryptFailures}
+                savedSpaceOpen={savedSpaceOpen}
+                onToggleSavedSpace={handleToggleSavedSpace}
+                onSetupVault={handleSetupVault}
+                onUnlockVault={handleUnlockVault}
+                onRetryVault={() => setVaultAttempt((a) => a + 1)}
+                skipDeleteConfirm={skipDeleteConfirm}
+                onConfirmSkipDelete={handleConfirmSkipDelete}
+                onSendMessage={handleSendSelfMessage}
+                onEditMessage={handleEditSelfMessage}
+                onSaveNote={handleSaveNote}
+                onDeleteMessage={handleDeleteSelfMessage}
+                onTogglePin={handleTogglePin}
+                focusMessageId={focusMessageId}
+                onFocusHandled={() => setFocusMessageId(null)}
+              />
+            )}
+          </main>
+
+          <div
+            className={`dash-context-drawer ${
+              activeView === "friends"
+                ? "is-friends-context is-open"
+                : savedSpaceOpen
+                  ? "is-open"
+                  : ""
+            }`}
+            aria-hidden={activeView === "me" && !savedSpaceOpen}
+          >
+            <div className="dash-context-drawer-inner">
+              {activeView === "friends" ? (
+                <aside aria-label="Active now" className="dash-context-panel">
+                  <div className="dash-context-header">
+                    <h2 className="dash-headline-md">Active Now</h2>
+                    <span className="dash-quiet-dot" aria-hidden="true" />
+                  </div>
+
+                  <article className="dash-quiet-card">
+                    <div className="dash-quiet-icon-well">
+                      <Activity size={16} strokeWidth={1.8} aria-hidden="true" />
                     </div>
-
-                    <span className="dash-count-pill">ONLINE — 0</span>
-                  </div>
-
-                  <div className="dash-empty-center">
-                    <article className="dash-empty-card">
-                      <div className="dash-empty-icon-well">
-                        <UserSearch size={21} strokeWidth={1.8} aria-hidden="true" />
-                      </div>
-                      <div className="dash-empty-copy">
-                        <h2>No one is online right now.</h2>
-                        <p>
-                          When your friends come online, they&apos;ll appear here for quick chat or
-                          voice.
-                        </p>
-                      </div>
-                    </article>
-                  </div>
-                </section>
+                    <h3>It&apos;s quiet for now...</h3>
+                    <p>
+                      When a friend starts an activity—like playing a game or hanging out on
+                      voice—we&apos;ll show it here!
+                    </p>
+                  </article>
+                </aside>
+              ) : (
+                <SelfDmInfoPanel
+                  displayName={displayName}
+                  username={profile.username}
+                  initial={initial}
+                  messages={selfMessages}
+                  onJumpToMessage={(id) => setFocusMessageId(id)}
+                  onTogglePin={(id) => void handleTogglePin(id)}
+                  onRemoveNote={(id) => void handleSaveNote(id, undefined)}
+                />
               )}
-
-              {friendsTab === "all" && (
-                <section role="tabpanel" className="dash-friends-panel">
-                  <div className="dash-all-header">
-                    <span className="dash-label-caps dash-tabular">ALL FRIENDS — 0</span>
-                  </div>
-
-                  <div className="dash-empty-center">
-                    <article className="dash-empty-card">
-                      <div className="dash-empty-icon-well">
-                        <UserPlus size={21} strokeWidth={1.8} aria-hidden="true" />
-                      </div>
-                      <div className="dash-empty-copy">
-                        <h2>Your friend list is empty.</h2>
-                        <p>Add someone by their username to start a direct conversation.</p>
-                      </div>
-                    </article>
-                  </div>
-                </section>
-              )}
-
-              {friendsTab === "add" && (
-                <section role="tabpanel" className="dash-friends-panel dash-add-panel">
-                  <div className="dash-add-heading">
-                    <h2>Add Friend</h2>
-                    <p>You can add friends with their Nexus username.</p>
-                  </div>
-
-                  <form className="dash-add-form" onSubmit={handleAddFriendSubmit}>
-                    <input
-                      type="text"
-                      aria-label="Enter a username"
-                      placeholder="You can add friends with their username."
-                      value={addFriendInput}
-                      onChange={(e) => {
-                        setAddFriendInput(e.target.value);
-                        if (addFriendNotice) setAddFriendNotice(null);
-                      }}
-                    />
-                    <button
-                      type="submit"
-                      className="dash-primary-pill"
-                      disabled={!addFriendInput.trim()}
-                    >
-                      Send Request
-                    </button>
-                  </form>
-
-                  {addFriendNotice && (
-                    <div className="dash-inline-notice" role="status">
-                      {addFriendNotice}
-                    </div>
-                  )}
-                </section>
-              )}
-            </>
-          ) : (
-            <SelfDmView
-              displayName={displayName}
-              initial={initial}
-              messages={selfMessages}
-              onSendMessage={handleSendSelfMessage}
-              onEditMessage={handleEditSelfMessage}
-              onDeleteMessage={handleDeleteSelfMessage}
-              onTogglePin={handleTogglePin}
-              focusMessageId={focusMessageId}
-              onFocusHandled={() => setFocusMessageId(null)}
-            />
-          )}
-        </main>
-
-        {/* 4. Right Context Rail */}
-        {activeView === "friends" ? (
-          <aside aria-label="Active now" className="dash-context-panel">
-            <div className="dash-context-header">
-              <h2 className="dash-headline-md">Active Now</h2>
-              <span className="dash-quiet-dot" aria-hidden="true" />
             </div>
-
-            <article className="dash-quiet-card">
-              <div className="dash-quiet-icon-well">
-                <Activity size={19} strokeWidth={1.8} aria-hidden="true" />
-              </div>
-              <h3>It&apos;s quiet for now...</h3>
-              <p>
-                When a friend starts an activity—like playing a game or hanging out on
-                voice—we&apos;ll show it here!
-              </p>
-            </article>
-          </aside>
-        ) : (
-          <SelfDmInfoPanel
-            displayName={displayName}
-            username={profile.username}
-            initial={initial}
-            messages={selfMessages}
-            onJumpToMessage={(id) => setFocusMessageId(id)}
-            onTogglePin={handleTogglePin}
-          />
-        )}
+          </div>
+        </div>
       </div>
 
       {deleteModalOpen && (

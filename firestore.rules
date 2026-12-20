@@ -21,6 +21,46 @@ service cloud.firestore {
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
     //
+    // Subcollection: users/{uid}/vault
+    // Document ID: {docId} (must equal 'meta')
+    // Fields:
+    //   - v: int (required, must equal 1, immutable — updates disabled)
+    //   - kdf: string (required, must equal 'PBKDF2-SHA256', immutable — updates disabled)
+    //   - iterations: int (required, 100000..1000000, immutable — updates disabled)
+    //   - salt: string (required, 16..64 chars, immutable — updates disabled)
+    //   - checkIv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - checkCt: string (required, 16..256 chars, immutable — updates disabled)
+    //   - createdAt: timestamp (required, immutable — updates disabled)
+    //   - updatedAt: timestamp (required, immutable — updates disabled)
+    //
+    // Subcollection: users/{uid}/self_messages
+    // Document ID: {msgId} (1..128 chars)
+    // Fields:
+    //   - v: int (required, must equal 1)
+    //   - alg: string (required, must equal 'AES-GCM-256')
+    //   - iv: string (required, 12..32 chars)
+    //   - ct: string (required, 16..200000 chars)
+    //   - clientUpdatedAt: int (required, >= 0)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: users/{uid}/self_media
+    // Document ID: {mediaId} (1..128 chars)
+    // Fields:
+    //   - chunkCount: int (required, 1..25, immutable on update)
+    //   - byteSize: int (required, 1..12000000, immutable on update)
+    //   - complete: bool (required)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: users/{uid}/self_media/{mediaId}/chunks
+    // Document ID: {chunkId} (matches ^[0-9]{1,2}$)
+    // Fields:
+    //   - index: int (required, 0..24, immutable — updates disabled)
+    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
+    //   - createdAt: timestamp (required, immutable — updates disabled)
+    //
     // Collection: usernames
     // Document ID: {usernameLower} (matches ^[a-z0-9_]{3,20}$)
     // Fields:
@@ -142,6 +182,109 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidVaultMeta(data) {
+      let allowedFields = [
+        'v',
+        'kdf',
+        'iterations',
+        'salt',
+        'checkIv',
+        'checkCt',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.kdf is string &&
+             data.kdf == 'PBKDF2-SHA256' &&
+             data.iterations is int &&
+             data.iterations >= 100000 &&
+             data.iterations <= 1000000 &&
+             data.salt is string &&
+             data.salt.size() >= 16 &&
+             data.salt.size() <= 64 &&
+             data.checkIv is string &&
+             data.checkIv.size() >= 12 &&
+             data.checkIv.size() <= 32 &&
+             data.checkCt is string &&
+             data.checkCt.size() >= 16 &&
+             data.checkCt.size() <= 256 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSelfMessage(data) {
+      let allowedFields = [
+        'v',
+        'alg',
+        'iv',
+        'ct',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.alg is string &&
+             data.alg == 'AES-GCM-256' &&
+             data.iv is string &&
+             data.iv.size() >= 12 &&
+             data.iv.size() <= 32 &&
+             data.ct is string &&
+             data.ct.size() >= 16 &&
+             data.ct.size() <= 200000 &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSelfMedia(data) {
+      let allowedFields = [
+        'chunkCount',
+        'byteSize',
+        'complete',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.chunkCount is int &&
+             data.chunkCount >= 1 &&
+             data.chunkCount <= 25 &&
+             data.byteSize is int &&
+             data.byteSize >= 1 &&
+             data.byteSize <= 12000000 &&
+             data.complete is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSelfMediaChunk(data) {
+      let allowedFields = [
+        'index',
+        'iv',
+        'ct',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.index is int &&
+             data.index >= 0 &&
+             data.index < 25 &&
+             data.iv is string &&
+             data.iv.size() >= 12 &&
+             data.iv.size() <= 32 &&
+             data.ct is string &&
+             data.ct.size() >= 1 &&
+             data.ct.size() <= 850000 &&
+             data.createdAt is timestamp;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -164,6 +307,71 @@ service cloud.firestore {
                       hasUsernameOwnership(request.resource.data.usernameLower);
 
       allow delete: if false;
+    }
+
+    // Owner-only zero-knowledge E2EE vault metadata (single immutable 'meta' doc; delete allowed for explicit reset)
+    match /users/{uid}/vault/{docId} {
+      allow get: if isOwner(uid) && docId == 'meta';
+      allow list: if false;
+
+      allow create: if isOwner(uid) &&
+                      docId == 'meta' &&
+                      isValidVaultMeta(request.resource.data);
+
+      allow update: if false;
+      allow delete: if isOwner(uid) && docId == 'meta';
+    }
+
+    // Owner-only E2EE synced self-DM messages
+    match /users/{uid}/self_messages/{msgId} {
+      allow get, list: if isOwner(uid);
+
+      allow create: if isOwner(uid) &&
+                      msgId.size() >= 1 &&
+                      msgId.size() <= 128 &&
+                      isValidSelfMessage(request.resource.data);
+
+      allow update: if isOwner(uid) &&
+                      msgId.size() >= 1 &&
+                      msgId.size() <= 128 &&
+                      areImmutableFieldsUnchanged(['createdAt']) &&
+                      request.resource.data.createdAt == resource.data.createdAt &&
+                      isValidSelfMessage(request.resource.data);
+
+      allow delete: if isOwner(uid);
+    }
+
+    // Owner-only metadata for chunked E2EE self-DM media uploads
+    match /users/{uid}/self_media/{mediaId} {
+      allow get, list: if isOwner(uid);
+
+      allow create: if isOwner(uid) &&
+                      mediaId.size() >= 1 &&
+                      mediaId.size() <= 128 &&
+                      isValidSelfMedia(request.resource.data);
+
+      allow update: if isOwner(uid) &&
+                      mediaId.size() >= 1 &&
+                      mediaId.size() <= 128 &&
+                      areImmutableFieldsUnchanged(['chunkCount', 'byteSize', 'createdAt']) &&
+                      request.resource.data.chunkCount == resource.data.chunkCount &&
+                      request.resource.data.byteSize == resource.data.byteSize &&
+                      request.resource.data.createdAt == resource.data.createdAt &&
+                      isValidSelfMedia(request.resource.data);
+
+      allow delete: if isOwner(uid);
+    }
+
+    // Owner-only immutable encrypted chunks for self-DM media uploads
+    match /users/{uid}/self_media/{mediaId}/chunks/{chunkId} {
+      allow get, list: if isOwner(uid);
+
+      allow create: if isOwner(uid) &&
+                      chunkId.matches('^[0-9]{1,2}$') &&
+                      isValidSelfMediaChunk(request.resource.data);
+
+      allow update: if false;
+      allow delete: if isOwner(uid);
     }
 
     // Global username uniqueness reservation index

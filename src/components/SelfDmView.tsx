@@ -3,40 +3,86 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
-  type ReactNode,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
+  AlertCircle,
   ArrowUp,
   Check,
   Copy,
+  CornerUpLeft,
+  Eye,
+  EyeOff,
+  File as FileIcon,
+  Film,
+  Image as ImageIcon,
+  Loader2,
   Lock,
+  Music,
+  PanelRightClose,
+  PanelRightOpen,
+  Paperclip,
   Pencil,
   Pin,
   PinOff,
+  RefreshCw,
+  Reply,
   Search,
+  ShieldCheck,
+  StickyNote,
   Trash2,
   X,
 } from "lucide-react";
+import {
+  classifyAttachment,
+  formatFileSize,
+  type ReplyRef,
+  type SelfMessage,
+  type VaultStatus,
+} from "../services/chatSync";
+import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
+import { AttachmentPreview } from "./AttachmentPreview";
+import { RichMessageBody } from "./RichMessageBody";
 
-export interface SelfMessage {
+export type { SelfMessage };
+
+interface PendingFile {
   id: string;
-  text: string;
-  timestamp: string;
-  createdAt?: string;
-  editedAt?: string;
-  pinned?: boolean;
+  file: File;
+  kind: "image" | "video" | "audio" | "code" | "text" | "pdf" | "file";
+  previewUrl?: string;
 }
 
 interface SelfDmViewProps {
+  uid: string;
   displayName: string;
   initial: string;
   messages: SelfMessage[];
-  onSendMessage: (text: string) => void;
-  onEditMessage: (id: string, text: string) => void;
-  onDeleteMessage: (id: string) => void;
-  onTogglePin: (id: string) => void;
+  vaultStatus: VaultStatus;
+  vaultKey: CryptoKey | null;
+  vaultError: string | null;
+  decryptFailures: number;
+  savedSpaceOpen: boolean;
+  onToggleSavedSpace: () => void;
+  onSetupVault: (passphrase: string) => Promise<void>;
+  onUnlockVault: (passphrase: string) => Promise<void>;
+  onRetryVault: () => void;
+  skipDeleteConfirm: boolean;
+  onConfirmSkipDelete: () => void;
+  onSendMessage: (
+    text: string,
+    files: File[],
+    replyTo: ReplyRef | undefined,
+    onProgress: (label: string, pct: number) => void
+  ) => Promise<void>;
+  onEditMessage: (id: string, text: string) => Promise<void>;
+  onSaveNote: (id: string, note: string | undefined) => Promise<void>;
+  onDeleteMessage: (msg: SelfMessage) => Promise<void>;
+  onTogglePin: (id: string) => Promise<void>;
   focusMessageId: string | null;
   onFocusHandled: () => void;
 }
@@ -48,9 +94,15 @@ interface SelfDmInfoPanelProps {
   messages: SelfMessage[];
   onJumpToMessage: (id: string) => void;
   onTogglePin: (id: string) => void;
+  onRemoveNote: (id: string) => void;
 }
 
-const URL_REGEX = /(https?:\/\/[^\s<>"']+)/g;
+interface ContextMenuState {
+  msg: SelfMessage;
+  x: number;
+  y: number;
+}
+
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
 function formatDateDivider(iso?: string): string | null {
@@ -80,73 +132,120 @@ function getDateKey(iso?: string): string | null {
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 }
 
-function renderMessageText(text: string): ReactNode {
-  const parts = text.split(URL_REGEX);
-  return parts.map((part, index) => {
-    if (!/^https?:\/\//.test(part)) {
-      return <span key={index}>{part}</span>;
-    }
-    const match = part.match(/^(.*?)([.,;:!?)]*)$/);
-    const cleanUrl = match ? match[1] : part;
-    const trailing = match ? match[2] : "";
-    return (
-      <span key={index}>
-        <a
-          href={cleanUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="dash-dm-link"
-        >
-          {cleanUrl}
-        </a>
-        {trailing}
-      </span>
-    );
-  });
+function buildReplySnippet(msg: SelfMessage): string {
+  const clean = msg.text.replace(/\s+/g, " ").trim();
+  if (clean) return clean.length > 90 ? `${clean.slice(0, 90)}…` : clean;
+  if (msg.attachments && msg.attachments.length > 0) {
+    return msg.attachments.length === 1
+      ? `Attachment: ${msg.attachments[0].name}`
+      : `${msg.attachments.length} attachments`;
+  }
+  return "Message";
+}
+
+function getCopyableText(msg: SelfMessage): string {
+  if (msg.text.trim()) return msg.text;
+  if (msg.attachments && msg.attachments.length > 0) {
+    return msg.attachments.map((a) => a.name).join("\n");
+  }
+  return "";
 }
 
 export function SelfDmView({
+  uid,
   displayName,
   initial,
   messages,
+  vaultStatus,
+  vaultKey,
+  vaultError,
+  decryptFailures,
+  savedSpaceOpen,
+  onToggleSavedSpace,
+  onSetupVault,
+  onUnlockVault,
+  onRetryVault,
+  skipDeleteConfirm,
+  onConfirmSkipDelete,
   onSendMessage,
   onEditMessage,
+  onSaveNote,
   onDeleteMessage,
   onTogglePin,
   focusMessageId,
   onFocusHandled,
 }: SelfDmViewProps) {
   const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
+  const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null);
+  const [uploadState, setUploadState] = useState<{ label: string; pct: number } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [filterMode, setFilterMode] = useState<"all" | "pinned" | "notes">("all");
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [noteEditingId, setNoteEditingId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+
+  const [pendingDelete, setPendingDelete] = useState<SelfMessage | null>(null);
+  const [dontShowAgain, setDontShowAgain] = useState(false);
+
+  // Sync passphrase vault gate form state
+  const [passInput, setPassInput] = useState("");
+  const [passConfirm, setPassConfirm] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [vaultSubmitting, setVaultSubmitting] = useState(false);
+  const [vaultFormError, setVaultFormError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const prevCountRef = useRef(messages.length);
+  const pendingFilesRef = useRef<PendingFile[]>([]);
+
+  pendingFilesRef.current = pendingFiles;
 
   const pinnedCount = useMemo(
     () => messages.filter((msg) => msg.pinned).length,
+    [messages]
+  );
+  const notesCount = useMemo(
+    () => messages.filter((msg) => msg.note && msg.note.trim().length > 0).length,
     [messages]
   );
 
   const filteredMessages = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return messages.filter((msg) => {
-      if (pinnedOnly && !msg.pinned) return false;
-      if (query && !msg.text.toLowerCase().includes(query)) return false;
+      if (filterMode === "pinned" && !msg.pinned) return false;
+      if (filterMode === "notes" && (!msg.note || !msg.note.trim())) return false;
+      if (query) {
+        const inText = msg.text.toLowerCase().includes(query);
+        const inNote = msg.note ? msg.note.toLowerCase().includes(query) : false;
+        const inFile = msg.attachments
+          ? msg.attachments.some((a) => a.name.toLowerCase().includes(query))
+          : false;
+        if (!inText && !inNote && !inFile) return false;
+      }
       return true;
     });
-  }, [messages, pinnedOnly, searchQuery]);
+  }, [messages, filterMode, searchQuery]);
 
-  const isFiltered = pinnedOnly || searchQuery.trim().length > 0;
+  const isFiltered = filterMode !== "all" || searchQuery.trim().length > 0;
 
   useEffect(() => {
     if (messages.length > prevCountRef.current && !isFiltered) {
@@ -156,70 +255,225 @@ export function SelfDmView({
   }, [messages.length, isFiltered]);
 
   useEffect(() => {
-    if (searchOpen) {
-      searchInputRef.current?.focus();
-    }
+    if (searchOpen) searchInputRef.current?.focus();
   }, [searchOpen]);
 
   useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 130)}px`;
   }, [draft]);
-
-  useEffect(() => {
-    if (!focusMessageId) return;
-    setSearchQuery("");
-    setPinnedOnly(false);
-
-    const raf = window.requestAnimationFrame(() => {
-      const node = document.getElementById(`dm-msg-${focusMessageId}`);
-      if (node) {
-        node.scrollIntoView({ behavior: "smooth", block: "center" });
-        setHighlightedId(focusMessageId);
-        if (highlightTimerRef.current) {
-          window.clearTimeout(highlightTimerRef.current);
-        }
-        highlightTimerRef.current = window.setTimeout(() => {
-          setHighlightedId(null);
-        }, 1600);
-      }
-      onFocusHandled();
-    });
-
-    return () => window.cancelAnimationFrame(raf);
-  }, [focusMessageId, onFocusHandled]);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      for (const pf of pendingFilesRef.current) {
+        if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+      }
     };
   }, []);
 
-  const submitDraft = () => {
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPendingDelete(null);
+        setDontShowAgain(false);
+      }
+    };
+    window.addEventListener("keydown", handleEsc);
+    return () => window.removeEventListener("keydown", handleEsc);
+  }, [pendingDelete]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const handleDown = (e: globalThis.MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("mousedown", handleDown);
+    window.addEventListener("keydown", handleEsc);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("mousedown", handleDown);
+      window.removeEventListener("keydown", handleEsc);
+      window.removeEventListener("resize", close);
+    };
+  }, [contextMenu]);
+
+  const scrollToMessage = (id: string) => {
+    setFilterMode("all");
+    setSearchQuery("");
+    window.requestAnimationFrame(() => {
+      const node = document.getElementById(`dm-msg-${id}`);
+      if (node) {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(id);
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (!focusMessageId) return;
+    scrollToMessage(focusMessageId);
+    onFocusHandled();
+  }, [focusMessageId, onFocusHandled]);
+
+  const addFiles = (fileList: FileList | File[]) => {
+    setComposerError(null);
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const accepted: PendingFile[] = [];
+    for (const file of incoming) {
+      if (file.size > MAX_MEDIA_FILE_BYTES) {
+        setComposerError(
+          `"${file.name}" (${formatFileSize(file.size)}) exceeds the 10 MB synced file limit.`
+        );
+        continue;
+      }
+      if (file.size === 0) {
+        setComposerError(`"${file.name}" is empty.`);
+        continue;
+      }
+      const { kind } = classifyAttachment(file);
+      accepted.push({
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        file,
+        kind,
+        previewUrl: kind === "image" ? URL.createObjectURL(file) : undefined,
+      });
+    }
+
+    if (accepted.length > 0) {
+      setPendingFiles((prev) => [...prev, ...accepted].slice(0, 6));
+    }
+  };
+
+  const removePendingFile = (id: string) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((f) => f.id !== id);
+    });
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (vaultStatus !== "unlocked") return;
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (vaultStatus !== "unlocked") return;
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (vaultStatus !== "unlocked") return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (vaultStatus !== "unlocked") return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      addFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  };
+
+  const submitDraft = async () => {
+    if (sending || vaultStatus !== "unlocked") return;
     const trimmed = draft.trim();
-    if (!trimmed) return;
-    onSendMessage(trimmed);
-    setDraft("");
-    if (pinnedOnly || searchQuery.trim()) {
-      setPinnedOnly(false);
-      setSearchQuery("");
-      setSearchOpen(false);
+    if (!trimmed && pendingFiles.length === 0) return;
+
+    setSending(true);
+    setComposerError(null);
+    const filesToSend = pendingFiles.map((p) => p.file);
+    const replyToSend = replyTarget ?? undefined;
+
+    try {
+      await onSendMessage(trimmed, filesToSend, replyToSend, (label, pct) => {
+        setUploadState({ label, pct });
+      });
+      setDraft("");
+      setReplyTarget(null);
+      for (const pf of pendingFiles) {
+        if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+      }
+      setPendingFiles([]);
+      if (isFiltered) {
+        setFilterMode("all");
+        setSearchQuery("");
+        setSearchOpen(false);
+      }
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : "Failed to send encrypted message.");
+    } finally {
+      setSending(false);
+      setUploadState(null);
     }
   };
 
   const handleComposerSubmit = (e: FormEvent) => {
     e.preventDefault();
-    submitDraft();
+    void submitDraft();
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      submitDraft();
+      void submitDraft();
     }
+  };
+
+  const handleReplyAction = (msg: SelfMessage) => {
+    setReplyTarget({ id: msg.id, snippet: buildReplySnippet(msg) });
+    composerRef.current?.focus();
+  };
+
+  const startNoteEditing = (msg: SelfMessage) => {
+    setNoteEditingId(msg.id);
+    setNoteDraft(msg.note || "");
+  };
+
+  const saveNoteEdit = async (id: string) => {
+    const trimmed = noteDraft.trim();
+    setNoteEditingId(null);
+    setNoteDraft("");
+    await onSaveNote(id, trimmed || undefined);
   };
 
   const startEditing = (msg: SelfMessage) => {
@@ -227,39 +481,118 @@ export function SelfDmView({
     setEditDraft(msg.text);
   };
 
-  const cancelEditing = () => {
+  const saveEdit = async (id: string) => {
+    const trimmed = editDraft.trim();
     setEditingId(null);
     setEditDraft("");
+    if (trimmed) {
+      await onEditMessage(id, trimmed);
+    }
   };
 
-  const saveEdit = (id: string) => {
-    const trimmed = editDraft.trim();
-    if (!trimmed) {
-      cancelEditing();
+  const handleRequestDelete = (msg: SelfMessage) => {
+    if (skipDeleteConfirm) {
+      void onDeleteMessage(msg);
       return;
     }
-    onEditMessage(id, trimmed);
-    cancelEditing();
+    setDontShowAgain(false);
+    setPendingDelete(msg);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    if (dontShowAgain) onConfirmSkipDelete();
+    const target = pendingDelete;
+    setPendingDelete(null);
+    setDontShowAgain(false);
+    await onDeleteMessage(target);
   };
 
   const handleCopy = async (msg: SelfMessage) => {
+    const text = getCopyableText(msg);
+    if (!text) return;
     try {
-      await navigator.clipboard.writeText(msg.text);
+      await navigator.clipboard.writeText(text);
       setCopiedId(msg.id);
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
     } catch {
-      // Clipboard API can be unavailable in restricted contexts
+      // Clipboard API unavailable
+    }
+  };
+
+  const handleContextMenu = (e: ReactMouseEvent<HTMLElement>, msg: SelfMessage) => {
+    e.preventDefault();
+    const menuWidth = 188;
+    const menuHeight = 250;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
+    setContextMenu({ msg, x: Math.max(8, x), y: Math.max(8, y) });
+  };
+
+  const handleVaultSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setVaultFormError(null);
+    if (vaultStatus === "needs_setup") {
+      if (passInput.length < 8) {
+        setVaultFormError("Sync passphrase must be at least 8 characters.");
+        return;
+      }
+      if (passInput !== passConfirm) {
+        setVaultFormError("Passphrases do not match.");
+        return;
+      }
+      setVaultSubmitting(true);
+      try {
+        await onSetupVault(passInput);
+        setPassInput("");
+        setPassConfirm("");
+      } catch (err) {
+        setVaultFormError(err instanceof Error ? err.message : "Could not initialize encrypted vault.");
+      } finally {
+        setVaultSubmitting(false);
+      }
+    } else if (vaultStatus === "needs_unlock") {
+      if (!passInput) {
+        setVaultFormError("Enter your sync passphrase to unlock.");
+        return;
+      }
+      setVaultSubmitting(true);
+      try {
+        await onUnlockVault(passInput);
+        setPassInput("");
+      } catch (err) {
+        setVaultFormError(err instanceof Error ? err.message : "Incorrect sync passphrase.");
+      } finally {
+        setVaultSubmitting(false);
+      }
     }
   };
 
   const clearFilters = () => {
     setSearchQuery("");
-    setPinnedOnly(false);
+    setFilterMode("all");
   };
 
   return (
-    <div className="dash-dm-view">
+    <div
+      className="dash-dm-view"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drag-and-drop overlay */}
+      {isDragging && (
+        <div className="dash-drop-overlay" aria-hidden="true">
+          <div className="dash-drop-card">
+            <Paperclip size={22} strokeWidth={1.9} />
+            <strong>Drop files to encrypt &amp; upload</strong>
+            <span>Images, videos, code, documents (up to 10 MB each)</span>
+          </div>
+        </div>
+      )}
+
       {/* Matched Bento Header */}
       <div className="dash-main-header">
         <div className="dash-main-header-left">
@@ -275,27 +608,39 @@ export function SelfDmView({
 
         <div className="dash-main-header-right">
           <span className="dash-count-pill">
-            {messages.length} {messages.length === 1 ? "NOTE" : "NOTES"}
+            {messages.length} {messages.length === 1 ? "MSG" : "MSGS"}
           </span>
 
           <button
             type="button"
-            className={`dash-circle-action ${pinnedOnly ? "is-active" : ""}`}
-            aria-label={pinnedOnly ? "Show all notes" : "Show pinned notes"}
-            aria-pressed={pinnedOnly}
-            title={pinnedOnly ? "Show all notes" : `Pinned notes (${pinnedCount})`}
-            onClick={() => setPinnedOnly((prev) => !prev)}
+            className={`dash-circle-action dash-tooltip-btn ${filterMode === "notes" ? "is-active" : ""}`}
+            data-tooltip={filterMode === "notes" ? "Show all" : "Custom notes"}
+            aria-label={filterMode === "notes" ? "Show all messages" : "Filter custom notes"}
+            aria-pressed={filterMode === "notes"}
+            onClick={() => setFilterMode((m) => (m === "notes" ? "all" : "notes"))}
           >
-            <Pin size={16} strokeWidth={1.9} />
+            <StickyNote size={14} strokeWidth={1.9} />
+            {notesCount > 0 && <span className="dash-action-dot" aria-hidden="true" />}
+          </button>
+
+          <button
+            type="button"
+            className={`dash-circle-action dash-tooltip-btn ${filterMode === "pinned" ? "is-active" : ""}`}
+            data-tooltip={filterMode === "pinned" ? "Show all" : "Pinned"}
+            aria-label={filterMode === "pinned" ? "Show all messages" : "Filter pinned messages"}
+            aria-pressed={filterMode === "pinned"}
+            onClick={() => setFilterMode((m) => (m === "pinned" ? "all" : "pinned"))}
+          >
+            <Pin size={14} strokeWidth={1.9} />
             {pinnedCount > 0 && <span className="dash-action-dot" aria-hidden="true" />}
           </button>
 
           <button
             type="button"
-            className={`dash-circle-action ${searchOpen ? "is-active" : ""}`}
-            aria-label="Search saved messages"
+            className={`dash-circle-action dash-tooltip-btn ${searchOpen ? "is-active" : ""}`}
+            data-tooltip="Search"
+            aria-label="Search messages"
             aria-expanded={searchOpen}
-            title="Search saved messages"
             onClick={() => {
               setSearchOpen((prev) => {
                 if (prev) setSearchQuery("");
@@ -303,7 +648,22 @@ export function SelfDmView({
               });
             }}
           >
-            <Search size={16} strokeWidth={1.9} />
+            <Search size={14} strokeWidth={1.9} />
+          </button>
+
+          <button
+            type="button"
+            className={`dash-circle-action dash-tooltip-btn ${savedSpaceOpen ? "is-active" : ""}`}
+            data-tooltip={savedSpaceOpen ? "Hide Saved Space" : "Show Saved Space"}
+            aria-label={savedSpaceOpen ? "Hide Saved Space panel" : "Show Saved Space panel"}
+            aria-expanded={savedSpaceOpen}
+            onClick={onToggleSavedSpace}
+          >
+            {savedSpaceOpen ? (
+              <PanelRightClose size={14} strokeWidth={1.9} />
+            ) : (
+              <PanelRightOpen size={14} strokeWidth={1.9} />
+            )}
           </button>
         </div>
       </div>
@@ -312,12 +672,12 @@ export function SelfDmView({
       {searchOpen && (
         <div className="dash-dm-search-strip">
           <div className="dash-input-box">
-            <Search size={16} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+            <Search size={14} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
             <input
               ref={searchInputRef}
               type="search"
-              aria-label="Search in saved messages"
-              placeholder="Search your saved messages..."
+              aria-label="Search messages, notes, or filenames"
+              placeholder="Search messages, notes, or filenames..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -334,7 +694,7 @@ export function SelfDmView({
                 aria-label="Clear search"
                 onClick={() => setSearchQuery("")}
               >
-                <X size={14} strokeWidth={2} />
+                <X size={13} strokeWidth={2} />
               </button>
             )}
           </div>
@@ -344,225 +704,741 @@ export function SelfDmView({
         </div>
       )}
 
-      {/* Scrollable Message Timeline */}
-      <div className="dash-dm-timeline" role="log" aria-label="Saved messages timeline">
-        {!isFiltered && (
-          <article className="dash-dm-hero-card">
-            <div className="dash-avatar dash-avatar--hero" role="img" aria-label={`${displayName} avatar`}>
-              <span>{initial}</span>
+      {/* Main Content: Vault Gate OR Live Encrypted Timeline */}
+      {vaultStatus === "checking" ? (
+        <div className="dash-vault-gate">
+          <div className="dash-vault-loading">
+            <Loader2 size={18} strokeWidth={2} className="is-spinning" />
+            <span>Opening encrypted vault...</span>
+          </div>
+        </div>
+      ) : vaultStatus === "error" ? (
+        <div className="dash-vault-gate">
+          <article className="dash-vault-card">
+            <div className="dash-empty-icon-well">
+              <AlertCircle size={18} strokeWidth={1.9} />
             </div>
-            <div className="dash-dm-hero-copy">
-              <h2>{displayName} (Me)</h2>
-              <p>
-                This is your private space. Save messages, notes, links, and reminders for
-                yourself here.
-              </p>
-            </div>
+            <h2>Could not connect to encrypted sync</h2>
+            <p>{vaultError || "Check your connection or Firestore rules and try again."}</p>
+            <button type="button" className="dash-primary-pill" onClick={onRetryVault}>
+              <RefreshCw size={13} strokeWidth={2} />
+              <span>Retry</span>
+            </button>
           </article>
-        )}
+        </div>
+      ) : vaultStatus === "needs_setup" || vaultStatus === "needs_unlock" ? (
+        <div className="dash-vault-gate">
+          <form className="dash-vault-card" onSubmit={(e) => void handleVaultSubmit(e)}>
+            <div className="dash-empty-icon-well">
+              <ShieldCheck size={19} strokeWidth={1.9} />
+            </div>
+            <h2>
+              {vaultStatus === "needs_setup"
+                ? "Create your Sync Passphrase"
+                : "Unlock Encrypted Sync"}
+            </h2>
+            <p>
+              {vaultStatus === "needs_setup"
+                ? "Encrypts all messages, notes, and files across Desktop and Android. Neither Nexus nor Firebase can read your data—remember this passphrase because it cannot be reset."
+                : "Enter your Sync Passphrase once on this device to decrypt and sync your messages, notes, and media."}
+            </p>
 
-        {filteredMessages.length === 0 && isFiltered ? (
-          <div className="dash-empty-center">
-            <article className="dash-empty-card">
-              <div className="dash-empty-icon-well">
-                {pinnedOnly ? (
-                  <Pin size={21} strokeWidth={1.8} />
+            <div className="dash-vault-fields">
+              <div className="input-shell dash-vault-input-shell">
+                <input
+                  className="input-control dash-vault-input"
+                  type={showPass ? "text" : "password"}
+                  autoFocus
+                  autoComplete={vaultStatus === "needs_setup" ? "new-password" : "current-password"}
+                  placeholder="Sync passphrase (min 8 chars)"
+                  value={passInput}
+                  onChange={(e) => {
+                    setPassInput(e.target.value);
+                    if (vaultFormError) setVaultFormError(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="input-icon-end input-icon-btn"
+                  aria-label={showPass ? "Hide passphrase" : "Show passphrase"}
+                  onClick={() => setShowPass((p) => !p)}
+                >
+                  {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+
+              {vaultStatus === "needs_setup" && (
+                <div className="input-shell dash-vault-input-shell">
+                  <input
+                    className="input-control dash-vault-input"
+                    type={showPass ? "text" : "password"}
+                    autoComplete="new-password"
+                    placeholder="Confirm sync passphrase"
+                    value={passConfirm}
+                    onChange={(e) => {
+                      setPassConfirm(e.target.value);
+                      if (vaultFormError) setVaultFormError(null);
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            {vaultFormError && (
+              <div className="feedback-banner feedback-banner--error dash-vault-err" role="alert">
+                {vaultFormError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              className="dash-primary-pill dash-vault-submit"
+              disabled={vaultSubmitting}
+            >
+              {vaultSubmitting ? (
+                <>
+                  <Loader2 size={13} className="is-spinning" />
+                  <span>{vaultStatus === "needs_setup" ? "Deriving key..." : "Unlocking..."}</span>
+                </>
+              ) : vaultStatus === "needs_setup" ? (
+                "Enable Zero-Knowledge Sync"
+              ) : (
+                "Unlock Chats"
+              )}
+            </button>
+          </form>
+        </div>
+      ) : (
+        <>
+          <div className="dash-dm-timeline" role="log" aria-label="Encrypted messages timeline">
+            {decryptFailures > 0 && (
+              <div className="dash-inline-notice" role="alert">
+                {decryptFailures} synced message{decryptFailures === 1 ? "" : "s"} could not be
+                decrypted with the current key.
+              </div>
+            )}
+
+            {filteredMessages.length === 0 ? (
+              <div className="dash-empty-center">
+                {isFiltered ? (
+                  <article className="dash-empty-card">
+                    <div className="dash-empty-icon-well">
+                      {filterMode === "pinned" ? (
+                        <Pin size={18} strokeWidth={1.8} />
+                      ) : filterMode === "notes" ? (
+                        <StickyNote size={18} strokeWidth={1.8} />
+                      ) : (
+                        <Search size={18} strokeWidth={1.8} />
+                      )}
+                    </div>
+                    <div className="dash-empty-copy">
+                      <h2>
+                        {filterMode === "pinned" && !searchQuery.trim()
+                          ? "No pinned messages yet."
+                          : filterMode === "notes" && !searchQuery.trim()
+                            ? "No custom notes yet."
+                            : "No matching messages."}
+                      </h2>
+                      <p>
+                        {filterMode === "pinned" && !searchQuery.trim()
+                          ? "Hover or right-click any message to pin it."
+                          : filterMode === "notes" && !searchQuery.trim()
+                            ? "Hover or right-click any message and choose Add note."
+                            : "Try a different search term or clear active filters."}
+                      </p>
+                    </div>
+                    <button type="button" className="dash-pill-secondary" onClick={clearFilters}>
+                      Clear filters
+                    </button>
+                  </article>
                 ) : (
-                  <Search size={21} strokeWidth={1.8} />
+                  <div className="dash-quiet-empty">
+                    <Lock size={14} strokeWidth={1.9} />
+                    <span>Send a message, code snippet, or drop a file to sync securely.</span>
+                  </div>
                 )}
               </div>
-              <div className="dash-empty-copy">
-                <h2>{pinnedOnly && !searchQuery.trim() ? "No pinned notes yet." : "No matching notes found."}</h2>
-                <p>
-                  {pinnedOnly && !searchQuery.trim()
-                    ? "Hover over any message and click the pin icon to keep it handy."
-                    : "Try a different search term or clear your active filters."}
-                </p>
-              </div>
-              <button type="button" className="dash-pill-secondary" onClick={clearFilters}>
-                Clear filters
-              </button>
-            </article>
-          </div>
-        ) : (
-          <div className="dash-dm-list">
-            {filteredMessages.map((msg, idx) => {
-              const prev = idx > 0 ? filteredMessages[idx - 1] : null;
-              const currentDateKey = getDateKey(msg.createdAt);
-              const prevDateKey = prev ? getDateKey(prev.createdAt) : null;
-              const showDateDivider =
-                currentDateKey !== null && currentDateKey !== prevDateKey;
-              const dateLabel = showDateDivider ? formatDateDivider(msg.createdAt) : null;
+            ) : (
+              <div className="dash-dm-list">
+                {filteredMessages.map((msg, idx) => {
+                  const prev = idx > 0 ? filteredMessages[idx - 1] : null;
+                  const currentDateKey = getDateKey(msg.createdAt);
+                  const prevDateKey = prev ? getDateKey(prev.createdAt) : null;
+                  const showDateDivider =
+                    currentDateKey !== null && currentDateKey !== prevDateKey;
+                  const dateLabel = showDateDivider ? formatDateDivider(msg.createdAt) : null;
 
-              const currentMs = msg.createdAt ? new Date(msg.createdAt).getTime() : NaN;
-              const prevMs = prev?.createdAt ? new Date(prev.createdAt).getTime() : NaN;
-              const isGrouped =
-                !showDateDivider &&
-                prev !== null &&
-                !msg.pinned &&
-                !prev.pinned &&
-                editingId !== msg.id &&
-                !Number.isNaN(currentMs) &&
-                !Number.isNaN(prevMs) &&
-                currentMs - prevMs <= GROUP_WINDOW_MS;
+                  const currentMs = msg.createdAt ? new Date(msg.createdAt).getTime() : NaN;
+                  const prevMs = prev?.createdAt ? new Date(prev.createdAt).getTime() : NaN;
+                  const isGrouped =
+                    !showDateDivider &&
+                    prev !== null &&
+                    !msg.pinned &&
+                    !prev.pinned &&
+                    !msg.replyTo &&
+                    editingId !== msg.id &&
+                    noteEditingId !== msg.id &&
+                    !Number.isNaN(currentMs) &&
+                    !Number.isNaN(prevMs) &&
+                    currentMs - prevMs <= GROUP_WINDOW_MS;
 
-              const isEditing = editingId === msg.id;
+                  const isEditing = editingId === msg.id;
+                  const isEditingNote = noteEditingId === msg.id;
 
-              return (
-                <div key={msg.id} className="dash-dm-entry-wrap">
-                  {dateLabel && (
-                    <div className="dash-dm-date-divider" role="separator">
-                      <span>{dateLabel}</span>
-                    </div>
-                  )}
-
-                  <article
-                    id={`dm-msg-${msg.id}`}
-                    className={`dash-dm-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""}`}
-                  >
-                    {isGrouped ? (
-                      <span className="dash-dm-gutter-time" aria-hidden="true">
-                        {msg.timestamp}
-                      </span>
-                    ) : (
-                      <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" aria-hidden="true">
-                        <span>{initial}</span>
-                      </div>
-                    )}
-
-                    <div className="dash-dm-content">
-                      {!isGrouped && (
-                        <div className="dash-dm-meta-line">
-                          <span className="dash-dm-author">{displayName}</span>
-                          <span className="dash-dm-time">{msg.timestamp}</span>
-                          {msg.pinned && (
-                            <span className="dash-dm-pinned-tag">
-                              <Pin size={10} strokeWidth={2.2} />
-                              Pinned
-                            </span>
-                          )}
+                  return (
+                    <div key={msg.id} className="dash-dm-entry-wrap">
+                      {dateLabel && (
+                        <div className="dash-dm-date-divider" role="separator">
+                          <span>{dateLabel}</span>
                         </div>
                       )}
 
-                      {isEditing ? (
-                        <div className="dash-dm-edit-box">
-                          <textarea
-                            className="dash-dm-edit-input"
-                            rows={2}
-                            autoFocus
-                            value={editDraft}
-                            onChange={(e) => setEditDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && !e.shiftKey) {
-                                e.preventDefault();
-                                saveEdit(msg.id);
-                              } else if (e.key === "Escape") {
-                                cancelEditing();
-                              }
-                            }}
-                          />
-                          <div className="dash-dm-edit-actions">
-                            <span className="dash-dm-edit-hint">Esc to cancel · Enter to save</span>
-                            <div className="dash-dm-edit-btns">
-                              <button
-                                type="button"
-                                className="dash-pill-secondary dash-pill-secondary--sm"
-                                onClick={cancelEditing}
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                className="dash-primary-pill dash-primary-pill--sm"
-                                disabled={!editDraft.trim()}
-                                onClick={() => saveEdit(msg.id)}
-                              >
-                                Save
-                              </button>
+                      <article
+                        id={`dm-msg-${msg.id}`}
+                        className={`dash-dm-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""}`}
+                        onContextMenu={(e) => handleContextMenu(e, msg)}
+                      >
+                        {msg.replyTo && (
+                          <button
+                            type="button"
+                            className="dash-reply-quote"
+                            onClick={() => scrollToMessage(msg.replyTo!.id)}
+                          >
+                            <CornerUpLeft size={11} strokeWidth={2} aria-hidden="true" />
+                            <strong>{displayName}</strong>
+                            <span>{msg.replyTo.snippet}</span>
+                          </button>
+                        )}
+
+                        <div className="dash-dm-row-main">
+                          {isGrouped ? (
+                            <span className="dash-dm-gutter-time" aria-hidden="true">
+                              {msg.timestamp}
+                            </span>
+                          ) : (
+                            <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" aria-hidden="true">
+                              <span>{initial}</span>
                             </div>
+                          )}
+
+                          <div className="dash-dm-content">
+                            {!isGrouped && (
+                              <div className="dash-dm-meta-line">
+                                <span className="dash-dm-author">{displayName}</span>
+                                <span className="dash-dm-time">{msg.timestamp}</span>
+                                {msg.pinned && (
+                                  <span className="dash-dm-pinned-tag">
+                                    <Pin size={10} strokeWidth={2.2} />
+                                    Pinned
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {isEditing ? (
+                              <div className="dash-dm-edit-box">
+                                <textarea
+                                  className="dash-dm-edit-input"
+                                  rows={3}
+                                  autoFocus
+                                  value={editDraft}
+                                  onChange={(e) => setEditDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && !e.shiftKey) {
+                                      e.preventDefault();
+                                      void saveEdit(msg.id);
+                                    } else if (e.key === "Escape") {
+                                      setEditingId(null);
+                                      setEditDraft("");
+                                    }
+                                  }}
+                                />
+                                <div className="dash-dm-edit-actions">
+                                  <span className="dash-dm-edit-hint">
+                                    Esc to cancel · Enter to save
+                                  </span>
+                                  <div className="dash-dm-edit-btns">
+                                    <button
+                                      type="button"
+                                      className="dash-pill-secondary dash-pill-secondary--sm"
+                                      onClick={() => {
+                                        setEditingId(null);
+                                        setEditDraft("");
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="dash-primary-pill dash-primary-pill--sm"
+                                      disabled={!editDraft.trim()}
+                                      onClick={() => void saveEdit(msg.id)}
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              msg.text && (
+                                <div className="dash-dm-text-wrap">
+                                  <RichMessageBody text={msg.text} />
+                                  {msg.editedAt && <span className="dash-dm-edited">(edited)</span>}
+                                </div>
+                              )
+                            )}
+
+                            {/* Encrypted Media / File Attachments */}
+                            {vaultKey && msg.attachments && msg.attachments.length > 0 && (
+                              <div className="dash-att-grid">
+                                {msg.attachments.map((att) => (
+                                  <AttachmentPreview
+                                    key={att.id}
+                                    uid={uid}
+                                    vaultKey={vaultKey}
+                                    attachment={att}
+                                  />
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Custom Per-Message Note */}
+                            {isEditingNote ? (
+                              <div className="dash-note-editor">
+                                <div className="dash-note-editor-head">
+                                  <StickyNote size={12} strokeWidth={2} />
+                                  <span>Custom Note</span>
+                                </div>
+                                <textarea
+                                  className="dash-dm-edit-input"
+                                  rows={2}
+                                  autoFocus
+                                  placeholder="Write a personal note for this message..."
+                                  value={noteDraft}
+                                  onChange={(e) => setNoteDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" && !e.shiftKey) {
+                                      e.preventDefault();
+                                      void saveNoteEdit(msg.id);
+                                    } else if (e.key === "Escape") {
+                                      setNoteEditingId(null);
+                                      setNoteDraft("");
+                                    }
+                                  }}
+                                />
+                                <div className="dash-dm-edit-actions">
+                                  <span className="dash-dm-edit-hint">
+                                    Saved encrypted with this message
+                                  </span>
+                                  <div className="dash-dm-edit-btns">
+                                    {msg.note && (
+                                      <button
+                                        type="button"
+                                        className="dash-pill-secondary dash-pill-secondary--sm dash-note-remove-btn"
+                                        onClick={() => {
+                                          setNoteEditingId(null);
+                                          setNoteDraft("");
+                                          void onSaveNote(msg.id, undefined);
+                                        }}
+                                      >
+                                        Remove
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="dash-pill-secondary dash-pill-secondary--sm"
+                                      onClick={() => {
+                                        setNoteEditingId(null);
+                                        setNoteDraft("");
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="dash-primary-pill dash-primary-pill--sm"
+                                      onClick={() => void saveNoteEdit(msg.id)}
+                                    >
+                                      Save note
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              msg.note && (
+                                <button
+                                  type="button"
+                                  className="dash-msg-note-badge"
+                                  onClick={() => startNoteEditing(msg)}
+                                  title="Click to edit note"
+                                >
+                                  <StickyNote size={11} strokeWidth={2} />
+                                  <span className="dash-msg-note-label">Note</span>
+                                  <span className="dash-msg-note-text">{msg.note}</span>
+                                </button>
+                              )
+                            )}
                           </div>
                         </div>
-                      ) : (
-                        <p className="dash-dm-text">
-                          {renderMessageText(msg.text)}
-                          {msg.editedAt && <span className="dash-dm-edited">(edited)</span>}
-                        </p>
-                      )}
+
+                        {/* Floating Hover Action Toolbar with Instant Styled Tooltips */}
+                        {!isEditing && (
+                          <div className="dash-dm-toolbar" role="toolbar" aria-label="Message actions">
+                            <button
+                              type="button"
+                              className="dash-toolbar-btn dash-tooltip-btn"
+                              data-tooltip="Reply"
+                              aria-label="Reply"
+                              onClick={() => handleReplyAction(msg)}
+                            >
+                              <Reply size={13} strokeWidth={2} />
+                            </button>
+                            <button
+                              type="button"
+                              className={`dash-toolbar-btn dash-tooltip-btn ${msg.note ? "is-active" : ""}`}
+                              data-tooltip={msg.note ? "Edit note" : "Add note"}
+                              aria-label={msg.note ? "Edit note" : "Add note"}
+                              onClick={() => startNoteEditing(msg)}
+                            >
+                              <StickyNote size={13} strokeWidth={2} />
+                            </button>
+                            <button
+                              type="button"
+                              className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
+                              data-tooltip={msg.pinned ? "Unpin" : "Pin"}
+                              aria-label={msg.pinned ? "Unpin message" : "Pin message"}
+                              onClick={() => void onTogglePin(msg.id)}
+                            >
+                              {msg.pinned ? (
+                                <PinOff size={13} strokeWidth={2} />
+                              ) : (
+                                <Pin size={13} strokeWidth={2} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-toolbar-btn dash-tooltip-btn"
+                              data-tooltip={copiedId === msg.id ? "Copied" : "Copy"}
+                              aria-label="Copy message"
+                              onClick={() => void handleCopy(msg)}
+                            >
+                              {copiedId === msg.id ? (
+                                <Check size={13} strokeWidth={2.2} />
+                              ) : (
+                                <Copy size={13} strokeWidth={2} />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-toolbar-btn dash-tooltip-btn"
+                              data-tooltip="Edit"
+                              aria-label="Edit message"
+                              onClick={() => startEditing(msg)}
+                            >
+                              <Pencil size={13} strokeWidth={2} />
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-toolbar-btn dash-toolbar-btn--danger dash-tooltip-btn"
+                              data-tooltip="Delete"
+                              aria-label="Delete message"
+                              onClick={() => handleRequestDelete(msg)}
+                            >
+                              <Trash2 size={13} strokeWidth={2} />
+                            </button>
+                          </div>
+                        )}
+                      </article>
                     </div>
-
-                    {!isEditing && (
-                      <div className="dash-dm-toolbar" role="toolbar" aria-label="Message actions">
-                        <button
-                          type="button"
-                          className={`dash-toolbar-btn ${msg.pinned ? "is-active" : ""}`}
-                          title={msg.pinned ? "Unpin note" : "Pin note"}
-                          aria-label={msg.pinned ? "Unpin note" : "Pin note"}
-                          onClick={() => onTogglePin(msg.id)}
-                        >
-                          {msg.pinned ? <PinOff size={14} strokeWidth={2} /> : <Pin size={14} strokeWidth={2} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="dash-toolbar-btn"
-                          title={copiedId === msg.id ? "Copied" : "Copy text"}
-                          aria-label="Copy message text"
-                          onClick={() => void handleCopy(msg)}
-                        >
-                          {copiedId === msg.id ? <Check size={14} strokeWidth={2.2} /> : <Copy size={14} strokeWidth={2} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="dash-toolbar-btn"
-                          title="Edit note"
-                          aria-label="Edit message"
-                          onClick={() => startEditing(msg)}
-                        >
-                          <Pencil size={14} strokeWidth={2} />
-                        </button>
-                        <button
-                          type="button"
-                          className="dash-toolbar-btn dash-toolbar-btn--danger"
-                          title="Delete note"
-                          aria-label="Delete message"
-                          onClick={() => onDeleteMessage(msg.id)}
-                        >
-                          <Trash2 size={14} strokeWidth={2} />
-                        </button>
-                      </div>
-                    )}
-                  </article>
-                </div>
-              );
-            })}
-            <div ref={messagesEndRef} />
+                  );
+                })}
+                <div ref={messagesEndRef} />
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Elevated Bento Composer */}
-      <div className="dash-dm-composer-wrap">
-        <form className="dash-dm-composer" onSubmit={handleComposerSubmit}>
-          <textarea
-            ref={composerRef}
-            rows={1}
-            className="dash-dm-composer-input"
-            placeholder={`Message @${displayName} (Me)`}
-            aria-label={`Message ${displayName} (Me)`}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-          />
+          {/* Elevated Bento Composer + Reply Bar + Pending Files + E2EE Caption */}
+          <div className="dash-dm-composer-wrap">
+            {replyTarget && (
+              <div className="dash-composer-reply-bar">
+                <div className="dash-composer-reply-info">
+                  <Reply size={12} strokeWidth={2} />
+                  <span>
+                    Replying to <strong>{displayName}</strong>: {replyTarget.snippet}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="dash-input-clear"
+                  aria-label="Cancel reply"
+                  onClick={() => setReplyTarget(null)}
+                >
+                  <X size={12} strokeWidth={2} />
+                </button>
+              </div>
+            )}
+
+            {pendingFiles.length > 0 && (
+              <div className="dash-pending-files">
+                {pendingFiles.map((pf) => (
+                  <div key={pf.id} className="dash-pending-chip">
+                    {pf.previewUrl ? (
+                      <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-thumb" />
+                    ) : (
+                      <span className="dash-pending-icon">
+                        {pf.kind === "video" ? (
+                          <Film size={13} />
+                        ) : pf.kind === "audio" ? (
+                          <Music size={13} />
+                        ) : pf.kind === "image" ? (
+                          <ImageIcon size={13} />
+                        ) : (
+                          <FileIcon size={13} />
+                        )}
+                      </span>
+                    )}
+                    <div className="dash-pending-meta">
+                      <span className="dash-pending-name">{pf.file.name}</span>
+                      <span className="dash-pending-size">{formatFileSize(pf.file.size)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="dash-input-clear"
+                      aria-label={`Remove ${pf.file.name}`}
+                      onClick={() => removePendingFile(pf.id)}
+                    >
+                      <X size={11} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {uploadState && (
+              <div className="dash-upload-progress">
+                <div className="dash-upload-progress-head">
+                  <span>{uploadState.label}</span>
+                  <span>{uploadState.pct}%</span>
+                </div>
+                <div className="dash-upload-track">
+                  <div className="dash-upload-fill" style={{ width: `${uploadState.pct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {composerError && (
+              <div className="dash-composer-error" role="alert">
+                {composerError}
+              </div>
+            )}
+
+            <form className="dash-dm-composer" onSubmit={handleComposerSubmit}>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="dash-attach-btn dash-tooltip-btn"
+                data-tooltip="Attach files"
+                aria-label="Attach files"
+                disabled={sending}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Paperclip size={15} strokeWidth={1.9} />
+              </button>
+              <textarea
+                ref={composerRef}
+                rows={1}
+                className="dash-dm-composer-input"
+                placeholder={`Message @${displayName} (Me) · Supports Markdown, code, & files`}
+                aria-label={`Message ${displayName} (Me)`}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+              />
+              <button
+                type="submit"
+                className="dash-dm-send-btn"
+                disabled={sending || (!draft.trim() && pendingFiles.length === 0)}
+                aria-label="Send message"
+                title="Send (Enter)"
+              >
+                {sending ? (
+                  <Loader2 size={14} strokeWidth={2.2} className="is-spinning" />
+                ) : (
+                  <ArrowUp size={15} strokeWidth={2.4} />
+                )}
+              </button>
+            </form>
+            <div className="dash-e2ee-note">
+              <Lock size={11} strokeWidth={2.1} aria-hidden="true" />
+              <span>End-to-end encrypted · Synced</span>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Right-Click Context Menu (matches hover toolbar actions) */}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          className="dash-context-menu"
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
           <button
-            type="submit"
-            className="dash-dm-send-btn"
-            disabled={!draft.trim()}
-            aria-label="Save message"
-            title="Send (Enter)"
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item"
+            onClick={() => {
+              handleReplyAction(contextMenu.msg);
+              setContextMenu(null);
+            }}
           >
-            <ArrowUp size={16} strokeWidth={2.4} />
+            <Reply size={13.5} strokeWidth={2} />
+            <span>Reply</span>
           </button>
-        </form>
-      </div>
+          <button
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item"
+            onClick={() => {
+              startNoteEditing(contextMenu.msg);
+              setContextMenu(null);
+            }}
+          >
+            <StickyNote size={13.5} strokeWidth={2} />
+            <span>{contextMenu.msg.note ? "Edit note" : "Add note"}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item"
+            onClick={() => {
+              void onTogglePin(contextMenu.msg.id);
+              setContextMenu(null);
+            }}
+          >
+            {contextMenu.msg.pinned ? (
+              <PinOff size={13.5} strokeWidth={2} />
+            ) : (
+              <Pin size={13.5} strokeWidth={2} />
+            )}
+            <span>{contextMenu.msg.pinned ? "Unpin" : "Pin"}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item"
+            onClick={() => {
+              void handleCopy(contextMenu.msg);
+              setContextMenu(null);
+            }}
+          >
+            <Copy size={13.5} strokeWidth={2} />
+            <span>Copy</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item"
+            onClick={() => {
+              startEditing(contextMenu.msg);
+              setContextMenu(null);
+            }}
+          >
+            <Pencil size={13.5} strokeWidth={2} />
+            <span>Edit</span>
+          </button>
+          <div className="dash-popover-divider" />
+          <button
+            type="button"
+            role="menuitem"
+            className="dash-ctx-item dash-ctx-item--danger"
+            onClick={() => {
+              handleRequestDelete(contextMenu.msg);
+              setContextMenu(null);
+            }}
+          >
+            <Trash2 size={13.5} strokeWidth={2} />
+            <span>Delete</span>
+          </button>
+        </div>
+      )}
+
+      {/* Delete Message Confirmation Modal */}
+      {pendingDelete && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setPendingDelete(null);
+              setDontShowAgain(false);
+            }
+          }}
+        >
+          <div
+            className="modal-card dash-confirm-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="del-msg-title"
+          >
+            <div className="dash-confirm-head">
+              <h2 id="del-msg-title">Delete message?</h2>
+              <p>
+                Are you sure you want to delete this message? It will be removed from all synced
+                devices.
+              </p>
+            </div>
+
+            <div className="dash-confirm-preview">
+              {pendingDelete.text || pendingDelete.attachments?.map((a) => a.name).join(", ")}
+            </div>
+
+            <label className="dash-confirm-check">
+              <input
+                type="checkbox"
+                checked={dontShowAgain}
+                onChange={(e) => setDontShowAgain(e.target.checked)}
+              />
+              <span className={`checkbox-box dash-confirm-box ${dontShowAgain ? "is-checked" : ""}`}>
+                {dontShowAgain && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span>Don&apos;t show this again</span>
+            </label>
+
+            <div className="modal-actions dash-confirm-actions">
+              <button
+                type="button"
+                className="modal-secondary-btn dash-confirm-btn"
+                onClick={() => {
+                  setPendingDelete(null);
+                  setDontShowAgain(false);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger-btn dash-confirm-btn"
+                autoFocus
+                onClick={() => void handleConfirmDelete()}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -574,14 +1450,21 @@ export function SelfDmInfoPanel({
   messages,
   onJumpToMessage,
   onTogglePin,
+  onRemoveNote,
 }: SelfDmInfoPanelProps) {
+  const [panelTab, setPanelTab] = useState<"pinned" | "notes">("pinned");
+
   const pinnedMessages = useMemo(
     () => messages.filter((msg) => msg.pinned).slice().reverse(),
     [messages]
   );
+  const notedMessages = useMemo(
+    () => messages.filter((msg) => msg.note && msg.note.trim().length > 0).slice().reverse(),
+    [messages]
+  );
 
   return (
-    <aside className="dash-context-panel" aria-label="Conversation details">
+    <aside className="dash-context-panel" aria-label="Saved Space details">
       <div className="dash-context-header">
         <h2 className="dash-headline-md">Saved Space</h2>
         <span className="dash-quiet-dot" aria-hidden="true" />
@@ -596,50 +1479,110 @@ export function SelfDmInfoPanel({
           <h3>{displayName}</h3>
           <span>@{username || displayName}</span>
         </div>
-        <div className="dash-profile-stats">
+        <div className="dash-profile-stats dash-profile-stats--3">
           <div className="dash-stat-box">
-            <span className="dash-stat-label">NOTES</span>
+            <span className="dash-stat-label">MSGS</span>
             <span className="dash-stat-value">{messages.length}</span>
           </div>
           <div className="dash-stat-box">
             <span className="dash-stat-label">PINNED</span>
             <span className="dash-stat-value">{pinnedMessages.length}</span>
           </div>
+          <div className="dash-stat-box">
+            <span className="dash-stat-label">NOTES</span>
+            <span className="dash-stat-value">{notedMessages.length}</span>
+          </div>
         </div>
       </article>
 
       <div className="dash-pinned-section">
-        <div className="dash-pinned-head">
-          <span className="dash-label-caps">PINNED NOTES</span>
-          <span className="dash-label-caps">{pinnedMessages.length}</span>
+        <div role="tablist" aria-label="Saved items" className="dash-segmented dash-panel-tabs">
+          <button
+            role="tab"
+            type="button"
+            aria-selected={panelTab === "pinned"}
+            className={`dash-seg-tab ${panelTab === "pinned" ? "is-active" : ""}`}
+            onClick={() => setPanelTab("pinned")}
+          >
+            Pinned ({pinnedMessages.length})
+          </button>
+          <button
+            role="tab"
+            type="button"
+            aria-selected={panelTab === "notes"}
+            className={`dash-seg-tab ${panelTab === "notes" ? "is-active" : ""}`}
+            onClick={() => setPanelTab("notes")}
+          >
+            Notes ({notedMessages.length})
+          </button>
         </div>
 
-        {pinnedMessages.length === 0 ? (
+        {panelTab === "pinned" ? (
+          pinnedMessages.length === 0 ? (
+            <article className="dash-quiet-card">
+              <div className="dash-quiet-icon-well">
+                <Pin size={15} strokeWidth={1.8} />
+              </div>
+              <h3>No pinned messages</h3>
+              <p>Hover or right-click any message to pin it here for quick access.</p>
+            </article>
+          ) : (
+            <div className="dash-pinned-list">
+              {pinnedMessages.map((msg) => (
+                <div key={msg.id} className="dash-pinned-item">
+                  <button
+                    type="button"
+                    className="dash-pinned-item-body"
+                    onClick={() => onJumpToMessage(msg.id)}
+                  >
+                    <span className="dash-pinned-snippet">
+                      {msg.text || msg.attachments?.map((a) => a.name).join(", ")}
+                    </span>
+                    <span className="dash-pinned-time">{msg.timestamp}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-pinned-unpin"
+                    aria-label="Unpin message"
+                    title="Unpin"
+                    onClick={() => onTogglePin(msg.id)}
+                  >
+                    <X size={13} strokeWidth={2} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )
+        ) : notedMessages.length === 0 ? (
           <article className="dash-quiet-card">
             <div className="dash-quiet-icon-well">
-              <Pin size={18} strokeWidth={1.8} />
+              <StickyNote size={15} strokeWidth={1.8} />
             </div>
-            <h3>No pinned notes</h3>
-            <p>Pin important messages, links, or reminders here for quick access.</p>
+            <h3>No custom notes</h3>
+            <p>Attach personal notes to any message and they&apos;ll stay organized here.</p>
           </article>
         ) : (
           <div className="dash-pinned-list">
-            {pinnedMessages.map((msg) => (
+            {notedMessages.map((msg) => (
               <div key={msg.id} className="dash-pinned-item">
                 <button
                   type="button"
                   className="dash-pinned-item-body"
                   onClick={() => onJumpToMessage(msg.id)}
                 >
-                  <span className="dash-pinned-snippet">{msg.text}</span>
-                  <span className="dash-pinned-time">{msg.timestamp}</span>
+                  <span className="dash-pinned-note-text">{msg.note}</span>
+                  <span className="dash-pinned-time">
+                    {msg.text
+                      ? msg.text.slice(0, 42) + (msg.text.length > 42 ? "…" : "")
+                      : msg.attachments?.[0]?.name || msg.timestamp}
+                  </span>
                 </button>
                 <button
                   type="button"
                   className="dash-pinned-unpin"
-                  aria-label="Unpin note"
-                  title="Unpin"
-                  onClick={() => onTogglePin(msg.id)}
+                  aria-label="Remove note"
+                  title="Remove note"
+                  onClick={() => onRemoveNote(msg.id)}
                 >
                   <X size={13} strokeWidth={2} />
                 </button>
@@ -650,8 +1593,8 @@ export function SelfDmInfoPanel({
       </div>
 
       <div className="dash-local-note">
-        <Lock size={13} strokeWidth={2} aria-hidden="true" />
-        <span>Stored locally on this device.</span>
+        <Lock size={12} strokeWidth={2} aria-hidden="true" />
+        <span>Zero-knowledge E2EE · Synced</span>
       </div>
     </aside>
   );
