@@ -2,8 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   browserLocalPersistence,
   browserSessionPersistence,
-  createUserWithEmailAndPassword,
-  deleteUser,
   EmailAuthProvider,
   GithubAuthProvider,
   GoogleAuthProvider,
@@ -47,7 +45,38 @@ export type AuthFlowResult =
   | { status: "needs_setup"; userEmail: string; suggestedName: string; providerLabel?: string }
   | { status: "needs_link"; userEmail: string; pendingProvider: "google" | "github" };
 
+export interface OtpDispatchResult {
+  email: string;
+  expiresInSecs: number;
+  resendAfterSecs: number;
+  message: string;
+}
+
+export class AuthApiError extends Error {
+  status: number;
+  code?: string;
+  retryAfterSecs?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    retryAfterSecs?: number
+  ) {
+    super(message);
+    this.name = "AuthApiError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterSecs = retryAfterSecs;
+  }
+}
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,20}$/;
+const OTP_REGEX = /^\d{6}$/;
+
+export const MIN_PASSWORD_LENGTH = 8;
+export const MAX_PASSWORD_LENGTH = 128;
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -64,12 +93,53 @@ export function clearPendingOAuthLink(): void {
   pendingOAuthLink = null;
 }
 
+export function validateEmailFormat(raw: string): string | null {
+  const email = raw.trim().toLowerCase();
+  if (!email) return "Enter your email address.";
+  if (email.length > 254 || !EMAIL_REGEX.test(email)) {
+    return "Enter a valid email address (e.g., name@outlook.com).";
+  }
+  return null;
+}
+
 export function validateUsernameFormat(raw: string): string | null {
   const trimmed = raw.trim();
   if (!USERNAME_REGEX.test(trimmed)) {
     return "Username must be 3–20 characters using letters, numbers, or underscores.";
   }
   return null;
+}
+
+export function validatePasswordStrength(password: string): string | null {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    return `Password must be ${MAX_PASSWORD_LENGTH} characters or fewer.`;
+  }
+  return null;
+}
+
+export function evaluatePasswordStrength(password: string): {
+  score: 0 | 1 | 2 | 3 | 4;
+  label: "" | "Weak" | "Fair" | "Good" | "Strong";
+} {
+  if (!password) return { score: 0, label: "" };
+  let score = 0;
+  if (password.length >= MIN_PASSWORD_LENGTH) score += 1;
+  if (password.length >= 12) score += 1;
+  if (/[A-Z]/.test(password) && /[a-z]/.test(password)) score += 1;
+  if (/\d/.test(password) || /[^a-zA-Z0-9]/.test(password)) score += 1;
+  if (password.length < MIN_PASSWORD_LENGTH) score = Math.min(score, 1);
+
+  const clamped = Math.min(4, Math.max(1, score)) as 1 | 2 | 3 | 4;
+  const labels: Record<1 | 2 | 3 | 4, "Weak" | "Fair" | "Good" | "Strong"> = {
+    1: "Weak",
+    2: "Fair",
+    3: "Good",
+    4: "Strong",
+  };
+  return { score: clamped, label: labels[clamped] };
 }
 
 function mapFirebaseError(err: unknown): string {
@@ -290,8 +360,9 @@ export async function loginWithEmail(
   password: string,
   rememberMe: boolean
 ): Promise<AuthFlowResult> {
-  const email = emailInput.trim();
-  if (!email) throw new Error("Enter your email address to continue.");
+  const email = emailInput.trim().toLowerCase();
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
   if (!password) throw new Error("Enter your password to continue.");
 
   try {
@@ -329,44 +400,162 @@ export async function loginWithEmail(
   }
 }
 
-export async function registerWithEmail(
-  emailInput: string,
-  usernameInput: string,
-  password: string
-): Promise<AuthFlowResult> {
-  const email = emailInput.trim();
-  const username = usernameInput.trim();
-
-  if (!email) throw new Error("Enter an email address.");
-  const formatErr = validateUsernameFormat(username);
-  if (formatErr) throw new Error(formatErr);
-  if (password.length < 6) {
-    throw new Error("Password must be at least 6 characters.");
+async function postAuthApi<T extends Record<string, unknown>>(
+  endpoint: string,
+  body: Record<string, unknown>
+): Promise<T> {
+  if (!AUTH_API_URL) {
+    throw new AuthApiError(
+      "Authentication server URL is not configured.",
+      0,
+      "missing-api-url"
+    );
   }
 
+  let response: Response;
   try {
-    const available = await isUsernameAvailable(username);
-    if (!available) {
-      throw new Error(`Username @${username} is already taken.`);
-    }
+    response = await fetch(`${AUTH_API_URL}${endpoint}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new AuthApiError(
+      "Could not reach the Nexus verification server. Check your internet connection and try again.",
+      0,
+      "network-error"
+    );
+  }
 
-    await setPersistence(auth, browserLocalPersistence);
-    const cred = await createUserWithEmailAndPassword(auth, email, password);
+  const payload = (await response.json().catch(() => ({}))) as T & {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+    retryAfterSecs?: number;
+  };
 
-    try {
-      const profile = await claimUsernameAndSaveProfile(cred.user, username, "password");
-      return {
-        status: "authenticated",
-        profile,
-        message: `Account @${profile.username} created and verified.`,
-      };
-    } catch (claimErr) {
-      await deleteUser(cred.user).catch(() => undefined);
-      throw claimErr;
-    }
+  if (response.ok && payload.ok !== false) {
+    return payload;
+  }
+
+  if (response.status === 404 && !payload.error) {
+    throw new AuthApiError(
+      "Email verification endpoint is not deployed on the server yet. Deploy the latest server/ update to Vercel and try again.",
+      404,
+      "endpoint-not-deployed"
+    );
+  }
+
+  throw new AuthApiError(
+    payload.error || "Request failed. Please try again.",
+    response.status,
+    payload.code,
+    typeof payload.retryAfterSecs === "number" ? payload.retryAfterSecs : undefined
+  );
+}
+
+export async function requestEmailRegistrationOtp(
+  emailInput: string,
+  usernameInput: string,
+  password: string,
+  confirmPassword: string
+): Promise<OtpDispatchResult> {
+  const email = emailInput.trim().toLowerCase();
+  const username = usernameInput.trim();
+
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
+  const formatErr = validateUsernameFormat(username);
+  if (formatErr) throw new Error(formatErr);
+  const passErr = validatePasswordStrength(password);
+  if (passErr) throw new Error(passErr);
+  if (password !== confirmPassword) {
+    throw new Error("Passwords do not match.");
+  }
+
+  const available = await isUsernameAvailable(username);
+  if (!available) {
+    throw new Error(`Username @${username} is already taken.`);
+  }
+
+  return resendEmailRegistrationOtp(email, username);
+}
+
+export async function resendEmailRegistrationOtp(
+  emailInput: string,
+  usernameInput: string
+): Promise<OtpDispatchResult> {
+  const email = emailInput.trim().toLowerCase();
+  const username = usernameInput.trim();
+
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
+  const formatErr = validateUsernameFormat(username);
+  if (formatErr) throw new Error(formatErr);
+
+  const payload = await postAuthApi<{
+    ok: boolean;
+    email?: string;
+    expiresInSecs?: number;
+    resendAfterSecs?: number;
+    message?: string;
+  }>("/api/auth/email-otp/send", { email, username });
+
+  return {
+    email: payload.email || email,
+    expiresInSecs: Number(payload.expiresInSecs ?? 600),
+    resendAfterSecs: Number(payload.resendAfterSecs ?? 45),
+    message: payload.message || `Verification code sent to ${email}.`,
+  };
+}
+
+export async function verifyEmailOtpAndCreateAccount(
+  emailInput: string,
+  usernameInput: string,
+  otpInput: string,
+  password: string,
+  rememberMe = true
+): Promise<AuthFlowResult> {
+  const email = emailInput.trim().toLowerCase();
+  const username = usernameInput.trim();
+  const otp = otpInput.replace(/\s+/g, "");
+
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
+  const formatErr = validateUsernameFormat(username);
+  if (formatErr) throw new Error(formatErr);
+  if (!OTP_REGEX.test(otp)) {
+    throw new Error("Enter the 6-digit verification code sent to your email.");
+  }
+  const passErr = validatePasswordStrength(password);
+  if (passErr) throw new Error(passErr);
+
+  const payload = await postAuthApi<{
+    ok: boolean;
+    profile: NexusUserProfile;
+    message?: string;
+  }>("/api/auth/email-otp/verify", {
+    email,
+    username,
+    otp,
+    password,
+  });
+
+  try {
+    await setPersistence(
+      auth,
+      rememberMe ? browserLocalPersistence : browserSessionPersistence
+    );
+    await signInWithEmailAndPassword(auth, email, password);
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
+
+  return {
+    status: "authenticated",
+    profile: payload.profile,
+    message: payload.message || `Account @${payload.profile.username} verified and created.`,
+  };
 }
 
 async function signInWithOAuthProvider(
@@ -547,9 +736,8 @@ export async function completeOAuthSetup(
   const formatErr = validateUsernameFormat(username);
   if (formatErr) throw new Error(formatErr);
 
-  if (password.length < 6) {
-    throw new Error("Password must be at least 6 characters.");
-  }
+  const passErr = validatePasswordStrength(password);
+  if (passErr) throw new Error(passErr);
   if (password !== confirmPassword) {
     throw new Error("Passwords do not match.");
   }
@@ -604,28 +792,20 @@ const AUTH_API_URL = (
 ).replace(/\/$/, "");
 
 export async function sendPasswordReset(emailInput: string): Promise<string> {
-  const email = emailInput.trim();
-  if (!email) throw new Error("Enter your email address first.");
+  const email = emailInput.trim().toLowerCase();
+  const emailErr = validateEmailFormat(email);
+  if (emailErr) throw new Error(emailErr);
 
   if (AUTH_API_URL) {
     try {
-      const response = await fetch(`${AUTH_API_URL}/api/auth/password-reset`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
+      const payload = await postAuthApi<{
         ok?: boolean;
         message?: string;
-        error?: string;
-      };
-      if (response.ok && payload.ok) {
-        return payload.message || `Password reset email sent to ${email}.`;
-      }
-      throw new Error(payload.error || "Unable to send password reset email.");
-    } catch (networkErr) {
-      if (networkErr instanceof Error && !(networkErr instanceof TypeError)) {
-        throw networkErr;
+      }>("/api/auth/password-reset", { email });
+      return payload.message || `Password reset email sent to ${email}.`;
+    } catch (err) {
+      if (!(err instanceof AuthApiError && err.code === "network-error")) {
+        throw err;
       }
     }
   }

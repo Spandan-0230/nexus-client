@@ -6,6 +6,7 @@
   <title>Nexus — Account Security</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg-window: #000000;
       --bg-surface: #0b0b0d;
       --bg-elevated: #111215;
@@ -200,6 +201,39 @@
 
     .input-control::placeholder { color: var(--text-dim); font-weight: 400; }
 
+    .input-control:-webkit-autofill,
+    .input-control:-webkit-autofill:hover,
+    .input-control:-webkit-autofill:focus,
+    .input-control:-webkit-autofill:active {
+      -webkit-box-shadow: 0 0 0 1000px #141418 inset !important;
+      -webkit-text-fill-color: var(--text-primary) !important;
+      caret-color: var(--text-primary);
+      border-radius: 10px;
+      transition: background-color 5000s ease-in-out 0s;
+    }
+
+    .strength-meter {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+      margin-top: 2px;
+    }
+
+    .strength-seg {
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      transition: background 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .strength-seg.is-filled.is-level-1 { background: rgba(229, 72, 77, 0.85); }
+    .strength-seg.is-filled.is-level-2 { background: rgba(255, 255, 255, 0.45); }
+    .strength-seg.is-filled.is-level-3 { background: rgba(255, 255, 255, 0.75); }
+    .strength-seg.is-filled.is-level-4 {
+      background: #ffffff;
+      box-shadow: 0 0 6px rgba(255, 255, 255, 0.35);
+    }
+
     .input-icon-end {
       position: absolute;
       right: 10px;
@@ -337,9 +371,12 @@
 
         <form id="resetForm" class="auth-form">
           <div class="field-group">
-            <label class="field-label" for="newPassword">
-              New Password<span class="field-required">*</span>
-            </label>
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <label class="field-label" for="newPassword">
+                New Password<span class="field-required">*</span>
+              </label>
+              <span id="strengthLabel" style="font-size:11px;color:var(--text-muted);">8+ characters</span>
+            </div>
             <div class="input-shell">
               <input
                 id="newPassword"
@@ -361,6 +398,12 @@
                   <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>
                 </svg>
               </button>
+            </div>
+            <div id="strengthMeter" class="strength-meter hidden" aria-hidden="true">
+              <span class="strength-seg"></span>
+              <span class="strength-seg"></span>
+              <span class="strength-seg"></span>
+              <span class="strength-seg"></span>
             </div>
           </div>
 
@@ -458,8 +501,34 @@
     const successTitle = document.getElementById("successTitle");
     const successText = document.getElementById("successText");
     const errorText = document.getElementById("errorText");
+    const strengthLabel = document.getElementById("strengthLabel");
+    const strengthMeter = document.getElementById("strengthMeter");
+    const strengthSegs = strengthMeter.querySelectorAll(".strength-seg");
 
     let passwordVisible = false;
+
+    function updateStrength(pass) {
+      if (!pass) {
+        strengthLabel.textContent = "8+ characters";
+        strengthMeter.classList.add("hidden");
+        return;
+      }
+      let score = 0;
+      if (pass.length >= 8) score += 1;
+      if (pass.length >= 12) score += 1;
+      if (/[A-Z]/.test(pass) && /[a-z]/.test(pass)) score += 1;
+      if (/\d/.test(pass) || /[^a-zA-Z0-9]/.test(pass)) score += 1;
+      if (pass.length < 8) score = Math.min(score, 1);
+      score = Math.min(4, Math.max(1, score));
+      const labels = { 1: "Weak", 2: "Fair", 3: "Good", 4: "Strong" };
+      strengthLabel.textContent = labels[score];
+      strengthMeter.classList.remove("hidden");
+      strengthSegs.forEach((seg, idx) => {
+        seg.className = "strength-seg" + (idx < score ? ` is-filled is-level-${score}` : "");
+      });
+    }
+
+    newPasswordEl.addEventListener("input", () => updateStrength(newPasswordEl.value));
 
     function showOnly(view) {
       [loadingView, resetView, successView, errorView].forEach((el) => el.classList.add("hidden"));
@@ -488,8 +557,13 @@
       const nextPass = newPasswordEl.value;
       const confirmPass = confirmPasswordEl.value;
 
-      if (nextPass.length < 6) {
-        formError.textContent = "Password must be at least 6 characters.";
+      if (nextPass.length < 8) {
+        formError.textContent = "Password must be at least 8 characters.";
+        formError.classList.remove("hidden");
+        return;
+      }
+      if (nextPass.length > 128) {
+        formError.textContent = "Password must be 128 characters or fewer.";
         formError.classList.remove("hidden");
         return;
       }

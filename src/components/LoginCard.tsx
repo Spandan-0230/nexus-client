@@ -1,35 +1,58 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import {
   AtSign,
   Check,
   Eye,
   EyeOff,
   Lock,
+  MailCheck,
+  RefreshCw,
   User,
 } from "lucide-react";
 import {
+  AuthApiError,
   cancelBrowserOAuth,
   clearPendingOAuthLink,
   completeOAuthSetup,
+  evaluatePasswordStrength,
   isUsernameAvailable,
   loginWithEmail,
   logoutCurrentUser,
-  registerWithEmail,
+  requestEmailRegistrationOtp,
+  resendEmailRegistrationOtp,
   sendPasswordReset,
   signInWithGitHub,
   signInWithGoogle,
+  validateEmailFormat,
   validateUsernameFormat,
+  verifyEmailOtpAndCreateAccount,
   type NexusUserProfile,
 } from "../services/authBridge";
 import { QrLoginPanel } from "./QrLoginPanel";
 
-type AuthMode = "login" | "register" | "reset" | "complete-setup";
+type AuthMode = "login" | "register" | "verify-otp" | "reset" | "complete-setup";
 
 interface LoginCardProps {
   tiltX: number;
   tiltY: number;
   initialSetup?: { userEmail: string; suggestedName: string } | null;
   onAuthenticated: (profile: NexusUserProfile) => void;
+}
+
+const EMPTY_OTP = ["", "", "", "", "", ""];
+
+function formatMmSs(totalSecs: number): string {
+  const safe = Math.max(0, totalSecs);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 export function LoginCard({
@@ -46,11 +69,20 @@ export function LoginCard({
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [oauthWaiting, setOauthWaiting] = useState<"google" | "github" | null>(null);
   const [usernameStatus, setUsernameStatus] = useState<
     "idle" | "checking" | "available" | "taken" | "invalid"
   >("idle");
+  const [otpDigits, setOtpDigits] = useState<string[]>(EMPTY_OTP);
+  const [resendCountdown, setResendCountdown] = useState(0);
+  const [otpExpiresSecs, setOtpExpiresSecs] = useState(0);
+  const [otpUsernameConflict, setOtpUsernameConflict] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+
+  const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const otpValue = otpDigits.join("");
+  const passwordStrength = evaluatePasswordStrength(password);
 
   useEffect(() => {
     if (initialSetup) {
@@ -58,9 +90,28 @@ export function LoginCard({
       setUsername((prev) => prev || initialSetup.suggestedName);
       setPassword("");
       setConfirmPassword("");
+      setOtpDigits(EMPTY_OTP);
       setMode("complete-setup");
     }
   }, [initialSetup]);
+
+  useEffect(() => {
+    if (mode !== "verify-otp") return;
+    const focusTimer = window.setTimeout(() => {
+      otpInputRefs.current[0]?.focus();
+    }, 60);
+    return () => window.clearTimeout(focusTimer);
+  }, [mode]);
+
+  useEffect(() => {
+    if (mode !== "verify-otp") return;
+    if (resendCountdown <= 0 && otpExpiresSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+      setOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [mode, resendCountdown > 0, otpExpiresSecs > 0]);
 
   useEffect(() => {
     if (mode !== "register" && mode !== "complete-setup") {
@@ -95,14 +146,20 @@ export function LoginCard({
     };
   }, [username, mode]);
 
-  const switchMode = (next: AuthMode) => {
+  const switchMode = (next: AuthMode, opts?: { preserveCredentials?: boolean }) => {
     if (next === "register" || next === "reset") {
       clearPendingOAuthLink();
     }
     setMode(next);
     setFeedback(null);
-    setPassword("");
-    setConfirmPassword("");
+    setOtpUsernameConflict(false);
+    if (!opts?.preserveCredentials) {
+      setPassword("");
+      setConfirmPassword("");
+      setOtpDigits(EMPTY_OTP);
+      setResendCountdown(0);
+      setOtpExpiresSecs(0);
+    }
   };
 
   const applyNeedsLinkState = (userEmail: string, pendingProvider: "google" | "github") => {
@@ -118,10 +175,105 @@ export function LoginCard({
     });
   };
 
+  const applyOtpPaste = (raw: string, startIndex = 0) => {
+    const cleaned = raw.replace(/\D/g, "");
+    if (!cleaned) return;
+    setOtpDigits((prev) => {
+      const next = [...prev];
+      const offset = cleaned.length >= 6 ? 0 : startIndex;
+      const chars = cleaned.slice(0, 6 - offset).split("");
+      chars.forEach((ch, idx) => {
+        next[offset + idx] = ch;
+      });
+      const focusIdx = Math.min(5, offset + chars.length - 1);
+      window.setTimeout(() => {
+        otpInputRefs.current[focusIdx]?.focus();
+      }, 0);
+      return next;
+    });
+  };
+
+  const handleOtpDigitChange = (index: number, raw: string) => {
+    const digits = raw.replace(/\D/g, "");
+    if (!digits) {
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        next[index] = "";
+        return next;
+      });
+      return;
+    }
+
+    if (digits.length > 1) {
+      applyOtpPaste(digits, index);
+      return;
+    }
+
+    setOtpDigits((prev) => {
+      const next = [...prev];
+      next[index] = digits;
+      return next;
+    });
+    if (index < 5) {
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpKeyDown = (index: number, e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Backspace" && !otpDigits[index] && index > 0) {
+      e.preventDefault();
+      setOtpDigits((prev) => {
+        const next = [...prev];
+        next[index - 1] = "";
+        return next;
+      });
+      otpInputRefs.current[index - 1]?.focus();
+    } else if (e.key === "ArrowLeft" && index > 0) {
+      e.preventDefault();
+      otpInputRefs.current[index - 1]?.focus();
+    } else if (e.key === "ArrowRight" && index < 5) {
+      e.preventDefault();
+      otpInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleOtpPaste = (index: number, e: ClipboardEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    applyOtpPaste(e.clipboardData.getData("text"), index);
+  };
+
+  const handleResendOtp = async () => {
+    if (resendCountdown > 0 || resendingOtp || submitting) return;
+    setResendingOtp(true);
+    setFeedback(null);
+    setOtpUsernameConflict(false);
+    try {
+      const dispatch = await resendEmailRegistrationOtp(email, username);
+      setEmail(dispatch.email);
+      setOtpDigits(EMPTY_OTP);
+      setResendCountdown(dispatch.resendAfterSecs);
+      setOtpExpiresSecs(dispatch.expiresInSecs);
+      setFeedback({
+        kind: "info",
+        text: `New 6-digit code sent to ${dispatch.email}. Check your inbox or spam folder.`,
+      });
+      window.setTimeout(() => otpInputRefs.current[0]?.focus(), 40);
+    } catch (err) {
+      if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
+        setResendCountdown(err.retryAfterSecs);
+      }
+      const text = err instanceof Error ? err.message : String(err);
+      setFeedback({ kind: "error", text });
+    } finally {
+      setResendingOtp(false);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     setFeedback(null);
+    setOtpUsernameConflict(false);
 
     try {
       if (mode === "login") {
@@ -137,7 +289,29 @@ export function LoginCard({
           setMode("complete-setup");
         }
       } else if (mode === "register") {
-        const res = await registerWithEmail(email, username, password);
+        const dispatch = await requestEmailRegistrationOtp(
+          email,
+          username,
+          password,
+          confirmPassword
+        );
+        setEmail(dispatch.email);
+        setOtpDigits(EMPTY_OTP);
+        setResendCountdown(dispatch.resendAfterSecs);
+        setOtpExpiresSecs(dispatch.expiresInSecs);
+        setMode("verify-otp");
+        setFeedback({
+          kind: "info",
+          text: `We sent a 6-digit code to ${dispatch.email}. Paste it below to verify your email.`,
+        });
+      } else if (mode === "verify-otp") {
+        const res = await verifyEmailOtpAndCreateAccount(
+          email,
+          username,
+          otpValue,
+          password,
+          true
+        );
         if (res.status === "authenticated") {
           onAuthenticated(res.profile);
         }
@@ -151,6 +325,21 @@ export function LoginCard({
         setFeedback({ kind: "info", text: msg });
       }
     } catch (err) {
+      if (mode === "register" && err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
+        setResendCountdown(err.retryAfterSecs);
+      }
+      if (mode === "verify-otp" && err instanceof AuthApiError) {
+        if (err.code === "username-taken") {
+          setOtpUsernameConflict(true);
+        } else if (err.code === "otp-invalid") {
+          setOtpDigits(EMPTY_OTP);
+          window.setTimeout(() => otpInputRefs.current[0]?.focus(), 40);
+        } else if (err.code === "otp-expired" || err.code === "otp-exhausted" || err.code === "otp-missing") {
+          setOtpDigits(EMPTY_OTP);
+          setOtpExpiresSecs(0);
+          setResendCountdown(0);
+        }
+      }
       const text = err instanceof Error ? err.message : String(err);
       setFeedback({ kind: "error", text });
     } finally {
@@ -208,11 +397,22 @@ export function LoginCard({
       await logoutCurrentUser();
       setPassword("");
       setConfirmPassword("");
+      setOtpDigits(EMPTY_OTP);
       setMode("login");
       setFeedback(null);
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const renderEmailHint = () => {
+    if (mode !== "register" && mode !== "reset") return null;
+    const trimmed = email.trim();
+    if (!trimmed) return null;
+    if (validateEmailFormat(trimmed)) {
+      return <span className="field-hint field-hint--err">Enter a valid email address</span>;
+    }
+    return null;
   };
 
   const renderUsernameHint = () => {
@@ -234,6 +434,19 @@ export function LoginCard({
     }
     return null;
   };
+
+  const renderConfirmHint = () => {
+    if (!confirmPassword) return null;
+    if (password === confirmPassword) {
+      return <span className="field-hint field-hint--ok">Passwords match</span>;
+    }
+    return <span className="field-hint field-hint--err">Passwords do not match</span>;
+  };
+
+  const showPasswordStrength =
+    (mode === "register" || mode === "complete-setup") && password.length > 0;
+  const showOAuthRow = mode === "login" || mode === "register" || mode === "reset";
+  const isVerifyDisabled = submitting || resendingOtp || (mode === "verify-otp" && otpValue.length < 6);
 
   return (
     <div
@@ -257,277 +470,407 @@ export function LoginCard({
         </div>
 
         <div className="auth-grid">
-          {/* Left Column: Email, Username, Password, OAuth */}
+          {/* Left Column: Email, Username, Password, OTP Verification, OAuth */}
           <div>
-              <div className="auth-header">
-                <h1 className="auth-title">
-                  {mode === "login"
-                    ? "Welcome back!"
-                    : mode === "register"
-                      ? "Create account"
+            <div className="auth-header">
+              <h1 className="auth-title">
+                {mode === "login"
+                  ? "Welcome back!"
+                  : mode === "register"
+                    ? "Create account"
+                    : mode === "verify-otp"
+                      ? "Verify your email"
                       : mode === "complete-setup"
                         ? "Final account setup"
                         : "Reset password"}
-                </h1>
-                <p className="auth-subtitle">
-                  {mode === "login"
-                    ? "We're so excited to see you in orbit again."
-                    : mode === "register"
-                      ? "Claim a unique username and email for Nexus."
+              </h1>
+              <p className="auth-subtitle">
+                {mode === "login"
+                  ? "We're so excited to see you in orbit again."
+                  : mode === "register"
+                    ? "Use any email address — we'll send a 6-digit verification code."
+                    : mode === "verify-otp"
+                      ? "Paste the 6-digit code from your inbox to create your account."
                       : mode === "complete-setup"
                         ? "Choose your unique username and password to finish."
-                        : "Enter your email and we will send a reset link."}
-                </p>
-              </div>
+                        : "Enter your registered email and we will send a reset link."}
+              </p>
+            </div>
 
-              <form className="auth-form" onSubmit={handleSubmit}>
-                {mode === "complete-setup" ? (
-                  <div className="verified-email-pill">
-                    <AtSign size={14} strokeWidth={2} />
-                    <span>{email}</span>
-                    <span className="verified-tag">OAuth Verified</span>
-                  </div>
-                ) : (
-                  <div className="field-group">
+            <form className="auth-form" onSubmit={handleSubmit}>
+              {mode === "complete-setup" ? (
+                <div className="verified-email-pill">
+                  <AtSign size={14} strokeWidth={2} />
+                  <span className="verified-email-text">{email}</span>
+                  <span className="verified-tag">OAuth Verified</span>
+                </div>
+              ) : mode === "verify-otp" ? (
+                <div className="verified-email-pill">
+                  <MailCheck size={14} strokeWidth={2} />
+                  <span className="verified-email-text">{email}</span>
+                  <button
+                    type="button"
+                    className="verified-edit-btn"
+                    disabled={submitting || resendingOtp}
+                    onClick={() => switchMode("register", { preserveCredentials: true })}
+                  >
+                    Change
+                  </button>
+                </div>
+              ) : (
+                <div className="field-group">
+                  <div className="field-label-row">
                     <label className="field-label" htmlFor="auth-email">
                       Email
                       <span className="field-required">*</span>
                     </label>
-                    <div className="input-shell">
-                      <input
-                        id="auth-email"
-                        className="input-control"
-                        type="email"
-                        autoComplete="email"
-                        placeholder="name@domain.com"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                      />
-                      <span className="input-icon-end" aria-hidden="true">
-                        <AtSign size={16} strokeWidth={2} />
-                      </span>
-                    </div>
+                    {renderEmailHint()}
                   </div>
-                )}
+                  <div className="input-shell">
+                    <input
+                      id="auth-email"
+                      className="input-control"
+                      type="email"
+                      autoComplete="email"
+                      placeholder="you@example.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                    />
+                    <span className="input-icon-end" aria-hidden="true">
+                      <AtSign size={16} strokeWidth={2} />
+                    </span>
+                  </div>
+                </div>
+              )}
 
-                {(mode === "register" || mode === "complete-setup") && (
-                  <div className="field-group">
-                    <div className="field-label-row">
-                      <label className="field-label" htmlFor="auth-username">
-                        Username
-                        <span className="field-required">*</span>
-                      </label>
-                      {renderUsernameHint()}
-                    </div>
-                    <div className="input-shell">
+              {(mode === "register" || mode === "complete-setup") && (
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <label className="field-label" htmlFor="auth-username">
+                      Username
+                      <span className="field-required">*</span>
+                    </label>
+                    {renderUsernameHint()}
+                  </div>
+                  <div className="input-shell">
+                    <input
+                      id="auth-username"
+                      className="input-control"
+                      type="text"
+                      autoComplete="username"
+                      placeholder="What we call you?"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                    <span className="input-icon-end" aria-hidden="true">
+                      <User size={16} strokeWidth={2} />
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {mode === "verify-otp" && (
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <label className="field-label" htmlFor="otp-digit-0">
+                      6-Digit Verification Code
+                      <span className="field-required">*</span>
+                    </label>
+                    <span className={`field-hint ${otpExpiresSecs === 0 ? "field-hint--err" : ""}`}>
+                      {otpExpiresSecs > 0
+                        ? `Expires in ${formatMmSs(otpExpiresSecs)}`
+                        : "Code expired"}
+                    </span>
+                  </div>
+
+                  <div className="otp-grid" role="group" aria-label="6-digit verification code">
+                    {otpDigits.map((digit, index) => (
                       <input
-                        id="auth-username"
-                        className="input-control"
+                        key={index}
+                        id={`otp-digit-${index}`}
+                        ref={(el) => {
+                          otpInputRefs.current[index] = el;
+                        }}
+                        className="otp-box"
                         type="text"
-                        autoComplete="username"
-                        placeholder="What we call you?"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
+                        inputMode="numeric"
+                        autoComplete={index === 0 ? "one-time-code" : "off"}
+                        maxLength={6}
+                        aria-label={`Verification digit ${index + 1}`}
+                        value={digit}
+                        disabled={submitting || resendingOtp}
+                        onChange={(e) => handleOtpDigitChange(index, e.target.value)}
+                        onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                        onPaste={(e) => handleOtpPaste(index, e)}
                       />
-                      <span className="input-icon-end" aria-hidden="true">
-                        <User size={16} strokeWidth={2} />
-                      </span>
-                    </div>
+                    ))}
                   </div>
-                )}
 
-                {mode !== "reset" && (
-                  <div className="field-group">
-                    <div className="field-label-row">
-                      <label className="field-label" htmlFor="auth-password">
-                        {mode === "complete-setup" ? "Create Password" : "Password"}
-                        <span className="field-required">*</span>
-                      </label>
-                      {mode === "login" && (
-                        <button
-                          type="button"
-                          className="text-link"
-                          onClick={() => switchMode("reset")}
-                        >
-                          Forgot password?
-                        </button>
-                      )}
-                    </div>
-                    <div className="input-shell">
-                      <input
-                        id="auth-password"
-                        className="input-control"
-                        type={showPassword ? "text" : "password"}
-                        autoComplete={mode === "login" ? "current-password" : "new-password"}
-                        placeholder="••••••••••••"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                      />
+                  <div className="otp-meta-row">
+                    <span className="field-hint">
+                      Claiming <strong>@{username.trim()}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="text-link otp-resend-btn"
+                      disabled={resendCountdown > 0 || resendingOtp || submitting}
+                      onClick={() => void handleResendOtp()}
+                    >
+                      <RefreshCw size={12} strokeWidth={2.2} className={resendingOtp ? "is-spinning" : ""} />
+                      <span>
+                        {resendingOtp
+                          ? "Sending..."
+                          : resendCountdown > 0
+                            ? `Resend in ${resendCountdown}s`
+                            : "Resend code"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {mode !== "reset" && mode !== "verify-otp" && (
+                <div className="field-group">
+                  <div className="field-label-row">
+                    <label className="field-label" htmlFor="auth-password">
+                      {mode === "complete-setup" || mode === "register"
+                        ? "Create Password"
+                        : "Password"}
+                      <span className="field-required">*</span>
+                    </label>
+                    {mode === "login" ? (
                       <button
                         type="button"
-                        className="input-icon-end input-icon-btn"
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        aria-label={showPassword ? "Hide password" : "Show password"}
+                        className="text-link"
+                        onClick={() => switchMode("reset")}
                       >
-                        {showPassword ? <EyeOff size={16} strokeWidth={2} /> : <Eye size={16} strokeWidth={2} />}
+                        Forgot password?
                       </button>
-                    </div>
+                    ) : (
+                      <span className="field-hint">
+                        {showPasswordStrength ? passwordStrength.label : "8+ characters"}
+                      </span>
+                    )}
                   </div>
-                )}
+                  <div className="input-shell">
+                    <input
+                      id="auth-password"
+                      className="input-control"
+                      type={showPassword ? "text" : "password"}
+                      autoComplete={mode === "login" ? "current-password" : "new-password"}
+                      placeholder="••••••••••••"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="input-icon-end input-icon-btn"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      {showPassword ? <EyeOff size={16} strokeWidth={2} /> : <Eye size={16} strokeWidth={2} />}
+                    </button>
+                  </div>
+                  {showPasswordStrength && (
+                    <div className="strength-meter" aria-hidden="true">
+                      {[1, 2, 3, 4].map((step) => (
+                        <span
+                          key={step}
+                          className={`strength-seg ${
+                            passwordStrength.score >= step ? `is-filled is-level-${passwordStrength.score}` : ""
+                          }`}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
-                {mode === "complete-setup" && (
-                  <div className="field-group">
+              {(mode === "register" || mode === "complete-setup") && (
+                <div className="field-group">
+                  <div className="field-label-row">
                     <label className="field-label" htmlFor="auth-confirm-password">
                       Confirm Password
                       <span className="field-required">*</span>
                     </label>
-                    <div className="input-shell">
-                      <input
-                        id="auth-confirm-password"
-                        className="input-control"
-                        type={showPassword ? "text" : "password"}
-                        autoComplete="new-password"
-                        placeholder="••••••••••••"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                      />
-                      <span className="input-icon-end" aria-hidden="true">
-                        <Lock size={16} strokeWidth={2} />
-                      </span>
-                    </div>
+                    {renderConfirmHint()}
                   </div>
-                )}
+                  <div className="input-shell">
+                    <input
+                      id="auth-confirm-password"
+                      className="input-control"
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="new-password"
+                      placeholder="••••••••••••"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                    />
+                    <span className="input-icon-end" aria-hidden="true">
+                      <Lock size={16} strokeWidth={2} />
+                    </span>
+                  </div>
+                </div>
+              )}
 
-                {mode === "login" && (
-                  <label
-                    className="checkbox-row"
-                    onClick={() => setRememberMe((prev) => !prev)}
+              {mode === "login" && (
+                <label
+                  className="checkbox-row"
+                  onClick={() => setRememberMe((prev) => !prev)}
+                >
+                  <span className={`checkbox-box ${rememberMe ? "is-checked" : ""}`}>
+                    {rememberMe && <Check size={12} strokeWidth={3} />}
+                  </span>
+                  <span className="checkbox-text">Keep me logged in across sectors</span>
+                </label>
+              )}
+
+              {oauthWaiting && (
+                <div className="oauth-waiting-bar" role="status">
+                  <span>
+                    Waiting for {oauthWaiting === "github" ? "GitHub" : "Google"} in browser...
+                  </span>
+                  <button
+                    type="button"
+                    className="text-link"
+                    onClick={() => void handleCancelOAuth()}
                   >
-                    <span className={`checkbox-box ${rememberMe ? "is-checked" : ""}`}>
-                      {rememberMe && <Check size={12} strokeWidth={3} />}
-                    </span>
-                    <span className="checkbox-text">Keep me logged in across sectors</span>
-                  </label>
-                )}
+                    Cancel
+                  </button>
+                </div>
+              )}
 
-                {oauthWaiting && (
-                  <div className="oauth-waiting-bar" role="status">
-                    <span>
-                      Waiting for {oauthWaiting === "github" ? "GitHub" : "Google"} in browser...
-                    </span>
+              {feedback && (
+                <div
+                  className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                  role="status"
+                >
+                  <span>{feedback.text}</span>
+                  {otpUsernameConflict && (
                     <button
                       type="button"
-                      className="text-link"
-                      onClick={() => void handleCancelOAuth()}
+                      className="text-link feedback-inline-action"
+                      onClick={() => switchMode("register", { preserveCredentials: true })}
                     >
-                      Cancel
+                      Edit username
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
 
-                {feedback && (
-                  <div
-                    className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""
-                      }`}
-                    role="status"
-                  >
-                    {feedback.text}
-                  </div>
-                )}
-
-                <button type="submit" className="primary-btn" disabled={submitting}>
-                  <span>
-                    {submitting
-                      ? "Connecting..."
-                      : mode === "login"
-                        ? "Log In"
-                        : mode === "register"
-                          ? "Create Account"
+              <button type="submit" className="primary-btn" disabled={isVerifyDisabled}>
+                <span>
+                  {submitting
+                    ? mode === "register"
+                      ? "Sending Code..."
+                      : mode === "verify-otp"
+                        ? "Verifying..."
+                        : "Connecting..."
+                    : mode === "login"
+                      ? "Log In"
+                      : mode === "register"
+                        ? "Send Verification Code"
+                        : mode === "verify-otp"
+                          ? "Verify & Create Account"
                           : mode === "complete-setup"
                             ? "Complete Setup & Enter"
                             : "Send Recovery Link"}
-                  </span>
-                </button>
+                </span>
+              </button>
 
-                {mode !== "complete-setup" && (
+              {showOAuthRow && (
+                <>
+                  <div className="oauth-divider">
+                    <span>OR CONTINUE WITH</span>
+                  </div>
+
+                  <div className="oauth-row">
+                    <button
+                      type="button"
+                      className="oauth-btn"
+                      disabled={submitting}
+                      onClick={() => void handleGoogleSignIn()}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                        />
+                      </svg>
+                      <span>Google</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="oauth-btn"
+                      disabled={submitting}
+                      onClick={() => void handleGitHubClick()}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+                      </svg>
+                      <span>GitHub</span>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              <div className="auth-footer-switch">
+                {mode === "login" ? (
                   <>
-                    <div className="oauth-divider">
-                      <span>OR CONTINUE WITH</span>
-                    </div>
-
-                    <div className="oauth-row">
-                      <button
-                        type="button"
-                        className="oauth-btn"
-                        disabled={submitting}
-                        onClick={() => void handleGoogleSignIn()}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                          <path
-                            fill="#4285F4"
-                            d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                          />
-                          <path
-                            fill="#34A853"
-                            d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                          />
-                          <path
-                            fill="#FBBC05"
-                            d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                          />
-                          <path
-                            fill="#EA4335"
-                            d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                          />
-                        </svg>
-                        <span>Google</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="oauth-btn"
-                        disabled={submitting}
-                        onClick={() => void handleGitHubClick()}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                          <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
-                        </svg>
-                        <span>GitHub</span>
-                      </button>
-                    </div>
+                    Need an account?{" "}
+                    <button type="button" className="text-link" onClick={() => switchMode("register")}>
+                      Register
+                    </button>
+                  </>
+                ) : mode === "verify-otp" ? (
+                  <>
+                    Wrong details?{" "}
+                    <button
+                      type="button"
+                      className="text-link"
+                      onClick={() => switchMode("register", { preserveCredentials: true })}
+                    >
+                      Edit registration
+                    </button>
+                    {" · "}
+                    <button type="button" className="text-link" onClick={() => switchMode("login")}>
+                      Log In
+                    </button>
+                  </>
+                ) : mode === "complete-setup" ? (
+                  <>
+                    Want to switch accounts?{" "}
+                    <button
+                      type="button"
+                      className="text-link"
+                      onClick={() => void handleSwitchAccount()}
+                    >
+                      Cancel &amp; Log Out
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    Already have an account?{" "}
+                    <button type="button" className="text-link" onClick={() => switchMode("login")}>
+                      Back to Log In
+                    </button>
                   </>
                 )}
-
-                <div className="auth-footer-switch">
-                  {mode === "login" ? (
-                    <>
-                      Need an account?{" "}
-                      <button type="button" className="text-link" onClick={() => switchMode("register")}>
-                        Register
-                      </button>
-                    </>
-                  ) : mode === "complete-setup" ? (
-                    <>
-                      Want to switch accounts?{" "}
-                      <button
-                        type="button"
-                        className="text-link"
-                        onClick={() => void handleSwitchAccount()}
-                      >
-                        Cancel &amp; Log Out
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      Already have an account?{" "}
-                      <button type="button" className="text-link" onClick={() => switchMode("login")}>
-                        Back to Log In
-                      </button>
-                    </>
-                  )}
-                </div>
-              </form>
-            </div>
+              </div>
+            </form>
+          </div>
 
           {/* Right Column: Floating QR Login Panel */}
           <QrLoginPanel />
