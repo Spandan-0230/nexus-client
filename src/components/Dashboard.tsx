@@ -23,12 +23,16 @@ import {
 } from "lucide-react";
 import { DeleteAccountModal } from "./DeleteAccountModal";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
+import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
 import {
+  createOrRotateRecoveryKey,
   deleteEncryptedSelfMessage,
   inspectSyncVault,
   migrateLegacyLocalMessages,
+  purgeAndResetVault,
+  recoverVaultWithRecoveryKey,
   setupNewSyncVault,
   subscribeSelfMessages,
   unlockExistingSyncVault,
@@ -39,7 +43,12 @@ import {
   type SelfMessage,
   type VaultStatus,
 } from "../services/chatSync";
-import { getOrCreateIdentityKeyPair, type VaultMeta } from "../services/e2ee";
+import {
+  getOrCreateIdentityKeyPair,
+  type VaultKeyWrap,
+  type VaultMeta,
+  type VaultRecoveryMeta,
+} from "../services/e2ee";
 
 interface DashboardProps {
   profile: NexusUserProfile;
@@ -96,11 +105,18 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   // Zero-knowledge encrypted Firestore sync state
   const [vaultStatus, setVaultStatus] = useState<VaultStatus>("checking");
   const [vaultMeta, setVaultMeta] = useState<VaultMeta | null>(null);
+  const [vaultKeyWrap, setVaultKeyWrap] = useState<VaultKeyWrap | null>(null);
+  const [vaultRecovery, setVaultRecovery] = useState<VaultRecoveryMeta | null>(null);
   const [vaultKey, setVaultKey] = useState<CryptoKey | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultAttempt, setVaultAttempt] = useState(0);
   const [selfMessages, setSelfMessages] = useState<SelfMessage[]>([]);
   const [decryptFailures, setDecryptFailures] = useState(0);
+  const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
+  const [freshRecoveryKey, setFreshRecoveryKey] = useState<{
+    recoveryKey: string;
+    keyId: string;
+  } | null>(null);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const messagesRef = useRef<SelfMessage[]>([]);
@@ -128,12 +144,18 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     void inspectSyncVault(profile.uid).then((result) => {
       if (!active) return;
       if (result.status === "needs_setup") {
+        setVaultKeyWrap(null);
+        setVaultRecovery(null);
         setVaultStatus("needs_setup");
       } else if (result.status === "needs_unlock") {
         setVaultMeta(result.meta);
+        setVaultKeyWrap(result.keyWrap);
+        setVaultRecovery(result.recovery);
         setVaultStatus("needs_unlock");
       } else if (result.status === "unlocked") {
         setVaultMeta(result.meta);
+        setVaultKeyWrap(result.keyWrap);
+        setVaultRecovery(result.recovery);
         setVaultKey(result.key);
         setVaultStatus("unlocked");
         void getOrCreateIdentityKeyPair(profile.uid);
@@ -168,11 +190,18 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
   const handleSetupVault = useCallback(
     async (passphrase: string) => {
-      const { meta, key } = await setupNewSyncVault(profile.uid, passphrase);
+      const { meta, keyWrap, recovery, key, recoveryKey } = await setupNewSyncVault(
+        profile.uid,
+        passphrase
+      );
       setVaultMeta(meta);
+      setVaultKeyWrap(keyWrap);
+      setVaultRecovery(recovery);
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
+      setFreshRecoveryKey({ recoveryKey, keyId: recovery.keyId });
+      setRecoveryModalOpen(true);
       void getOrCreateIdentityKeyPair(profile.uid);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
@@ -184,14 +213,63 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       if (!vaultMeta) {
         throw new Error("Vault metadata not loaded yet. Please retry.");
       }
-      const key = await unlockExistingSyncVault(profile.uid, passphrase, vaultMeta);
+      const key = await unlockExistingSyncVault(profile.uid, passphrase, vaultMeta, vaultKeyWrap);
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
       void getOrCreateIdentityKeyPair(profile.uid);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
-    [profile.uid, vaultMeta]
+    [profile.uid, vaultMeta, vaultKeyWrap]
+  );
+
+  const handleRecoverVault = useCallback(
+    async (recoveryKey: string, newPassphrase: string) => {
+      if (!vaultMeta || !vaultRecovery) {
+        throw new Error("No Recovery Key is configured for this vault.");
+      }
+      const { key, keyWrap } = await recoverVaultWithRecoveryKey(
+        profile.uid,
+        recoveryKey,
+        newPassphrase,
+        vaultMeta,
+        vaultRecovery
+      );
+      setVaultKeyWrap(keyWrap);
+      setVaultKey(key);
+      setVaultStatus("unlocked");
+      setVaultError(null);
+    },
+    [profile.uid, vaultMeta, vaultRecovery]
+  );
+
+  const handleResetVault = useCallback(async () => {
+    await purgeAndResetVault(profile.uid);
+    setSelfMessages([]);
+    setVaultKey(null);
+    setVaultMeta(null);
+    setVaultKeyWrap(null);
+    setVaultRecovery(null);
+    setDecryptFailures(0);
+    setVaultStatus("needs_setup");
+  }, [profile.uid]);
+
+  const handleGenerateRecoveryKey = useCallback(
+    async (currentPassphrase: string) => {
+      if (!vaultMeta) {
+        throw new Error("Vault metadata not loaded yet.");
+      }
+      const { recoveryKey, recovery, keyWrap } = await createOrRotateRecoveryKey(
+        profile.uid,
+        currentPassphrase,
+        vaultMeta,
+        vaultKeyWrap
+      );
+      setVaultRecovery(recovery);
+      setVaultKeyWrap(keyWrap);
+      return { recoveryKey, keyId: recovery.keyId };
+    },
+    [profile.uid, vaultMeta, vaultKeyWrap]
   );
 
   const handleToggleSavedSpace = useCallback(() => {
@@ -820,11 +898,14 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                 vaultStatus={vaultStatus}
                 vaultKey={vaultKey}
                 vaultError={vaultError}
+                hasRecoveryKey={Boolean(vaultRecovery)}
                 decryptFailures={decryptFailures}
                 savedSpaceOpen={savedSpaceOpen}
                 onToggleSavedSpace={handleToggleSavedSpace}
                 onSetupVault={handleSetupVault}
                 onUnlockVault={handleUnlockVault}
+                onRecoverVault={handleRecoverVault}
+                onResetVault={handleResetVault}
                 onRetryVault={() => setVaultAttempt((a) => a + 1)}
                 skipDeleteConfirm={skipDeleteConfirm}
                 onConfirmSkipDelete={handleConfirmSkipDelete}
@@ -874,6 +955,12 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   username={profile.username}
                   initial={initial}
                   messages={selfMessages}
+                  hasRecoveryKey={Boolean(vaultRecovery)}
+                  recoveryKeyId={vaultRecovery?.keyId}
+                  onOpenRecoveryModal={() => {
+                    setFreshRecoveryKey(null);
+                    setRecoveryModalOpen(true);
+                  }}
                   onJumpToMessage={(id) => setFocusMessageId(id)}
                   onTogglePin={(id) => void handleTogglePin(id)}
                   onRemoveNote={(id) => void handleSaveNote(id, undefined)}
@@ -883,6 +970,20 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
           </div>
         </div>
       </div>
+
+      {recoveryModalOpen && (
+        <VaultRecoveryModal
+          username={profile.username || displayName}
+          email={profile.email}
+          initialKey={freshRecoveryKey}
+          hasExistingRecovery={Boolean(vaultRecovery)}
+          onGenerateKey={handleGenerateRecoveryKey}
+          onClose={() => {
+            setRecoveryModalOpen(false);
+            setFreshRecoveryKey(null);
+          }}
+        />
+      )}
 
       {deleteModalOpen && (
         <DeleteAccountModal

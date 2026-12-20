@@ -1,0 +1,273 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  Check,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Mail,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { sendRecoveryKeyByEmail } from "../services/chatSync";
+
+interface VaultRecoveryModalProps {
+  username: string;
+  email: string;
+  initialKey?: { recoveryKey: string; keyId: string } | null;
+  hasExistingRecovery: boolean;
+  onGenerateKey: (currentPassphrase: string) => Promise<{ recoveryKey: string; keyId: string }>;
+  onClose: () => void;
+}
+
+export function VaultRecoveryModal({
+  username,
+  email,
+  initialKey = null,
+  hasExistingRecovery,
+  onGenerateKey,
+  onClose,
+}: VaultRecoveryModalProps) {
+  const [issuedKey, setIssuedKey] = useState<{ recoveryKey: string; keyId: string } | null>(
+    initialKey
+  );
+  const [passphrase, setPassphrase] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [emailing, setEmailing] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !generating && !emailing) onClose();
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [onClose, generating, emailing]);
+
+  const handleGenerate = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!passphrase) {
+      setFeedback({ kind: "error", text: "Enter your current Sync Passphrase." });
+      return;
+    }
+    setGenerating(true);
+    setFeedback(null);
+    try {
+      const created = await onGenerateKey(passphrase);
+      setIssuedKey(created);
+      setPassphrase("");
+      setFeedback({
+        kind: "info",
+        text: "Recovery Key created and wrapped around your vault key. Save it somewhere safe now—it won't be shown again.",
+      });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Could not generate Recovery Key.",
+      });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleCopy = async () => {
+    if (!issuedKey) return;
+    try {
+      await navigator.clipboard.writeText(issuedKey.recoveryKey);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setFeedback({ kind: "error", text: "Clipboard unavailable. Select and copy the key manually." });
+    }
+  };
+
+  const handleDownload = () => {
+    if (!issuedKey) return;
+    const text = [
+      "Nexus Zero-Knowledge E2EE Emergency Recovery Key",
+      `Account: @${username} (${email})`,
+      `Key ID: ${issuedKey.keyId}`,
+      `Generated: ${new Date().toISOString()}`,
+      "",
+      issuedKey.recoveryKey,
+      "",
+      "Use this key under \"Forgot passphrase?\" on Desktop or Android to unlock",
+      "your encrypted chats, notes, and media and set a new Sync Passphrase.",
+      "Keep this file offline and private—anyone with it can unlock your vault.",
+    ].join("\n");
+
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `nexus-recovery-key-${issuedKey.keyId.toLowerCase()}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleEmailKey = async () => {
+    if (!issuedKey || emailing) return;
+    setEmailing(true);
+    setFeedback(null);
+    try {
+      const res = await sendRecoveryKeyByEmail(issuedKey.recoveryKey, issuedKey.keyId);
+      setFeedback({ kind: "info", text: res.message });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : "Could not email Recovery Key.",
+      });
+    } finally {
+      setEmailing(false);
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !generating && !emailing) onClose();
+      }}
+    >
+      <div
+        className="modal-card dash-recovery-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="vault-rec-title"
+      >
+        <div className="card-floating-pill">
+          <KeyRound size={12} strokeWidth={2.3} />
+          <span>Recovery Key</span>
+        </div>
+
+        <button
+          type="button"
+          className="win-btn modal-close-btn"
+          aria-label="Close"
+          disabled={generating || emailing}
+          onClick={onClose}
+        >
+          <X size={16} strokeWidth={2} />
+        </button>
+
+        {issuedKey ? (
+          <div className="dash-rec-content">
+            <div className="modal-header">
+              <h2 id="vault-rec-title">Save your Emergency Recovery Key</h2>
+              <p>
+                If you ever forget your Sync Passphrase, use this key to unlock your chats and set
+                a new passphrase without losing any messages or media.
+              </p>
+            </div>
+
+            <div className="dash-rec-keybox">
+              <span className="dash-rec-keyid">KEY ID · {issuedKey.keyId}</span>
+              <code className="dash-rec-keyvalue">{issuedKey.recoveryKey}</code>
+            </div>
+
+            <div className="dash-rec-btn-row">
+              <button type="button" className="modal-secondary-btn dash-confirm-btn" onClick={() => void handleCopy()}>
+                {copied ? <Check size={13} strokeWidth={2.4} /> : <Copy size={13} strokeWidth={2} />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+              <button type="button" className="modal-secondary-btn dash-confirm-btn" onClick={handleDownload}>
+                <Download size={13} strokeWidth={2} />
+                <span>Download .txt</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="dash-rec-email-btn"
+              disabled={emailing}
+              onClick={() => void handleEmailKey()}
+            >
+              {emailing ? <Loader2 size={13} className="is-spinning" /> : <Mail size={13} strokeWidth={2} />}
+              <span>{emailing ? "Sending..." : `Email key once to ${email}`}</span>
+            </button>
+            <p className="dash-rec-caveat">
+              Emailing sends this key once through Nexus mail and never stores or logs it. For
+              strict zero-knowledge, keep it offline and delete the email later.
+            </p>
+
+            {feedback && (
+              <div
+                className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                role="status"
+              >
+                {feedback.text}
+              </div>
+            )}
+
+            <button type="button" className="dash-primary-pill dash-vault-submit" onClick={onClose}>
+              <ShieldCheck size={14} strokeWidth={2} />
+              <span>I&apos;ve saved my Recovery Key</span>
+            </button>
+          </div>
+        ) : (
+          <form className="dash-rec-content" onSubmit={(e) => void handleGenerate(e)}>
+            <div className="modal-header">
+              <h2 id="vault-rec-title">
+                {hasExistingRecovery ? "Rotate Recovery Key" : "Enable Recovery Key Backup"}
+              </h2>
+              <p>
+                {hasExistingRecovery
+                  ? "Confirm your current Sync Passphrase to replace your old Recovery Key with a new one."
+                  : "Confirm your current Sync Passphrase to create a Recovery Key that can reset a forgotten passphrase without losing data."}
+              </p>
+            </div>
+
+            <div className="input-shell dash-vault-input-shell">
+              <input
+                className="input-control dash-vault-input"
+                type={showPass ? "text" : "password"}
+                autoFocus
+                placeholder="Current Sync Passphrase"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+              />
+              <button
+                type="button"
+                className="input-icon-end input-icon-btn"
+                aria-label={showPass ? "Hide passphrase" : "Show passphrase"}
+                onClick={() => setShowPass((p) => !p)}
+              >
+                {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            </div>
+
+            {feedback && (
+              <div
+                className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                role="alert"
+              >
+                {feedback.text}
+              </div>
+            )}
+
+            <div className="modal-actions dash-confirm-actions">
+              <button
+                type="button"
+                className="modal-secondary-btn dash-confirm-btn"
+                disabled={generating}
+                onClick={onClose}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="dash-primary-pill dash-confirm-btn" disabled={generating}>
+                {generating ? "Generating..." : "Create Recovery Key"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

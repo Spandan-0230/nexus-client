@@ -20,6 +20,7 @@ import {
   File as FileIcon,
   Film,
   Image as ImageIcon,
+  KeyRound,
   Loader2,
   Lock,
   Music,
@@ -65,11 +66,14 @@ interface SelfDmViewProps {
   vaultStatus: VaultStatus;
   vaultKey: CryptoKey | null;
   vaultError: string | null;
+  hasRecoveryKey: boolean;
   decryptFailures: number;
   savedSpaceOpen: boolean;
   onToggleSavedSpace: () => void;
   onSetupVault: (passphrase: string) => Promise<void>;
   onUnlockVault: (passphrase: string) => Promise<void>;
+  onRecoverVault: (recoveryKey: string, newPassphrase: string) => Promise<void>;
+  onResetVault: () => Promise<void>;
   onRetryVault: () => void;
   skipDeleteConfirm: boolean;
   onConfirmSkipDelete: () => void;
@@ -92,6 +96,9 @@ interface SelfDmInfoPanelProps {
   username: string;
   initial: string;
   messages: SelfMessage[];
+  hasRecoveryKey: boolean;
+  recoveryKeyId?: string | null;
+  onOpenRecoveryModal: () => void;
   onJumpToMessage: (id: string) => void;
   onTogglePin: (id: string) => void;
   onRemoveNote: (id: string) => void;
@@ -159,11 +166,14 @@ export function SelfDmView({
   vaultStatus,
   vaultKey,
   vaultError,
+  hasRecoveryKey,
   decryptFailures,
   savedSpaceOpen,
   onToggleSavedSpace,
   onSetupVault,
   onUnlockVault,
+  onRecoverVault,
+  onResetVault,
   onRetryVault,
   skipDeleteConfirm,
   onConfirmSkipDelete,
@@ -200,8 +210,11 @@ export function SelfDmView({
   const [dontShowAgain, setDontShowAgain] = useState(false);
 
   // Sync passphrase vault gate form state
+  const [unlockMode, setUnlockMode] = useState<"unlock" | "recover" | "reset">("unlock");
   const [passInput, setPassInput] = useState("");
   const [passConfirm, setPassConfirm] = useState("");
+  const [recoveryInput, setRecoveryInput] = useState("");
+  const [resetConfirmText, setResetConfirmText] = useState("");
   const [showPass, setShowPass] = useState(false);
   const [vaultSubmitting, setVaultSubmitting] = useState(false);
   const [vaultFormError, setVaultFormError] = useState<string | null>(null);
@@ -553,6 +566,52 @@ export function SelfDmView({
         setVaultSubmitting(false);
       }
     } else if (vaultStatus === "needs_unlock") {
+      if (unlockMode === "recover") {
+        if (!recoveryInput.trim()) {
+          setVaultFormError("Paste your Emergency Recovery Key.");
+          return;
+        }
+        if (passInput.length < 8) {
+          setVaultFormError("New Sync Passphrase must be at least 8 characters.");
+          return;
+        }
+        if (passInput !== passConfirm) {
+          setVaultFormError("New passphrases do not match.");
+          return;
+        }
+        setVaultSubmitting(true);
+        try {
+          await onRecoverVault(recoveryInput.trim(), passInput);
+          setRecoveryInput("");
+          setPassInput("");
+          setPassConfirm("");
+          setUnlockMode("unlock");
+        } catch (err) {
+          setVaultFormError(err instanceof Error ? err.message : "Could not recover vault.");
+        } finally {
+          setVaultSubmitting(false);
+        }
+        return;
+      }
+
+      if (unlockMode === "reset") {
+        if (resetConfirmText.trim().toUpperCase() !== "RESET") {
+          setVaultFormError("Type RESET in all caps to confirm erasing encrypted data.");
+          return;
+        }
+        setVaultSubmitting(true);
+        try {
+          await onResetVault();
+          setResetConfirmText("");
+          setUnlockMode("unlock");
+        } catch (err) {
+          setVaultFormError(err instanceof Error ? err.message : "Could not reset vault.");
+        } finally {
+          setVaultSubmitting(false);
+        }
+        return;
+      }
+
       if (!passInput) {
         setVaultFormError("Enter your sync passphrase to unlock.");
         return;
@@ -730,50 +789,115 @@ export function SelfDmView({
         <div className="dash-vault-gate">
           <form className="dash-vault-card" onSubmit={(e) => void handleVaultSubmit(e)}>
             <div className="dash-empty-icon-well">
-              <ShieldCheck size={19} strokeWidth={1.9} />
+              {vaultStatus === "needs_unlock" && unlockMode === "recover" ? (
+                <KeyRound size={19} strokeWidth={1.9} />
+              ) : vaultStatus === "needs_unlock" && unlockMode === "reset" ? (
+                <Trash2 size={18} strokeWidth={1.9} />
+              ) : (
+                <ShieldCheck size={19} strokeWidth={1.9} />
+              )}
             </div>
             <h2>
               {vaultStatus === "needs_setup"
                 ? "Create your Sync Passphrase"
-                : "Unlock Encrypted Sync"}
+                : unlockMode === "recover"
+                  ? "Recover with Recovery Key"
+                  : unlockMode === "reset"
+                    ? "Reset Encrypted Vault"
+                    : "Unlock Encrypted Sync"}
             </h2>
             <p>
               {vaultStatus === "needs_setup"
-                ? "Encrypts all messages, notes, and files across Desktop and Android. Neither Nexus nor Firebase can read your data—remember this passphrase because it cannot be reset."
-                : "Enter your Sync Passphrase once on this device to decrypt and sync your messages, notes, and media."}
+                ? "Encrypts all messages, notes, and files across Desktop and Android. Neither Nexus nor Firebase can read your data. You'll get an Emergency Recovery Key right after."
+                : unlockMode === "recover"
+                  ? hasRecoveryKey
+                    ? "Paste your Emergency Recovery Key (saved or emailed) to unlock your vault and set a new Sync Passphrase with zero data loss."
+                    : "No Recovery Key was configured for this vault yet. You can unlock with your original passphrase or reset the vault below."
+                  : unlockMode === "reset"
+                    ? "Permanently deletes all encrypted messages, notes, and media chunks on Firestore and starts fresh. This cannot be undone."
+                    : "Enter your Sync Passphrase once on this device to decrypt and sync your messages, notes, and media."}
             </p>
 
             <div className="dash-vault-fields">
-              <div className="input-shell dash-vault-input-shell">
-                <input
-                  className="input-control dash-vault-input"
-                  type={showPass ? "text" : "password"}
-                  autoFocus
-                  autoComplete={vaultStatus === "needs_setup" ? "new-password" : "current-password"}
-                  placeholder="Sync passphrase (min 8 chars)"
-                  value={passInput}
-                  onChange={(e) => {
-                    setPassInput(e.target.value);
-                    if (vaultFormError) setVaultFormError(null);
-                  }}
-                />
-                <button
-                  type="button"
-                  className="input-icon-end input-icon-btn"
-                  aria-label={showPass ? "Hide passphrase" : "Show passphrase"}
-                  onClick={() => setShowPass((p) => !p)}
-                >
-                  {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
+              {vaultStatus === "needs_unlock" && unlockMode === "recover" && hasRecoveryKey && (
+                <div className="input-shell dash-vault-input-shell">
+                  <input
+                    className="input-control dash-vault-input dash-mono-input"
+                    type="text"
+                    autoFocus
+                    placeholder="NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+                    value={recoveryInput}
+                    onChange={(e) => {
+                      setRecoveryInput(e.target.value);
+                      if (vaultFormError) setVaultFormError(null);
+                    }}
+                  />
+                </div>
+              )}
 
-              {vaultStatus === "needs_setup" && (
+              {vaultStatus === "needs_unlock" && unlockMode === "reset" && (
+                <div className="input-shell dash-vault-input-shell">
+                  <input
+                    className="input-control dash-vault-input dash-mono-input"
+                    type="text"
+                    autoFocus
+                    placeholder="Type RESET to confirm"
+                    value={resetConfirmText}
+                    onChange={(e) => {
+                      setResetConfirmText(e.target.value);
+                      if (vaultFormError) setVaultFormError(null);
+                    }}
+                  />
+                </div>
+              )}
+
+              {(vaultStatus === "needs_setup" ||
+                unlockMode === "unlock" ||
+                (unlockMode === "recover" && hasRecoveryKey)) && (
+                <div className="input-shell dash-vault-input-shell">
+                  <input
+                    className="input-control dash-vault-input"
+                    type={showPass ? "text" : "password"}
+                    autoFocus={vaultStatus === "needs_setup" || unlockMode === "unlock"}
+                    autoComplete={
+                      vaultStatus === "needs_setup" || unlockMode === "recover"
+                        ? "new-password"
+                        : "current-password"
+                    }
+                    placeholder={
+                      unlockMode === "recover"
+                        ? "New sync passphrase (min 8 chars)"
+                        : "Sync passphrase (min 8 chars)"
+                    }
+                    value={passInput}
+                    onChange={(e) => {
+                      setPassInput(e.target.value);
+                      if (vaultFormError) setVaultFormError(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="input-icon-end input-icon-btn"
+                    aria-label={showPass ? "Hide passphrase" : "Show passphrase"}
+                    onClick={() => setShowPass((p) => !p)}
+                  >
+                    {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              )}
+
+              {(vaultStatus === "needs_setup" ||
+                (vaultStatus === "needs_unlock" && unlockMode === "recover" && hasRecoveryKey)) && (
                 <div className="input-shell dash-vault-input-shell">
                   <input
                     className="input-control dash-vault-input"
                     type={showPass ? "text" : "password"}
                     autoComplete="new-password"
-                    placeholder="Confirm sync passphrase"
+                    placeholder={
+                      unlockMode === "recover"
+                        ? "Confirm new sync passphrase"
+                        : "Confirm sync passphrase"
+                    }
                     value={passConfirm}
                     onChange={(e) => {
                       setPassConfirm(e.target.value);
@@ -790,22 +914,83 @@ export function SelfDmView({
               </div>
             )}
 
-            <button
-              type="submit"
-              className="dash-primary-pill dash-vault-submit"
-              disabled={vaultSubmitting}
-            >
-              {vaultSubmitting ? (
-                <>
-                  <Loader2 size={13} className="is-spinning" />
-                  <span>{vaultStatus === "needs_setup" ? "Deriving key..." : "Unlocking..."}</span>
-                </>
-              ) : vaultStatus === "needs_setup" ? (
-                "Enable Zero-Knowledge Sync"
-              ) : (
-                "Unlock Chats"
-              )}
-            </button>
+            {(vaultStatus === "needs_setup" ||
+              unlockMode !== "recover" ||
+              hasRecoveryKey) && (
+              <button
+                type="submit"
+                className={
+                  vaultStatus === "needs_unlock" && unlockMode === "reset"
+                    ? "danger-btn dash-vault-submit"
+                    : "dash-primary-pill dash-vault-submit"
+                }
+                disabled={vaultSubmitting}
+              >
+                {vaultSubmitting ? (
+                  <>
+                    <Loader2 size={13} className="is-spinning" />
+                    <span>
+                      {vaultStatus === "needs_setup"
+                        ? "Deriving key..."
+                        : unlockMode === "recover"
+                          ? "Recovering..."
+                          : unlockMode === "reset"
+                            ? "Erasing vault..."
+                            : "Unlocking..."}
+                    </span>
+                  </>
+                ) : vaultStatus === "needs_setup" ? (
+                  "Enable Zero-Knowledge Sync"
+                ) : unlockMode === "recover" ? (
+                  "Recover & Set New Passphrase"
+                ) : unlockMode === "reset" ? (
+                  "Erase & Start Fresh"
+                ) : (
+                  "Unlock Chats"
+                )}
+              </button>
+            )}
+
+            {vaultStatus === "needs_unlock" && (
+              <div className="dash-vault-links">
+                {unlockMode === "unlock" ? (
+                  <button
+                    type="button"
+                    className="dash-vault-link"
+                    onClick={() => {
+                      setUnlockMode("recover");
+                      setVaultFormError(null);
+                    }}
+                  >
+                    Forgot passphrase?
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="dash-vault-link"
+                    onClick={() => {
+                      setUnlockMode("unlock");
+                      setVaultFormError(null);
+                    }}
+                  >
+                    Back to unlock
+                  </button>
+                )}
+
+                {unlockMode !== "reset" && (
+                  <button
+                    type="button"
+                    className="dash-vault-link dash-vault-link--danger"
+                    onClick={() => {
+                      setUnlockMode("reset");
+                      setVaultFormError(null);
+                    }}
+                  >
+                    Reset vault
+                  </button>
+                )}
+              </div>
+            )}
           </form>
         </div>
       ) : (
@@ -1448,6 +1633,9 @@ export function SelfDmInfoPanel({
   username,
   initial,
   messages,
+  hasRecoveryKey,
+  recoveryKeyId,
+  onOpenRecoveryModal,
   onJumpToMessage,
   onTogglePin,
   onRemoveNote,
@@ -1591,6 +1779,19 @@ export function SelfDmInfoPanel({
           </div>
         )}
       </div>
+
+      <button
+        type="button"
+        className="dash-recovery-row-btn"
+        onClick={onOpenRecoveryModal}
+      >
+        <KeyRound size={13} strokeWidth={2} />
+        <span>
+          {hasRecoveryKey
+            ? `Recovery Key (${recoveryKeyId || "active"})`
+            : "Set up Recovery Key"}
+        </span>
+      </button>
 
       <div className="dash-local-note">
         <Lock size={12} strokeWidth={2} aria-hidden="true" />

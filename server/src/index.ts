@@ -27,6 +27,7 @@ const OTP_SEND_RATE_MAX_REQUESTS = 8;
 const OTP_VERIFY_RATE_MAX_REQUESTS = 15;
 const STATUS_RATE_MAX_REQUESTS = 40;
 const RECOVER_LINK_RATE_MAX_REQUESTS = 15;
+const VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS = 5;
 
 const OTP_COLLECTION = "email_otps";
 const PENDING_DELETIONS_COLLECTION = "pending_deletions";
@@ -354,6 +355,40 @@ function renderAccountRecoveredEmailHtml(
   );
 }
 
+function renderVaultRecoveryKeyEmailHtml(
+  recipientEmail: string,
+  username: string,
+  recoveryKey: string,
+  keyId: string
+): string {
+  const safeEmail = escapeHtml(recipientEmail);
+  const safeUsername = escapeHtml(username);
+  const safeKey = escapeHtml(recoveryKey);
+  const safeKeyId = escapeHtml(keyId);
+
+  return renderEmailShell(
+    "N · E2EE RECOVERY KEY",
+    "Your Nexus Recovery Key",
+    `<p style="margin:0 0 16px;font-size:14px;line-height:1.55;color:#a0a0a5;">
+       You requested a copy of the Emergency Recovery Key for your encrypted Nexus vault (<strong style="color:#ffffff;">@${safeUsername}</strong> · ${safeEmail}).
+     </p>
+     <div style="margin:0 0 18px;padding:18px 20px;border-radius:14px;background-color:#141418;border:1px solid #2b2b30;text-align:center;">
+       <div style="font-size:10px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#a0a0a5;margin-bottom:8px;">
+         KEY ID · ${safeKeyId}
+       </div>
+       <div style="font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;font-size:14px;font-weight:700;letter-spacing:0.06em;color:#ffffff;word-break:break-all;line-height:1.6;">
+         ${safeKey}
+       </div>
+     </div>
+     <div style="margin:0 0 18px;padding:12px 14px;border-radius:10px;background-color:rgba(255,255,255,0.04);border:1px solid #2a2a30;color:#d4d4d8;font-size:12.5px;line-height:1.55;">
+       <strong style="color:#ffffff;">Security note:</strong> Nexus sent this once at your request and did <strong>not</strong> store or log it anywhere. Anyone with this key can unlock your encrypted chats, so keep your inbox protected with 2FA—or save this key offline and delete this email.
+     </div>
+     <p style="margin:0;font-size:12px;line-height:1.5;color:#6b6b70;">
+       Use this key under <em>Forgot passphrase?</em> on any new Desktop or Android login to unlock your chats and set a new Sync Passphrase without losing messages.
+     </p>`
+  );
+}
+
 async function verifyBearerIdToken(req: express.Request): Promise<admin.auth.DecodedIdToken | null> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) return null;
@@ -441,8 +476,13 @@ async function purgeAccountPermanently(
       .catch(() => undefined);
   }
 
+  try {
+    await db.recursiveDelete(userRef);
+  } catch {
+    await userRef.delete().catch(() => undefined);
+  }
+
   const deletes: Promise<unknown>[] = [
-    userRef.delete().catch(() => undefined),
     pendingRef.delete().catch(() => undefined),
   ];
 
@@ -1532,6 +1572,60 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
     res.json({ ok: true, purged });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to purge expired accounts.";
+    res.status(500).json({ error: message });
+  }
+});
+
+/* ================= Transient E2EE Recovery Key Email ================= */
+
+app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("vault-rec", clientIp, VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS)) {
+    res.status(429).json({
+      error: "Too many recovery key email requests. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Sign in again to email your Recovery Key." });
+    return;
+  }
+
+  const recoveryKey = typeof req.body?.recoveryKey === "string" ? req.body.recoveryKey.trim() : "";
+  const keyId = typeof req.body?.keyId === "string" ? req.body.keyId.trim().slice(0, 32) : "default";
+  if (!/^NX-[A-Z2-9]{4}(?:-[A-Z2-9]{4}){7}$/.test(recoveryKey)) {
+    res.status(400).json({ error: "Invalid recovery key format." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const userSnap = await db.collection("users").doc(decoded.uid).get();
+    const email = normalizeEmail(userSnap.data()?.email || decoded.email || "");
+    const username = String(userSnap.data()?.username || email.split("@")[0] || "User");
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: "No valid email is associated with this account." });
+      return;
+    }
+
+    const { from, transporter } = createMailer();
+    await transporter.sendMail({
+      from,
+      to: email,
+      subject: `Your Nexus E2EE Recovery Key (${keyId})`,
+      text: `Your Nexus Emergency Recovery Key for @${username} (${email}) — Key ID: ${keyId}\n\n${recoveryKey}\n\nUse this under "Forgot passphrase?" on Desktop or Android to unlock your encrypted chats and set a new Sync Passphrase.\n\nSecurity note: Nexus sent this once at your request and did NOT store or log it anywhere. Protect your email with 2FA, or save the key offline and delete this message.`,
+      html: renderVaultRecoveryKeyEmailHtml(email, username, recoveryKey, keyId),
+    });
+
+    res.json({
+      ok: true,
+      email,
+      message: `Recovery key emailed to ${email}. It was not stored on our servers.`,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to email recovery key.";
     res.status(500).json({ error: message });
   }
 });

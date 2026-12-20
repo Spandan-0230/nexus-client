@@ -39,11 +39,46 @@ Created once on the first device that enables Encrypted Sync (immutable; delete 
 ```
 
 **Unlock flow on a new device (Android / Desktop):**
-1. Fetch `users/{uid}/vault/meta`.
+1. Fetch `users/{uid}/vault/meta`, `users/{uid}/vault/keywrap` (optional), and `users/{uid}/vault/recovery` (optional).
 2. Prompt user once for their Sync Passphrase.
-3. Derive key via `PBKDF2WithHmacSHA256(passphrase, decode(salt), iterations, 256 bits)`.
-4. Decrypt `checkCt` using `checkIv`; confirm UTF-8 plaintext equals `"nexus-vault-ok-v1"`.
-5. Cache the derived key securely on-device and attach a real-time listener on `self_messages`.
+3. If `vault/keywrap` exists (envelope-encrypted vault): derive `kek` via `PBKDF2WithHmacSHA256(passphrase, decode(keywrap.salt), keywrap.iterations, 256 bits)`, unwrap the 32-byte `masterKey` using `keywrap.{wrappedKeyIv, wrappedKeyCt}`, and verify `checkCt` decrypts to `"nexus-vault-ok-v1"`.
+4. Otherwise (legacy direct-derived `v: 1` vault): derive `masterKey` directly using `meta.salt` and `meta.iterations` and verify `checkCt`.
+5. Cache the derived `masterKey` securely on-device and attach a real-time listener on `self_messages`.
+
+### A2. Passphrase Key Wrap — `users/{uid}/vault/keywrap`
+Allows changing or resetting the Sync Passphrase without re-encrypting any messages or media.
+
+```json
+{
+  "v": 1,
+  "kdf": "PBKDF2-SHA256",
+  "iterations": 310000,
+  "salt": "<Base64 16 bytes>",
+  "wrappedKeyIv": "<Base64 12 bytes>",
+  "wrappedKeyCt": "<Base64 AES-GCM(raw 32-byte masterKey)>",
+  "updatedAt": "<Firestore Timestamp>"
+}
+```
+
+### A3. Emergency Recovery Key Wrap — `users/{uid}/vault/recovery`
+The Recovery Key uses an unambiguous Base32 alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`), formatted as `NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (160 bits CSPRNG entropy).
+
+- Recovery KEK = `SHA-256("nexus-recovery-v1:" + normalizedRecoveryKey)` (imported as AES-GCM-256).
+- `users/{uid}/vault/recovery`:
+
+```json
+{
+  "v": 1,
+  "kdf": "SHA-256",
+  "wrappedKeyIv": "<Base64 12 bytes>",
+  "wrappedKeyCt": "<Base64 AES-GCM(raw 32-byte masterKey)>",
+  "keyId": "ABCD-WXYZ",
+  "createdAt": "<Firestore Timestamp>",
+  "updatedAt": "<Firestore Timestamp>"
+}
+```
+
+- **Metadata padding**: Desktop pads encrypted message JSON payloads with an optional `"_p"` whitespace field rounded up to `256`-byte buckets to obscure short message lengths. Android should safely ignore unknown JSON properties (`_p`).
 
 ### B. Encrypted Messages — `users/{uid}/self_messages/{msgId}`
 Query ordered by `createdAt ASC`. Every field of the message—including text, reply snippet, custom note, pin state, and attachment metadata—is encrypted inside `ct`.

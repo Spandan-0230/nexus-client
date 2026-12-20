@@ -22,16 +22,32 @@ service cloud.firestore {
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/vault
-    // Document ID: {docId} (must equal 'meta')
-    // Fields:
-    //   - v: int (required, must equal 1, immutable — updates disabled)
-    //   - kdf: string (required, must equal 'PBKDF2-SHA256', immutable — updates disabled)
-    //   - iterations: int (required, 100000..1000000, immutable — updates disabled)
-    //   - salt: string (required, 16..64 chars, immutable — updates disabled)
-    //   - checkIv: string (required, 12..32 chars, immutable — updates disabled)
-    //   - checkCt: string (required, 16..256 chars, immutable — updates disabled)
-    //   - createdAt: timestamp (required, immutable — updates disabled)
-    //   - updatedAt: timestamp (required, immutable — updates disabled)
+    // Document ID: {docId} ('meta', 'keywrap', or 'recovery')
+    //   docId == 'meta':
+    //     - v: int (required, must equal 1, immutable — updates disabled)
+    //     - kdf: string (required, must equal 'PBKDF2-SHA256', immutable — updates disabled)
+    //     - iterations: int (required, 100000..1000000, immutable — updates disabled)
+    //     - salt: string (required, 16..64 chars, immutable — updates disabled)
+    //     - checkIv: string (required, 12..32 chars, immutable — updates disabled)
+    //     - checkCt: string (required, 16..256 chars, immutable — updates disabled)
+    //     - createdAt: timestamp (required, immutable — updates disabled)
+    //     - updatedAt: timestamp (required, immutable — updates disabled)
+    //   docId == 'keywrap' (passphrase-wrapped master vault key):
+    //     - v: int (required, must equal 1)
+    //     - kdf: string (required, must equal 'PBKDF2-SHA256')
+    //     - iterations: int (required, 100000..1000000)
+    //     - salt: string (required, 16..64 chars)
+    //     - wrappedKeyIv: string (required, 12..32 chars)
+    //     - wrappedKeyCt: string (required, 32..256 chars)
+    //     - updatedAt: timestamp (required)
+    //   docId == 'recovery' (recovery-key-wrapped master vault key):
+    //     - v: int (required, must equal 1)
+    //     - kdf: string (required, must equal 'SHA-256')
+    //     - wrappedKeyIv: string (required, 12..32 chars)
+    //     - wrappedKeyCt: string (required, 32..256 chars)
+    //     - keyId: string (required, 4..32 chars)
+    //     - createdAt: timestamp (required)
+    //     - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/self_messages
     // Document ID: {msgId} (1..128 chars)
@@ -215,6 +231,66 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidVaultKeywrap(data) {
+      let allowedFields = [
+        'v',
+        'kdf',
+        'iterations',
+        'salt',
+        'wrappedKeyIv',
+        'wrappedKeyCt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.kdf is string &&
+             data.kdf == 'PBKDF2-SHA256' &&
+             data.iterations is int &&
+             data.iterations >= 100000 &&
+             data.iterations <= 1000000 &&
+             data.salt is string &&
+             data.salt.size() >= 16 &&
+             data.salt.size() <= 64 &&
+             data.wrappedKeyIv is string &&
+             data.wrappedKeyIv.size() >= 12 &&
+             data.wrappedKeyIv.size() <= 32 &&
+             data.wrappedKeyCt is string &&
+             data.wrappedKeyCt.size() >= 32 &&
+             data.wrappedKeyCt.size() <= 256 &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidVaultRecovery(data) {
+      let allowedFields = [
+        'v',
+        'kdf',
+        'wrappedKeyIv',
+        'wrappedKeyCt',
+        'keyId',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.kdf is string &&
+             data.kdf == 'SHA-256' &&
+             data.wrappedKeyIv is string &&
+             data.wrappedKeyIv.size() >= 12 &&
+             data.wrappedKeyIv.size() <= 32 &&
+             data.wrappedKeyCt is string &&
+             data.wrappedKeyCt.size() >= 32 &&
+             data.wrappedKeyCt.size() <= 256 &&
+             data.keyId is string &&
+             data.keyId.size() >= 4 &&
+             data.keyId.size() <= 32 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
     function isValidSelfMessage(data) {
       let allowedFields = [
         'v',
@@ -309,17 +385,26 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Owner-only zero-knowledge E2EE vault metadata (single immutable 'meta' doc; delete allowed for explicit reset)
+    // Owner-only zero-knowledge E2EE vault metadata & envelope-wrapped key documents:
+    //   - 'meta': immutable verifier (allow update: false; delete allowed for explicit reset)
+    //   - 'keywrap': passphrase-wrapped master vault key (allows passphrase change/reset without re-encryption)
+    //   - 'recovery': recovery-key-wrapped master vault key (allows vault recovery & passphrase reset)
     match /users/{uid}/vault/{docId} {
-      allow get: if isOwner(uid) && docId == 'meta';
+      allow get: if isOwner(uid) && (docId == 'meta' || docId == 'keywrap' || docId == 'recovery');
       allow list: if false;
 
-      allow create: if isOwner(uid) &&
-                      docId == 'meta' &&
-                      isValidVaultMeta(request.resource.data);
+      allow create: if isOwner(uid) && (
+                      (docId == 'meta' && isValidVaultMeta(request.resource.data)) ||
+                      (docId == 'keywrap' && isValidVaultKeywrap(request.resource.data)) ||
+                      (docId == 'recovery' && isValidVaultRecovery(request.resource.data))
+                    );
 
-      allow update: if false;
-      allow delete: if isOwner(uid) && docId == 'meta';
+      allow update: if isOwner(uid) && (
+                      (docId == 'keywrap' && isValidVaultKeywrap(request.resource.data)) ||
+                      (docId == 'recovery' && isValidVaultRecovery(request.resource.data))
+                    );
+
+      allow delete: if isOwner(uid) && (docId == 'meta' || docId == 'keywrap' || docId == 'recovery');
     }
 
     // Owner-only E2EE synced self-DM messages

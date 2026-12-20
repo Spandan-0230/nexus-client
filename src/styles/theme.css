@@ -3961,8 +3961,8 @@ input {
 }
 
 .dash-local-note {
-  margin-top: auto;
-  padding-top: 10px;
+  margin-top: 0;
+  padding-top: 8px;
   border-top: 1px solid var(--mono-outline);
   display: flex;
   align-items: center;
@@ -3970,6 +3970,152 @@ input {
   gap: 5px;
   font-size: 11px;
   color: var(--mono-text-muted);
+}
+
+/* Vault Recovery Key Modal & Unlock Recovery Controls */
+.dash-mono-input {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: 0.03em;
+}
+
+.dash-vault-links {
+  width: 100%;
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dash-vault-link {
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--mono-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dash-vault-link:hover {
+  color: #ffffff;
+}
+
+.dash-vault-link--danger:hover {
+  color: #ffb4ab;
+}
+
+.dash-recovery-row-btn {
+  margin-top: auto;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--mono-outline);
+  background: var(--mono-container);
+  color: var(--mono-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.12s ease-out, background 0.12s ease-out;
+}
+
+.dash-recovery-row-btn:hover {
+  border-color: var(--mono-outline-strong);
+  background: var(--mono-container-high);
+}
+
+.dash-recovery-modal {
+  max-width: 440px;
+  padding: 32px 26px 22px;
+}
+
+.dash-rec-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dash-rec-keybox {
+  padding: 14px;
+  border-radius: 10px;
+  background: #070709;
+  border: 1px solid var(--mono-outline-strong);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.dash-rec-keyid {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--mono-text-muted);
+}
+
+.dash-rec-keyvalue {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffffff;
+  word-break: break-all;
+  line-height: 18px;
+  user-select: text;
+}
+
+.dash-rec-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dash-rec-btn-row .dash-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.dash-rec-email-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--mono-outline-strong);
+  background: transparent;
+  color: var(--mono-text);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: background 0.12s ease-out, border-color 0.12s ease-out;
+}
+
+.dash-rec-email-btn:hover:not(:disabled) {
+  background: var(--mono-container-high);
+  border-color: #ffffff;
+}
+
+.dash-rec-email-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.dash-rec-caveat {
+  margin: -2px 0 2px;
+  font-size: 10.5px;
+  line-height: 15px;
+  color: var(--mono-text-muted);
+  text-align: center;
 }
 
 /* Monochrome Scrollbars */

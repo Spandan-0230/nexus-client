@@ -28,10 +28,29 @@ export interface VaultMeta {
   checkCt: string;
 }
 
+export interface VaultKeyWrap {
+  v: 1;
+  kdf: "PBKDF2-SHA256";
+  iterations: number;
+  salt: string;
+  wrappedKeyIv: string;
+  wrappedKeyCt: string;
+}
+
+export interface VaultRecoveryMeta {
+  v: 1;
+  kdf: "SHA-256";
+  wrappedKeyIv: string;
+  wrappedKeyCt: string;
+  keyId: string;
+}
+
 export const PBKDF2_ITERATIONS = 310_000;
 export const VAULT_CANARY = "nexus-vault-ok-v1";
 export const MAX_MEDIA_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file (chunked into Firestore)
 export const MEDIA_CHUNK_BYTES = 512 * 1024; // 512 KB raw -> ~683 KB Base64 encrypted (< 1 MiB Firestore limit)
+const RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (no 0/O/1/I)
+const MESSAGE_PAD_BUCKET = 256;
 
 const KEYSTORE_DB_NAME = "nexus_e2ee_keystore";
 const KEYSTORE_DB_VERSION = 1;
@@ -236,6 +255,185 @@ export async function verifyAndUnlockVault(passphrase: string, meta: VaultMeta):
   }
 }
 
+/* ================= Envelope Key Wrapping & Recovery Key ================= */
+
+export function generateMasterKeyBytes(): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(bytes);
+  return bytes;
+}
+
+export async function importMasterKeyNonExtractable(
+  rawBytes: Uint8Array<ArrayBufferLike>
+): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", new Uint8Array(rawBytes), AES_ALGO, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+
+export async function deriveExtractableVaultKeyBytes(
+  passphrase: string,
+  salt: Uint8Array<ArrayBuffer>,
+  iterations: number = PBKDF2_ITERATIONS
+): Promise<Uint8Array<ArrayBuffer>> {
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(passphrase),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    baseKey,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * Generates a 160-bit CSPRNG Recovery Key formatted as:
+ * `NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (unambiguous Base32 alphabet).
+ */
+export function generateRecoveryKey(): { recoveryKey: string; keyId: string } {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  let chars = "";
+  for (let i = 0; i < 32; i += 1) {
+    chars += RECOVERY_ALPHABET[randomBytes[i] & 31];
+  }
+  const groups: string[] = [];
+  for (let i = 0; i < 32; i += 4) {
+    groups.push(chars.slice(i, i + 4));
+  }
+  return {
+    recoveryKey: `NX-${groups.join("-")}`,
+    keyId: `${chars.slice(0, 4)}-${chars.slice(-4)}`,
+  };
+}
+
+export function normalizeRecoveryKey(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z2-9]/g, "");
+  const body = cleaned.startsWith("NX") ? cleaned.slice(2) : cleaned;
+  if (body.length !== 32) {
+    throw new Error("Recovery Key must look like NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX.");
+  }
+  const groups: string[] = [];
+  for (let i = 0; i < 32; i += 4) {
+    groups.push(body.slice(i, i + 4));
+  }
+  return `NX-${groups.join("-")}`;
+}
+
+export async function deriveRecoveryKek(recoveryKey: string): Promise<CryptoKey> {
+  const normalized = normalizeRecoveryKey(recoveryKey);
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`nexus-recovery-v1:${normalized}`)
+  );
+  return crypto.subtle.importKey("raw", digest, AES_ALGO, false, ["encrypt", "decrypt"]);
+}
+
+export async function wrapMasterKeyBytes(
+  masterKeyBytes: Uint8Array<ArrayBufferLike>,
+  kek: CryptoKey
+): Promise<{ wrappedKeyIv: string; wrappedKeyCt: string }> {
+  const { iv, ct } = await encryptBytes(kek, masterKeyBytes);
+  return { wrappedKeyIv: iv, wrappedKeyCt: ct };
+}
+
+export async function unwrapMasterKeyBytes(
+  wrappedKeyIv: string,
+  wrappedKeyCt: string,
+  kek: CryptoKey
+): Promise<Uint8Array<ArrayBuffer>> {
+  const buf = await decryptBytes(kek, wrappedKeyIv, wrappedKeyCt);
+  if (buf.byteLength !== 32) {
+    throw new Error("Unwrapped vault key has unexpected length.");
+  }
+  return new Uint8Array(buf);
+}
+
+export async function buildKeyWrap(
+  masterKeyBytes: Uint8Array<ArrayBufferLike>,
+  passphrase: string
+): Promise<VaultKeyWrap> {
+  const salt = new Uint8Array(new ArrayBuffer(16));
+  crypto.getRandomValues(salt);
+  const kek = await deriveVaultKey(passphrase, salt, PBKDF2_ITERATIONS);
+  const wrapped = await wrapMasterKeyBytes(masterKeyBytes, kek);
+  return {
+    v: 1,
+    kdf: "PBKDF2-SHA256",
+    iterations: PBKDF2_ITERATIONS,
+    salt: bytesToBase64(salt),
+    wrappedKeyIv: wrapped.wrappedKeyIv,
+    wrappedKeyCt: wrapped.wrappedKeyCt,
+  };
+}
+
+export async function unlockViaKeyWrap(
+  passphrase: string,
+  keyWrap: VaultKeyWrap,
+  meta: VaultMeta
+): Promise<CryptoKey> {
+  const salt = base64ToBytes(keyWrap.salt);
+  const kek = await deriveVaultKey(passphrase, salt, keyWrap.iterations);
+  let masterBytes: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    masterBytes = await unwrapMasterKeyBytes(keyWrap.wrappedKeyIv, keyWrap.wrappedKeyCt, kek);
+    const masterKey = await importMasterKeyNonExtractable(masterBytes);
+    const ok = await verifyCachedKeyMatchesVault(masterKey, meta);
+    if (!ok) {
+      throw new Error("Incorrect sync passphrase.");
+    }
+    return masterKey;
+  } catch {
+    throw new Error("Incorrect sync passphrase.");
+  } finally {
+    masterBytes?.fill(0);
+  }
+}
+
+export async function unwrapMasterBytesWithPassphrase(
+  passphrase: string,
+  meta: VaultMeta,
+  keyWrap: VaultKeyWrap | null
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (keyWrap) {
+    const salt = base64ToBytes(keyWrap.salt);
+    const kek = await deriveVaultKey(passphrase, salt, keyWrap.iterations);
+    try {
+      const masterBytes = await unwrapMasterKeyBytes(
+        keyWrap.wrappedKeyIv,
+        keyWrap.wrappedKeyCt,
+        kek
+      );
+      const testKey = await importMasterKeyNonExtractable(masterBytes);
+      const ok = await verifyCachedKeyMatchesVault(testKey, meta);
+      if (!ok) {
+        masterBytes.fill(0);
+        throw new Error("Incorrect sync passphrase.");
+      }
+      return masterBytes;
+    } catch {
+      throw new Error("Incorrect sync passphrase.");
+    }
+  }
+
+  // Legacy direct-derived v1 vault
+  const salt = base64ToBytes(meta.salt);
+  const rawKeyBytes = await deriveExtractableVaultKeyBytes(passphrase, salt, meta.iterations);
+  const testKey = await importMasterKeyNonExtractable(rawKeyBytes);
+  const ok = await verifyCachedKeyMatchesVault(testKey, meta);
+  if (!ok) {
+    rawKeyBytes.fill(0);
+    throw new Error("Incorrect sync passphrase.");
+  }
+  return rawKeyBytes;
+}
+
 export async function saveCachedVaultKey(uid: string, key: CryptoKey): Promise<void> {
   const storeKey = `vault_v1:${uid}`;
   const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, key);
@@ -369,7 +567,16 @@ export async function encryptJsonPayload(
   key: CryptoKey,
   payload: unknown
 ): Promise<EncryptedEnvelope> {
-  const encoded = new TextEncoder().encode(JSON.stringify(payload));
+  let serialized = JSON.stringify(payload);
+  // Pad JSON objects into 256-byte buckets to reduce ciphertext size leakage.
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const byteLen = new TextEncoder().encode(serialized).byteLength;
+    const overhead = 8; // `,"_p":""`
+    const targetLen = Math.ceil((byteLen + overhead) / MESSAGE_PAD_BUCKET) * MESSAGE_PAD_BUCKET;
+    const padLen = Math.max(0, targetLen - byteLen - overhead);
+    serialized = JSON.stringify({ ...(payload as Record<string, unknown>), _p: " ".repeat(padLen) });
+  }
+  const encoded = new TextEncoder().encode(serialized);
   const { iv, ct } = await encryptBytes(key, encoded);
   return { v: 1, alg: "AES-GCM-256", iv, ct };
 }

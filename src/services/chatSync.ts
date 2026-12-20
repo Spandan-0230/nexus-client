@@ -13,29 +13,46 @@ import {
   writeBatch,
   type Unsubscribe,
 } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { auth, db } from "../lib/firebase";
 import {
   base64ToBytes,
+  buildKeyWrap,
+  bytesToBase64,
   cacheEncryptedMediaBlob,
   clearCachedVaultKey,
-  createVaultMeta,
   decryptBytes,
   decryptJsonPayload,
   deleteCachedMediaBlob,
+  deriveRecoveryKek,
   encryptBytes,
   encryptJsonPayload,
+  generateMasterKeyBytes,
+  generateRecoveryKey,
+  importMasterKeyNonExtractable,
   isEncryptedEnvelope,
   loadCachedVaultKey,
   loadEncryptedList,
   MAX_MEDIA_FILE_BYTES,
   MEDIA_CHUNK_BYTES,
+  PBKDF2_ITERATIONS,
   readCachedMediaBlob,
   saveCachedVaultKey,
+  unlockViaKeyWrap,
+  unwrapMasterBytesWithPassphrase,
+  unwrapMasterKeyBytes,
+  VAULT_CANARY,
   verifyAndUnlockVault,
   verifyCachedKeyMatchesVault,
+  wrapMasterKeyBytes,
   type EncryptedEnvelope,
+  type VaultKeyWrap,
   type VaultMeta,
+  type VaultRecoveryMeta,
 } from "./e2ee";
+
+const AUTH_API_URL = (
+  import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
+).replace(/\/+$/, "");
 
 export interface ReplyRef {
   id: string;
@@ -182,30 +199,91 @@ function parseVaultMeta(raw: Record<string, unknown> | undefined): VaultMeta | n
   return null;
 }
 
+function parseVaultKeyWrap(raw: Record<string, unknown> | undefined): VaultKeyWrap | null {
+  if (!raw) return null;
+  if (
+    raw.v === 1 &&
+    raw.kdf === "PBKDF2-SHA256" &&
+    typeof raw.iterations === "number" &&
+    typeof raw.salt === "string" &&
+    typeof raw.wrappedKeyIv === "string" &&
+    typeof raw.wrappedKeyCt === "string"
+  ) {
+    return {
+      v: 1,
+      kdf: "PBKDF2-SHA256",
+      iterations: raw.iterations,
+      salt: raw.salt,
+      wrappedKeyIv: raw.wrappedKeyIv,
+      wrappedKeyCt: raw.wrappedKeyCt,
+    };
+  }
+  return null;
+}
+
+function parseVaultRecovery(raw: Record<string, unknown> | undefined): VaultRecoveryMeta | null {
+  if (!raw) return null;
+  if (
+    raw.v === 1 &&
+    raw.kdf === "SHA-256" &&
+    typeof raw.wrappedKeyIv === "string" &&
+    typeof raw.wrappedKeyCt === "string" &&
+    typeof raw.keyId === "string"
+  ) {
+    return {
+      v: 1,
+      kdf: "SHA-256",
+      wrappedKeyIv: raw.wrappedKeyIv,
+      wrappedKeyCt: raw.wrappedKeyCt,
+      keyId: raw.keyId,
+    };
+  }
+  return null;
+}
+
 export async function inspectSyncVault(uid: string): Promise<
   | { status: "needs_setup" }
-  | { status: "needs_unlock"; meta: VaultMeta }
-  | { status: "unlocked"; meta: VaultMeta; key: CryptoKey }
+  | {
+      status: "needs_unlock";
+      meta: VaultMeta;
+      keyWrap: VaultKeyWrap | null;
+      recovery: VaultRecoveryMeta | null;
+    }
+  | {
+      status: "unlocked";
+      meta: VaultMeta;
+      keyWrap: VaultKeyWrap | null;
+      recovery: VaultRecoveryMeta | null;
+      key: CryptoKey;
+    }
   | { status: "error"; message: string }
 > {
   try {
-    const snap = await getDoc(doc(db, "users", uid, "vault", "meta"));
-    if (!snap.exists()) {
+    const [metaSnap, wrapSnap, recSnap] = await Promise.all([
+      getDoc(doc(db, "users", uid, "vault", "meta")),
+      getDoc(doc(db, "users", uid, "vault", "keywrap")),
+      getDoc(doc(db, "users", uid, "vault", "recovery")),
+    ]);
+
+    if (!metaSnap.exists()) {
       return { status: "needs_setup" };
     }
-    const meta = parseVaultMeta(snap.data());
+    const meta = parseVaultMeta(metaSnap.data());
     if (!meta) {
       return { status: "error", message: "Encrypted vault metadata is invalid." };
     }
+    const keyWrap = wrapSnap.exists() ? parseVaultKeyWrap(wrapSnap.data()) : null;
+    const recovery = recSnap.exists() ? parseVaultRecovery(recSnap.data()) : null;
+
     const cachedKey = await loadCachedVaultKey(uid);
     if (cachedKey) {
       const ok = await verifyCachedKeyMatchesVault(cachedKey, meta);
       if (ok) {
-        return { status: "unlocked", meta, key: cachedKey };
+        return { status: "unlocked", meta, keyWrap, recovery, key: cachedKey };
       }
       await clearCachedVaultKey(uid);
     }
-    return { status: "needs_unlock", meta };
+    return { status: "needs_unlock", meta, keyWrap, recovery };
   } catch (err) {
     return {
       status: "error",
@@ -217,30 +295,225 @@ export async function inspectSyncVault(uid: string): Promise<
 export async function setupNewSyncVault(
   uid: string,
   passphrase: string
-): Promise<{ meta: VaultMeta; key: CryptoKey }> {
-  const { meta, key } = await createVaultMeta(passphrase);
-  await setDoc(doc(db, "users", uid, "vault", "meta"), {
-    v: meta.v,
-    kdf: meta.kdf,
-    iterations: meta.iterations,
-    salt: meta.salt,
-    checkIv: meta.checkIv,
-    checkCt: meta.checkCt,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  await saveCachedVaultKey(uid, key);
-  return { meta, key };
+): Promise<{
+  meta: VaultMeta;
+  keyWrap: VaultKeyWrap;
+  recovery: VaultRecoveryMeta;
+  key: CryptoKey;
+  recoveryKey: string;
+}> {
+  const masterBytes = generateMasterKeyBytes();
+  try {
+    const masterKey = await importMasterKeyNonExtractable(masterBytes);
+    const metaSalt = new Uint8Array(new ArrayBuffer(16));
+    crypto.getRandomValues(metaSalt);
+    const canary = await encryptBytes(masterKey, new TextEncoder().encode(VAULT_CANARY));
+
+    const meta: VaultMeta = {
+      v: 1,
+      kdf: "PBKDF2-SHA256",
+      iterations: PBKDF2_ITERATIONS,
+      salt: bytesToBase64(metaSalt),
+      checkIv: canary.iv,
+      checkCt: canary.ct,
+    };
+
+    const keyWrap = await buildKeyWrap(masterBytes, passphrase);
+    const { recoveryKey, keyId } = generateRecoveryKey();
+    const recoveryKek = await deriveRecoveryKek(recoveryKey);
+    const wrappedRec = await wrapMasterKeyBytes(masterBytes, recoveryKek);
+    const recovery: VaultRecoveryMeta = {
+      v: 1,
+      kdf: "SHA-256",
+      wrappedKeyIv: wrappedRec.wrappedKeyIv,
+      wrappedKeyCt: wrappedRec.wrappedKeyCt,
+      keyId,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, "users", uid, "vault", "meta"), {
+      ...meta,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, "users", uid, "vault", "keywrap"), {
+      ...keyWrap,
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, "users", uid, "vault", "recovery"), {
+      ...recovery,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    await saveCachedVaultKey(uid, masterKey);
+    return { meta, keyWrap, recovery, key: masterKey, recoveryKey };
+  } finally {
+    masterBytes.fill(0);
+  }
 }
 
 export async function unlockExistingSyncVault(
   uid: string,
   passphrase: string,
-  meta: VaultMeta
+  meta: VaultMeta,
+  keyWrap: VaultKeyWrap | null
 ): Promise<CryptoKey> {
-  const key = await verifyAndUnlockVault(passphrase, meta);
+  const key = keyWrap
+    ? await unlockViaKeyWrap(passphrase, keyWrap, meta)
+    : await verifyAndUnlockVault(passphrase, meta);
   await saveCachedVaultKey(uid, key);
   return key;
+}
+
+/**
+ * Generates (or rotates) a 160-bit Emergency Recovery Key wrapping the vault's Master Key.
+ * Works for both envelope vaults (`vault/keywrap`) and legacy direct-derived `v: 1` vaults
+ * (automatically saving `vault/keywrap` so future passphrase resets preserve all data).
+ */
+export async function createOrRotateRecoveryKey(
+  uid: string,
+  currentPassphrase: string,
+  meta: VaultMeta,
+  existingKeyWrap: VaultKeyWrap | null
+): Promise<{ recoveryKey: string; recovery: VaultRecoveryMeta; keyWrap: VaultKeyWrap }> {
+  const masterBytes = await unwrapMasterBytesWithPassphrase(currentPassphrase, meta, existingKeyWrap);
+  try {
+    const { recoveryKey, keyId } = generateRecoveryKey();
+    const recoveryKek = await deriveRecoveryKek(recoveryKey);
+    const wrappedRec = await wrapMasterKeyBytes(masterBytes, recoveryKek);
+    const recovery: VaultRecoveryMeta = {
+      v: 1,
+      kdf: "SHA-256",
+      wrappedKeyIv: wrappedRec.wrappedKeyIv,
+      wrappedKeyCt: wrappedRec.wrappedKeyCt,
+      keyId,
+    };
+
+    const keyWrap = existingKeyWrap ?? (await buildKeyWrap(masterBytes, currentPassphrase));
+    const batch = writeBatch(db);
+    if (!existingKeyWrap) {
+      batch.set(doc(db, "users", uid, "vault", "keywrap"), {
+        ...keyWrap,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, "users", uid, "vault", "recovery"), {
+      ...recovery,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return { recoveryKey, recovery, keyWrap };
+  } finally {
+    masterBytes.fill(0);
+  }
+}
+
+export async function recoverVaultWithRecoveryKey(
+  uid: string,
+  recoveryKeyInput: string,
+  newPassphrase: string,
+  meta: VaultMeta,
+  recovery: VaultRecoveryMeta
+): Promise<{ key: CryptoKey; keyWrap: VaultKeyWrap }> {
+  const recoveryKek = await deriveRecoveryKek(recoveryKeyInput);
+  let masterBytes: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    masterBytes = await unwrapMasterKeyBytes(
+      recovery.wrappedKeyIv,
+      recovery.wrappedKeyCt,
+      recoveryKek
+    );
+    const masterKey = await importMasterKeyNonExtractable(masterBytes);
+    const ok = await verifyCachedKeyMatchesVault(masterKey, meta);
+    if (!ok) {
+      throw new Error("Recovery Key does not match this encrypted vault.");
+    }
+
+    const keyWrap = await buildKeyWrap(masterBytes, newPassphrase);
+    await setDoc(doc(db, "users", uid, "vault", "keywrap"), {
+      ...keyWrap,
+      updatedAt: serverTimestamp(),
+    });
+    await saveCachedVaultKey(uid, masterKey);
+    return { key: masterKey, keyWrap };
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Recovery Key")) throw err;
+    throw new Error("Incorrect Recovery Key. Double-check all characters and dashes.");
+  } finally {
+    masterBytes?.fill(0);
+  }
+}
+
+export async function sendRecoveryKeyByEmail(
+  recoveryKey: string,
+  keyId: string
+): Promise<{ email: string; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("Sign in again before emailing your Recovery Key.");
+  const idToken = await user.getIdToken();
+
+  const resp = await fetch(`${AUTH_API_URL}/api/auth/vault/send-recovery-key`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ recoveryKey, keyId }),
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    email?: string;
+    message?: string;
+    error?: string;
+  };
+
+  if (!resp.ok) {
+    throw new Error(data.error || "Could not email Recovery Key right now.");
+  }
+  return {
+    email: data.email || user.email || "",
+    message: data.message || "Recovery Key emailed.",
+  };
+}
+
+/**
+ * Deletes every encrypted message, media chunk, vault metadata doc, and local cache
+ * cleanly so resetting a forgotten vault leaves zero orphaned ciphertext behind.
+ */
+export async function purgeAndResetVault(uid: string): Promise<void> {
+  const mediaSnap = await getDocs(collection(db, "users", uid, "self_media"));
+  for (const mediaDoc of mediaSnap.docs) {
+    await deleteEncryptedMedia(uid, mediaDoc.id);
+  }
+
+  const msgSnap = await getDocs(collection(db, "users", uid, "self_messages"));
+  if (!msgSnap.empty) {
+    const docs = msgSnap.docs;
+    for (let i = 0; i < docs.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const docSnap of docs.slice(i, i + 400)) {
+        batch.delete(docSnap.ref);
+      }
+      await batch.commit();
+    }
+  }
+
+  const vaultBatch = writeBatch(db);
+  vaultBatch.delete(doc(db, "users", uid, "vault", "recovery"));
+  vaultBatch.delete(doc(db, "users", uid, "vault", "keywrap"));
+  vaultBatch.delete(doc(db, "users", uid, "vault", "meta"));
+  await vaultBatch.commit();
+
+  await clearCachedVaultKey(uid);
+  try {
+    localStorage.removeItem(`nexus_self_dm_${uid}`);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export async function migrateLegacyLocalMessages(
