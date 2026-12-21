@@ -1,0 +1,1169 @@
+/*
+ * Nexus Android & Compact Mobile UI (single place for Android contributors)
+ * Source UI: Downloads/nexus-client (pure black OLED mobile login & Discord-style drawer dashboard)
+ * Fluid across resolutions (320px–820px), orientations, keyboard heights, and system font scaling.
+ * Loaded after src/styles/theme.css so Desktop (> 820px) stays 100% untouched.
+ */
+
+/* ================= Desktop-Neutral Mobile Helpers ================= */
+.mobile-brand-mark,
+.mobile-only-inline,
+.oauth-prefix,
+.dash-mobile-menu-btn,
+.dash-mobile-backdrop {
+  display: none;
+}
+
+.desktop-only-inline {
+  display: inline;
+}
+
+.auth-cred-card,
+.auth-oauth-card,
+.dash-nav-drawer {
+  display: contents;
+}
+
+@media (max-width: 900px) {
+  .dash-context-drawer.is-friends-context {
+    display: none;
+  }
+}
+
+@media (max-width: 820px) {
+  html,
+  body,
+  #root {
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    overflow-x: hidden;
+  }
+
+  .app-shell {
+    border: none;
+    min-height: 100%;
+    min-height: 100dvh;
+    overflow-x: hidden;
+  }
+
+  /* Hide desktop frameless chrome and floating 3D card styling on mobile */
+  .titlebar,
+  .card-floating-pill,
+  .qr-panel,
+  .window-controls,
+  .dash-nav-arrow,
+  .dash-topbar-divider,
+  .dash-topbar-dot,
+  .desktop-only-inline {
+    display: none;
+  }
+
+  .mobile-only-inline,
+  .oauth-prefix {
+    display: inline;
+  }
+
+  /* ---- Mobile Auth Screen (from Downloads/nexus-client) ---- */
+  .auth-stage {
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-bottom: max(18px, env(safe-area-inset-bottom));
+    padding-left: max(clamp(12px, 4.8vw, 24px), env(safe-area-inset-left));
+    padding-right: max(clamp(12px, 4.8vw, 24px), env(safe-area-inset-right));
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    scroll-padding-bottom: 32px;
+    background: #000000;
+  }
+
+  .auth-float-wrapper {
+    width: 100%;
+    max-width: min(440px, 100%);
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    margin: 0 auto;
+    animation: none;
+    transform: none !important;
+  }
+
+  .auth-card {
+    flex: 1 0 auto;
+    display: flex;
+    flex-direction: column;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    border-radius: 0;
+    padding: 6px 0 8px;
+    min-width: 0;
+  }
+
+  .auth-card::before {
+    display: none;
+  }
+
+  /* Dead-center NEXUS logo vertically between notch/status bar and Welcome back! */
+  .mobile-brand-mark {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1 0 auto;
+    min-height: clamp(56px, 10vh, 96px);
+    margin: 0 auto;
+    padding: clamp(8px, 1.8vh, 16px) 0;
+  }
+
+  .mobile-brand-mark svg {
+    width: clamp(104px, 31vw, 136px);
+    height: auto;
+  }
+
+  .auth-card::after {
+    content: "";
+    flex: 1 0 12px;
+  }
+
+  .auth-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    flex-shrink: 0;
+    margin: 0;
+    padding-bottom: 0;
+    min-width: 0;
+  }
+
+  .auth-header {
+    text-align: center;
+    margin-bottom: clamp(16px, 3.2vh, 28px);
+    min-width: 0;
+  }
+
+  .auth-title {
+    font-size: clamp(1.5rem, 7.2vw, 2.1rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+  }
+
+  .auth-subtitle {
+    margin-top: clamp(6px, 1vh, 10px);
+    font-size: clamp(0.82rem, 3.5vw, 0.94rem);
+    line-height: 1.45;
+    color: #9e9ea5;
+    overflow-wrap: break-word;
+  }
+
+  .auth-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    min-width: 0;
+  }
+
+  /* Reorder mobile sections: OAuth Card -> Divider -> Credentials Card -> Footer */
+  .auth-oauth-card {
+    order: 1;
+    display: block;
+    width: 100%;
+    padding: clamp(10px, 3.2vw, 15px);
+    border-radius: clamp(16px, 5vw, 22px);
+    background: #070709;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+  }
+
+  .oauth-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: clamp(8px, 2.2vw, 10px);
+  }
+
+  .oauth-btn {
+    width: 100%;
+    height: auto;
+    min-height: clamp(44px, 6vh, 50px);
+    padding: 10px 14px;
+    border-radius: clamp(10px, 3vw, 13px);
+    background: #030304;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    font-size: clamp(0.86rem, 3.6vw, 0.94rem);
+    font-weight: 600;
+    line-height: 1.25;
+    gap: 10px;
+    text-align: center;
+  }
+
+  .oauth-btn svg {
+    flex-shrink: 0;
+  }
+
+  .oauth-btn:hover {
+    transform: none;
+    box-shadow: none;
+  }
+
+  .oauth-btn:active {
+    background: #141418;
+    transform: scale(0.99);
+  }
+
+  .oauth-divider {
+    order: 2;
+    margin: clamp(14px, 2.8vh, 24px) 0;
+    gap: 12px;
+  }
+
+  .oauth-divider::before,
+  .oauth-divider::after {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .oauth-divider span {
+    font-size: clamp(0.62rem, 2.6vw, 0.7rem);
+    letter-spacing: 0.1em;
+    color: #8f8f96;
+    text-align: center;
+  }
+
+  .auth-cred-card {
+    order: 3;
+    display: flex;
+    flex-direction: column;
+    gap: clamp(12px, 3.4vw, 16px);
+    width: 100%;
+    padding: clamp(14px, 4.4vw, 20px) clamp(12px, 4vw, 18px);
+    border-radius: clamp(16px, 5vw, 22px);
+    background: #070709;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    min-width: 0;
+  }
+
+  .field-group {
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .field-label-row {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .field-label {
+    font-size: clamp(0.64rem, 2.7vw, 0.72rem);
+    letter-spacing: 0.08em;
+    color: #9e9ea5;
+    line-height: 1.3;
+  }
+
+  .field-hint {
+    font-size: clamp(0.66rem, 2.7vw, 0.74rem);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .text-link {
+    font-size: clamp(0.75rem, 3vw, 0.82rem);
+    font-weight: 600;
+    line-height: 1.3;
+  }
+
+  .input-shell {
+    border-radius: clamp(10px, 3vw, 13px);
+    background: #050507;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    min-width: 0;
+  }
+
+  .input-shell:focus-within {
+    background: #0c0c10;
+    border-color: rgba(255, 255, 255, 0.38);
+  }
+
+  /* Use min-height + padding so large Android font scaling never clips text */
+  .input-control {
+    height: auto;
+    min-height: clamp(44px, 6vh, 50px);
+    padding: 10px 44px 10px 14px;
+    font-size: max(1rem, 16px);
+    line-height: 1.35;
+  }
+
+  .verified-email-pill {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 10px 12px;
+    font-size: clamp(0.78rem, 3.2vw, 0.86rem);
+  }
+
+  .verified-email-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .checkbox-row {
+    width: 100%;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 2px;
+    padding: 4px 0;
+  }
+
+  .checkbox-box {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    margin-top: 1px;
+    border-radius: 6px;
+    background: #050507;
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  .checkbox-text {
+    font-size: clamp(0.78rem, 3.3vw, 0.86rem);
+    line-height: 1.38;
+    color: #9e9ea5;
+  }
+
+  .primary-btn {
+    height: auto;
+    min-height: clamp(46px, 6.2vh, 52px);
+    padding: 11px 16px;
+    border-radius: clamp(10px, 3vw, 13px);
+    font-size: clamp(0.88rem, 3.8vw, 0.96rem);
+    font-weight: 700;
+    line-height: 1.25;
+    margin-top: 4px;
+    text-align: center;
+  }
+
+  .primary-btn:hover:not(:disabled) {
+    transform: none;
+  }
+
+  .oauth-waiting-bar,
+  .feedback-banner {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: clamp(0.75rem, 3.1vw, 0.82rem);
+    line-height: 1.42;
+    overflow-wrap: anywhere;
+  }
+
+  .otp-grid {
+    gap: clamp(4px, 1.5vw, 8px);
+  }
+
+  .otp-box {
+    height: auto;
+    min-height: clamp(42px, 11.5vw, 52px);
+    padding: 8px 0;
+    font-size: clamp(1.05rem, 4.8vw, 1.25rem);
+    border-radius: clamp(8px, 2.5vw, 11px);
+  }
+
+  .otp-meta-row {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .recovery-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .auth-footer-switch {
+    order: 4;
+    margin-top: clamp(14px, 2.6vh, 24px);
+    text-align: center;
+    font-size: clamp(0.8rem, 3.4vw, 0.9rem);
+    line-height: 1.5;
+    color: #8f8f96;
+  }
+
+  .auth-footer-switch .text-link {
+    font-size: clamp(0.82rem, 3.4vw, 0.92rem);
+    font-weight: 700;
+    margin-left: 4px;
+  }
+
+  /* ---- Mobile Dashboard Shell (from Downloads/nexus-client) ---- */
+  .dash-shell {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    gap: 0;
+    background: #000000;
+    position: relative;
+    overflow-x: hidden;
+  }
+
+  .dash-topbar {
+    height: auto;
+    min-height: clamp(46px, 6.2vh, 54px);
+    padding: 6px clamp(8px, 3vw, 14px);
+    gap: 8px;
+    background: #000000;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .dash-topbar-left,
+  .dash-topbar-right {
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  .dash-mobile-menu-btn {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: #0b0b0d;
+    color: #f7f7f8;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .dash-topbar-center {
+    flex: 1;
+    min-width: 0;
+    justify-content: center;
+    gap: 7px;
+    font-size: clamp(0.86rem, 3.6vw, 0.96rem);
+    font-weight: 600;
+  }
+
+  .dash-topbar-dot-initial {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 19px;
+    height: 19px;
+    border-radius: 999px;
+    background: var(--android-avatar-bg, #2563eb);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .dash-topbar-title {
+    font-size: clamp(0.86rem, 3.6vw, 0.96rem);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .dash-bento-grid {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    gap: 0;
+    overflow: hidden;
+  }
+
+  .dash-mobile-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    border: none;
+    padding: 0;
+    background: rgba(0, 0, 0, 0.72);
+    cursor: pointer;
+  }
+
+  /* Combined Rail + Sidebar Slide-In Drawer */
+  .dash-nav-drawer {
+    position: fixed;
+    top: calc(env(safe-area-inset-top) + 48px);
+    bottom: env(safe-area-inset-bottom);
+    left: env(safe-area-inset-left);
+    z-index: 50;
+    display: flex;
+    width: min(328px, 88vw);
+    transform: translateX(-104%);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.85);
+    background: #000000;
+  }
+
+  .dash-bento-grid.is-mobile-nav-open .dash-nav-drawer {
+    transform: translateX(0);
+  }
+
+  .dash-rail {
+    flex-shrink: 0;
+    width: clamp(52px, 15vw, 66px);
+    padding: 10px 0;
+    border-radius: 0;
+    border: none;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    background: #000000;
+    box-shadow: none;
+  }
+
+  .dash-rail-home,
+  .dash-rail-add {
+    width: clamp(38px, 11vw, 44px);
+    height: clamp(38px, 11vw, 44px);
+    border-radius: 13px;
+  }
+
+  .dash-rail-home {
+    background: #ffffff;
+    color: #0a0a0a;
+    border-color: #ffffff;
+    font-size: clamp(0.95rem, 4vw, 1.1rem);
+    font-weight: 800;
+  }
+
+  .dash-rail-indicator {
+    left: -10px;
+    width: 4px;
+    height: 24px;
+    border-radius: 0 4px 4px 0;
+    background: #ffffff;
+  }
+
+  .dash-rail-divider {
+    width: 26px;
+    margin: 2px 0;
+  }
+
+  .dash-rail-add {
+    border-radius: 999px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    color: #a0a0a5;
+  }
+
+  .dash-rail-explore {
+    display: none;
+  }
+
+  .dash-sidebar {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    border-radius: 0;
+    border: none;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    background: #050507;
+    box-shadow: none;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .dash-sidebar-top {
+    padding: 10px 8px;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .dash-sidebar-search {
+    height: auto;
+    min-height: 36px;
+    border-radius: 7px;
+    background: #0e0e11;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    margin-bottom: 6px;
+  }
+
+  .dash-sidebar-search input {
+    font-size: max(0.84rem, 13.5px);
+  }
+
+  .dash-nav-item {
+    height: auto;
+    min-height: 40px;
+    border-radius: 8px;
+    padding: 8px 11px;
+    font-size: clamp(0.84rem, 3.5vw, 0.92rem);
+    background: transparent;
+    color: #a0a0a5;
+  }
+
+  .dash-nav-item.is-active {
+    background: #1a1b1f;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .dash-active-dot {
+    display: none;
+  }
+
+  .dash-dm-section-head {
+    padding: 14px 10px 6px;
+  }
+
+  .dash-dm-item {
+    min-height: 44px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: transparent;
+    color: #a0a0a5;
+  }
+
+  .dash-dm-item.is-active {
+    background: #1a1b1f;
+    color: #ffffff;
+  }
+
+  .dash-dm-item.is-active .dash-dm-item-name,
+  .dash-dm-item.is-active .dash-dm-item-tag {
+    color: #ffffff;
+  }
+
+  /* Colored circular initial avatars matching Downloads/nexus-client */
+  .dash-avatar {
+    background: var(--android-avatar-bg, #2563eb) !important;
+    color: #ffffff !important;
+    border: none !important;
+    flex-shrink: 0;
+  }
+
+  .dash-online-dot {
+    background: #23a55a;
+    border-color: #050507;
+  }
+
+  .dash-user-card-wrap {
+    padding: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    background: #08080a;
+    margin: 0;
+  }
+
+  .dash-user-card {
+    border: none;
+    background: transparent;
+    padding: 2px 0;
+    border-radius: 0;
+    box-shadow: none;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .dash-user-identity {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .dash-user-name {
+    font-size: clamp(0.78rem, 3.2vw, 0.86rem);
+  }
+
+  .dash-user-status {
+    font-size: clamp(0.66rem, 2.7vw, 0.72rem);
+  }
+
+  .dash-settings-popover {
+    left: 8px;
+    right: 8px;
+    bottom: calc(100% + 8px);
+    min-width: 0;
+  }
+
+  .dash-popover-btn {
+    height: auto;
+    min-height: 42px;
+    padding: 10px 12px;
+    font-size: clamp(0.84rem, 3.4vw, 0.9rem);
+  }
+
+  /* Flat Main Stage */
+  .dash-stage-wrap {
+    flex: 1;
+    min-width: 0;
+    gap: 0;
+    overflow-x: hidden;
+  }
+
+  .dash-main {
+    flex: 1;
+    min-width: 0;
+    border-radius: 0;
+    border: none;
+    background: #000000;
+    box-shadow: none;
+    overflow-x: hidden;
+  }
+
+  .dash-main-header {
+    height: auto;
+    min-height: 46px;
+    padding: 8px clamp(10px, 3vw, 16px);
+    gap: 8px;
+    border-radius: 0;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: #000000;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .dash-main-header::-webkit-scrollbar {
+    display: none;
+  }
+
+  .dash-main-header-left,
+  .dash-main-header-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* Hide desktop Friends title inside subbar so Online/All/Add Friend fit like reference */
+  .dash-title-group {
+    display: none;
+  }
+
+  .dash-segmented {
+    padding: 0;
+    gap: 4px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+  }
+
+  .dash-seg-tab {
+    height: auto;
+    min-height: 30px;
+    padding: 5px clamp(8px, 2.5vw, 12px);
+    border-radius: 6px;
+    font-size: clamp(0.78rem, 3.3vw, 0.86rem);
+    color: #a0a0a5;
+    white-space: nowrap;
+  }
+
+  .dash-seg-tab.is-active {
+    background: #1c1d22;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .dash-primary-pill {
+    height: auto;
+    min-height: 30px;
+    padding: 6px clamp(10px, 3vw, 14px);
+    border-radius: 6px;
+    font-size: clamp(0.76rem, 3.2vw, 0.84rem);
+    font-weight: 700;
+    background: #ffffff;
+    color: #0a0a0a;
+    white-space: nowrap;
+  }
+
+  .dash-primary-pill.is-active-tab {
+    background: transparent;
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+  }
+
+  .dash-friends-panel {
+    padding: clamp(12px, 3.6vw, 18px);
+    background: #000000;
+    min-width: 0;
+  }
+
+  .dash-search-status-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .dash-friends-search {
+    height: auto;
+    min-height: 40px;
+    border-radius: 8px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+  }
+
+  .dash-friends-search input {
+    font-size: max(0.95rem, 15px);
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .dash-search-status-row .dash-count-pill {
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 0;
+    background: transparent;
+    padding: 0 0 10px;
+    font-size: clamp(0.68rem, 2.9vw, 0.76rem);
+    letter-spacing: 0.04em;
+    color: #6b6b70;
+    width: 100%;
+    text-align: left;
+  }
+
+  .dash-all-header {
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .dash-empty-card {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 18px 8px;
+  }
+
+  .dash-empty-icon-well {
+    display: none;
+  }
+
+  .dash-empty-copy h2 {
+    font-size: clamp(0.84rem, 3.4vw, 0.94rem);
+    font-weight: 500;
+    color: #6b6b70;
+    line-height: 1.45;
+  }
+
+  .dash-empty-copy p {
+    display: none;
+  }
+
+  .dash-add-form {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px;
+    gap: 10px;
+    border-radius: 10px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+  }
+
+  .dash-add-form input {
+    height: auto;
+    min-height: 42px;
+    font-size: max(1rem, 16px);
+  }
+
+  .dash-add-form .dash-primary-pill {
+    justify-content: center;
+    min-height: 44px;
+    border-radius: 8px;
+  }
+
+  /* Self-DM (Me) flat mobile style keeping ALL E2EE/notes/files/reply features */
+  .dash-dm-view {
+    background: #000000;
+    border: none;
+    border-radius: 0;
+    min-width: 0;
+    overflow-x: hidden;
+  }
+
+  .dash-dm-header-identity {
+    min-width: 0;
+  }
+
+  .dash-dm-header-identity .dash-headline-md {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: clamp(92px, 32vw, 180px);
+    font-size: clamp(0.86rem, 3.6vw, 0.96rem);
+  }
+
+  .dash-dm-view .dash-main-header > .dash-main-header-right > .dash-count-pill {
+    display: none;
+  }
+
+  .dash-dm-search-strip {
+    flex-wrap: wrap;
+    padding: 8px clamp(10px, 3vw, 14px);
+    gap: 8px;
+  }
+
+  .dash-dm-search-strip .dash-input-box {
+    min-height: 38px;
+    flex: 1 1 180px;
+  }
+
+  .dash-dm-timeline {
+    padding: clamp(10px, 3vw, 14px) clamp(10px, 3.4vw, 16px);
+    overflow-x: hidden;
+  }
+
+  .dash-reply-quote {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .dash-msg-note-badge {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .dash-note-editor {
+    padding: 10px;
+  }
+
+  .rich-code-card {
+    max-width: 100%;
+  }
+
+  .rich-code-head {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rich-code-pre,
+  .rich-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .dash-att-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dash-dm-composer-wrap {
+    padding: 8px clamp(10px, 3vw, 14px) max(10px, env(safe-area-inset-bottom));
+    background: #000000;
+    border-top: none;
+  }
+
+  .dash-dm-composer {
+    border-radius: 10px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    min-height: 48px;
+    padding: 6px 8px;
+  }
+
+  .dash-dm-composer-input {
+    font-size: max(1rem, 16px);
+    line-height: 1.4;
+  }
+
+  .dash-dm-send-btn {
+    flex-shrink: 0;
+    border-radius: 7px;
+    background: #ffffff;
+    color: #0a0a0a;
+  }
+
+  /* Saved Space drawer opens cleanly as overlay on mobile */
+  .dash-context-drawer:not(.is-friends-context).is-open {
+    position: fixed;
+    top: calc(env(safe-area-inset-top) + 48px);
+    right: env(safe-area-inset-right);
+    bottom: env(safe-area-inset-bottom);
+    width: min(88vw, 316px);
+    margin-left: 0;
+    z-index: 52;
+    border-radius: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: -16px 0 40px rgba(0, 0, 0, 0.85);
+    background: #050507;
+  }
+
+  .dash-context-drawer-inner {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* Vault gate, modals, recovery key, delete account, context menu */
+  .dash-vault-gate {
+    padding: clamp(10px, 3.2vw, 18px);
+    overflow-y: auto;
+  }
+
+  .dash-vault-card {
+    width: 100%;
+    max-width: min(440px, 100%);
+    padding: clamp(16px, 4.8vw, 24px) clamp(14px, 4.2vw, 20px);
+    background: #070709;
+    border-radius: clamp(16px, 5vw, 22px);
+  }
+
+  .dash-vault-card h2 {
+    font-size: clamp(1.05rem, 4.6vw, 1.25rem);
+    line-height: 1.25;
+  }
+
+  .dash-vault-card p {
+    font-size: clamp(0.8rem, 3.2vw, 0.88rem);
+    line-height: 1.48;
+  }
+
+  .dash-vault-input {
+    font-size: max(0.95rem, 16px);
+    min-height: 44px;
+  }
+
+  .dash-vault-submit {
+    min-height: 46px;
+    height: auto;
+    padding: 10px 14px;
+    font-size: clamp(0.86rem, 3.6vw, 0.94rem);
+  }
+
+  .dash-vault-links {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px 14px;
+  }
+
+  .modal-backdrop {
+    padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    align-items: center;
+    overflow-y: auto;
+  }
+
+  .modal-card,
+  .dash-recovery-modal {
+    width: 100%;
+    max-width: min(440px, 100%);
+    max-height: calc(100dvh - 28px);
+    overflow-y: auto;
+    padding: clamp(16px, 4.8vw, 22px) clamp(14px, 4.2vw, 20px);
+    border-radius: clamp(16px, 4.8vw, 22px);
+  }
+
+  .modal-header h2 {
+    font-size: clamp(1.05rem, 4.5vw, 1.22rem);
+    line-height: 1.25;
+  }
+
+  .modal-header p {
+    font-size: clamp(0.8rem, 3.2vw, 0.88rem);
+    line-height: 1.45;
+  }
+
+  .modal-email-pill {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .modal-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .modal-actions > button {
+    width: 100%;
+    min-height: 44px;
+    height: auto;
+    justify-content: center;
+  }
+
+  .dash-context-menu {
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+
+  .dash-recovery-row-btn {
+    min-height: 40px;
+    height: auto;
+    padding: 8px 12px;
+  }
+}
+
+/* Tablet / Unfolded Foldable Portrait (600px–820px) */
+@media (min-width: 600px) and (max-width: 820px) {
+  .auth-float-wrapper {
+    max-width: 460px;
+  }
+
+  .dash-nav-drawer {
+    width: 332px;
+  }
+
+  .dash-friends-panel,
+  .dash-dm-timeline,
+  .dash-dm-composer-wrap {
+    max-width: 720px;
+    width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .dash-att-grid {
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  }
+}
+
+/* Compact / Narrow Phones or Heavy Display Scaling (<= 360px) */
+@media (max-width: 360px) {
+  .auth-stage {
+    padding-left: max(10px, env(safe-area-inset-left));
+    padding-right: max(10px, env(safe-area-inset-right));
+  }
+
+  .dash-topbar-title {
+    font-size: 0.82rem;
+  }
+
+  .dash-dm-header-identity .dash-headline-md {
+    max-width: 28vw;
+  }
+
+  .dash-main-header {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .dash-seg-tab,
+  .dash-primary-pill {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+}
+
+/* Short Screens / Keyboard Open / Landscape Phones */
+@media (max-width: 820px) and (max-height: 620px) {
+  .mobile-brand-mark {
+    flex: 0 0 auto;
+    min-height: 0;
+    margin: 2px auto 12px;
+    padding: 6px 0;
+  }
+
+  .auth-card::after {
+    display: none;
+  }
+
+  .auth-header {
+    margin-bottom: 12px;
+  }
+
+  .oauth-divider {
+    margin: 12px 0;
+  }
+}
+
+@media (max-width: 900px) and (max-height: 500px) and (orientation: landscape) {
+  .auth-stage {
+    padding-top: max(8px, env(safe-area-inset-top));
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+
+  .mobile-brand-mark svg {
+    width: 96px;
+  }
+
+  .dash-topbar {
+    min-height: 42px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+}

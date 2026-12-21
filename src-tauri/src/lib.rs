@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_os = "android"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Nexus — Signed In</title>
   <style>
     body {
@@ -47,21 +49,42 @@ const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
     }
     .card {
       max-width: 380px;
+      width: 100%;
       background: #0b0b0d;
       border: 1px solid rgba(255,255,255,0.14);
       border-radius: 26px 12px 26px 12px;
       padding: 28px 26px;
+      box-sizing: border-box;
     }
     h1 { margin: 0 0 8px; font-size: 20px; }
     p { margin: 0; font-size: 13.5px; color: #a0a0a5; line-height: 1.5; }
+    .return-btn {
+      display: none;
+      margin-top: 18px;
+      padding: 12px 18px;
+      border-radius: 12px;
+      background: #ffffff;
+      color: #0a0a0a;
+      font-size: 14px;
+      font-weight: 700;
+      text-decoration: none;
+    }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Signed in to Nexus</h1>
     <p>Authentication succeeded. You can close this tab and return to the Nexus app.</p>
+    <a id="returnBtn" class="return-btn" href="nexus://auth/done">Return to Nexus</a>
   </div>
-  <script>window.setTimeout(() => window.close(), 700);</script>
+  <script>
+    if (/android/i.test(navigator.userAgent)) {
+      document.getElementById("returnBtn").style.display = "inline-block";
+      window.setTimeout(() => { window.location.href = "nexus://auth/done"; }, 250);
+    } else {
+      window.setTimeout(() => window.close(), 700);
+    }
+  </script>
 </body>
 </html>
 "##;
@@ -70,6 +93,7 @@ const CALLBACK_CANCEL_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Nexus — Cancelled</title>
   <style>
     body {
@@ -85,27 +109,48 @@ const CALLBACK_CANCEL_HTML: &str = r##"<!doctype html>
     }
     .card {
       max-width: 380px;
+      width: 100%;
       background: #0b0b0d;
       border: 1px solid rgba(255,255,255,0.14);
       border-radius: 26px 12px 26px 12px;
       padding: 28px 26px;
+      box-sizing: border-box;
     }
     h1 { margin: 0 0 8px; font-size: 20px; }
     p { margin: 0; font-size: 13.5px; color: #a0a0a5; line-height: 1.5; }
+    .return-btn {
+      display: none;
+      margin-top: 18px;
+      padding: 12px 18px;
+      border-radius: 12px;
+      background: #ffffff;
+      color: #0a0a0a;
+      font-size: 14px;
+      font-weight: 700;
+      text-decoration: none;
+    }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Sign-in cancelled</h1>
     <p>You can close this tab and return to the Nexus app.</p>
+    <a id="returnBtn" class="return-btn" href="nexus://auth/done">Return to Nexus</a>
   </div>
-  <script>window.setTimeout(() => window.close(), 400);</script>
+  <script>
+    if (/android/i.test(navigator.userAgent)) {
+      document.getElementById("returnBtn").style.display = "inline-block";
+      window.setTimeout(() => { window.location.href = "nexus://auth/done"; }, 250);
+    } else {
+      window.setTimeout(() => window.close(), 400);
+    }
+  </script>
 </body>
 </html>
 "##;
 
 #[cfg(target_os = "windows")]
-fn open_system_browser(url: &str) -> Result<(), String> {
+fn open_system_browser(_app: &AppHandle, url: &str) -> Result<(), String> {
     Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn()
@@ -113,8 +158,16 @@ fn open_system_browser(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn open_system_browser(url: &str) -> Result<(), String> {
+#[cfg(target_os = "android")]
+fn open_system_browser(app: &AppHandle, url: &str) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser: {e}"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+fn open_system_browser(_app: &AppHandle, url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -249,6 +302,7 @@ async fn start_oauth_browser_auth(
 
     let session_seq = Arc::clone(&state.session_seq);
     let my_seq = session_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_handle = app.clone();
 
     let tokens = tauri::async_runtime::spawn_blocking(move || {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -265,7 +319,7 @@ async fn start_oauth_browser_auth(
         let live_url = format!(
             "https://{auth_domain}/google-auth.html?provider={provider_name}&port={port}&apiKey={api_key}"
         );
-        open_system_browser(&live_url)?;
+        open_system_browser(&app_handle, &live_url)?;
 
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
@@ -326,6 +380,7 @@ fn create_qr_session() -> QrSessionResponse {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .manage(OAuthSessionState {
             session_seq: Arc::new(AtomicU64::new(0)),
         })

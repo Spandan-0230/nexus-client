@@ -9,6 +9,7 @@ import {
   HelpCircle,
   Inbox,
   LogOut,
+  Menu,
   MessageSquarePlus,
   Mic,
   MicOff,
@@ -64,6 +65,25 @@ interface NavEntry {
   tab: FriendsTab;
 }
 
+const AVATAR_PALETTE = [
+  "#2563EB",
+  "#7C3AED",
+  "#059669",
+  "#D97706",
+  "#DC2626",
+  "#0891B2",
+  "#DB2777",
+  "#4F46E5",
+];
+
+function getAvatarColor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+}
+
 function readBoolPref(key: string, fallback: boolean): boolean {
   try {
     const raw = localStorage.getItem(key);
@@ -88,6 +108,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
@@ -95,8 +116,11 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const savedSpacePrefKey = `nexus_saved_space_open_${profile.uid}`;
   const skipDeletePrefKey = `nexus_skip_delete_msg_confirm_${profile.uid}`;
 
+  const isMobileViewport = () =>
+    typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
+
   const [savedSpaceOpen, setSavedSpaceOpen] = useState(() =>
-    readBoolPref(savedSpacePrefKey, true)
+    isMobileViewport() ? false : readBoolPref(savedSpacePrefKey, true)
   );
   const [skipDeleteConfirm, setSkipDeleteConfirm] = useState(() =>
     readBoolPref(skipDeletePrefKey, false)
@@ -124,9 +148,13 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
   const displayName = profile.username || profile.email.split("@")[0] || "User";
   const initial = displayName.charAt(0).toUpperCase();
+  const avatarColor = useMemo(
+    () => getAvatarColor(profile.uid || displayName),
+    [profile.uid, displayName]
+  );
 
   useEffect(() => {
-    setSavedSpaceOpen(readBoolPref(savedSpacePrefKey, true));
+    setSavedSpaceOpen(isMobileViewport() ? false : readBoolPref(savedSpacePrefKey, true));
   }, [savedSpacePrefKey]);
 
   useEffect(() => {
@@ -329,6 +357,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       if (nextTab === "add") {
         setAddFriendNotice(null);
       }
+      setMobileSidebarOpen(false);
     },
     [navHistory]
   );
@@ -463,13 +492,30 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const topTitle = activeView === "friends" ? "Friends" : `${displayName} (Me)`;
 
   return (
-    <div className="dash-shell">
+    <div
+      className="dash-shell"
+      style={{ ["--android-avatar-bg" as string]: avatarColor }}
+    >
       {/* Top Floating Window Bar */}
       <header className="dash-topbar" data-tauri-drag-region>
         <div className="dash-topbar-left">
           <button
             type="button"
-            className="dash-icon-btn"
+            className="dash-icon-btn dash-mobile-menu-btn"
+            aria-label={mobileSidebarOpen ? "Close navigation menu" : "Open navigation menu"}
+            aria-expanded={mobileSidebarOpen}
+            title="Menu"
+            onClick={() => setMobileSidebarOpen((prev) => !prev)}
+          >
+            {mobileSidebarOpen ? (
+              <X size={18} strokeWidth={2.2} />
+            ) : (
+              <Menu size={18} strokeWidth={2.2} />
+            )}
+          </button>
+          <button
+            type="button"
+            className="dash-icon-btn dash-nav-arrow"
             aria-label="Back"
             title="Back"
             disabled={!canGoBack}
@@ -479,7 +525,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
           </button>
           <button
             type="button"
-            className="dash-icon-btn"
+            className="dash-icon-btn dash-nav-arrow"
             aria-label="Forward"
             title="Forward"
             disabled={!canGoForward}
@@ -491,6 +537,13 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
         <div className="dash-topbar-center" data-tauri-drag-region>
           <span className="dash-topbar-dot" aria-hidden="true" />
+          {activeView === "friends" ? (
+            <Users size={15} strokeWidth={2} className="mobile-only-inline" aria-hidden="true" />
+          ) : (
+            <span className="dash-topbar-dot-initial mobile-only-inline" aria-hidden="true">
+              {initial}
+            </span>
+          )}
           <span className="dash-topbar-title">{topTitle}</span>
         </div>
 
@@ -506,8 +559,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
         </div>
       </header>
 
-      {/* Modern Modular Bento Workspace on Pure Black */}
-      <div className="dash-bento-grid">
+      {/* Modern Modular Bento Workspace on Pure Black (Desktop) / Drawer Shell (Mobile) */}
+      <div className={`dash-bento-grid ${mobileSidebarOpen ? "is-mobile-nav-open" : ""}`}>
+        <div className="dash-nav-drawer">
         {/* 1. Floating Server Rail */}
         <nav aria-label="Workspaces" className="dash-rail">
           <div className="dash-rail-top">
@@ -659,6 +713,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   disabled={loggingOut}
                   onClick={() => {
                     setSettingsOpen(false);
+                    setMobileSidebarOpen(false);
                     setDeleteModalOpen(true);
                   }}
                 >
@@ -727,6 +782,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             </div>
           </div>
         </aside>
+        </div>
 
         {/* 3 & 4. Main Workspace + Smooth Toggleable Right Context Drawer */}
         <div className="dash-stage-wrap">
@@ -961,7 +1017,12 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                     setFreshRecoveryKey(null);
                     setRecoveryModalOpen(true);
                   }}
-                  onJumpToMessage={(id) => setFocusMessageId(id)}
+                  onJumpToMessage={(id) => {
+                    setFocusMessageId(id);
+                    if (window.matchMedia("(max-width: 820px)").matches) {
+                      setSavedSpaceOpen(false);
+                    }
+                  }}
                   onTogglePin={(id) => void handleTogglePin(id)}
                   onRemoveNote={(id) => void handleSaveNote(id, undefined)}
                 />
@@ -970,6 +1031,20 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
           </div>
         </div>
       </div>
+
+      {(mobileSidebarOpen || (activeView === "me" && savedSpaceOpen)) && (
+        <button
+          type="button"
+          className="dash-mobile-backdrop"
+          aria-label="Close panel"
+          onClick={() => {
+            setMobileSidebarOpen(false);
+            if (activeView === "me" && savedSpaceOpen) {
+              setSavedSpaceOpen(false);
+            }
+          }}
+        />
+      )}
 
       {recoveryModalOpen && (
         <VaultRecoveryModal

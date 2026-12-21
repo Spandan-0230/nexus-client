@@ -7,6 +7,13 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
+# Android local build artifacts (keep android/ tracked!)
+*.apk
+*.aab
+*.jks
+*.keystore
+android-build/
+
 # Firebase & Env
 .firebase/
 firebase-debug.log*

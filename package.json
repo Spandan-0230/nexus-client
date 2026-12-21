@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "android:init": "node android/scripts/run-device.mjs --init",
+    "android:sync": "node android/scripts/sync.mjs",
+    "android:dev": "node android/scripts/run-device.mjs",
+    "android:apk": "node android/scripts/run-device.mjs --build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

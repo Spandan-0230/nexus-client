@@ -167,6 +167,8 @@ function mapFirebaseError(err: unknown): string {
         return "Password must be at least 6 characters.";
       case "auth/too-many-requests":
         return "Too many attempts. Please wait a moment and try again.";
+      case "auth/network-request-failed":
+        return "Network connection dropped while contacting Nexus authentication. Check your internet and try again.";
       case "auth/popup-closed-by-user":
       case "auth/cancelled-popup-request":
         return "Sign-in window was closed before completing.";
@@ -187,6 +189,29 @@ function mapFirebaseError(err: unknown): string {
     }
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+function getFirebaseErrorCode(err: unknown): string {
+  return typeof err === "object" && err !== null && "code" in err
+    ? String((err as { code: unknown }).code)
+    : "";
+}
+
+async function retryOnNetworkError<T>(fn: () => Promise<T>): Promise<T> {
+  const delays = [450, 900, 1500];
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (getFirebaseErrorCode(err) !== "auth/network-request-failed" || attempt === delays.length) {
+        throw err;
+      }
+      await new Promise<void>((resolve) => window.setTimeout(resolve, delays[attempt]));
+    }
+  }
+  throw lastErr;
 }
 
 export async function createQrSession(): Promise<QrSessionResponse> {
@@ -379,7 +404,9 @@ export async function loginWithEmail(
       auth,
       rememberMe ? browserLocalPersistence : browserSessionPersistence
     );
-    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const cred = await retryOnNetworkError(() =>
+      signInWithEmailAndPassword(auth, email, password)
+    );
 
     const deletionState = await checkPendingDeletionStatus(cred.user);
     if (deletionState) {
@@ -638,7 +665,9 @@ export async function confirmAccountRecovery(
       auth,
       rememberMe ? browserLocalPersistence : browserSessionPersistence
     );
-    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const cred = await retryOnNetworkError(() =>
+      signInWithEmailAndPassword(auth, email, password)
+    );
     const profile = await fetchUserProfile(cred.user.uid);
     if (!profile || !profile.setupComplete || !profile.username) {
       return {
@@ -752,7 +781,7 @@ export async function verifyEmailOtpAndCreateAccount(
       auth,
       rememberMe ? browserLocalPersistence : browserSessionPersistence
     );
-    await signInWithEmailAndPassword(auth, email, password);
+    await retryOnNetworkError(() => signInWithEmailAndPassword(auth, email, password));
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
@@ -815,7 +844,9 @@ async function signInWithOAuthProvider(
       }
 
       try {
-        const cred = await signInWithCredential(auth, desktopCredential);
+        const cred = await retryOnNetworkError(() =>
+          signInWithCredential(auth, desktopCredential!)
+        );
         user = cred.user;
       } catch (credErr) {
         const code =

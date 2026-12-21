@@ -517,6 +517,54 @@ export function LoginCard({
       }}
     >
       <section className="auth-card" aria-label="Nexus authentication">
+        <div className="mobile-brand-mark" aria-label="Nexus">
+          <svg
+            width="120"
+            height="28"
+            viewBox="0 0 120 28"
+            fill="none"
+            role="img"
+            aria-label="NEXUS"
+          >
+            <text
+              x="47"
+              y="22"
+              textAnchor="end"
+              fill="#FFFFFF"
+              fontFamily="Inter, Roboto, 'Segoe UI', system-ui, -apple-system, sans-serif"
+              fontSize="23"
+              fontWeight="800"
+              letterSpacing="0.8"
+            >
+              NE
+            </text>
+            <path
+              d="M50 6.2C54.2 6.2 56.2 11.4 60 14C63.8 16.6 65.8 21.8 70 21.8"
+              stroke="#FFFFFF"
+              strokeWidth="4.2"
+              strokeLinecap="round"
+            />
+            <path
+              d="M50 21.8C54.2 21.8 56.2 16.6 60 14C63.8 11.4 65.8 6.2 70 6.2"
+              stroke="#FFFFFF"
+              strokeWidth="4.2"
+              strokeLinecap="round"
+            />
+            <text
+              x="73"
+              y="22"
+              textAnchor="start"
+              fill="#FFFFFF"
+              fontFamily="Inter, Roboto, 'Segoe UI', system-ui, -apple-system, sans-serif"
+              fontSize="23"
+              fontWeight="800"
+              letterSpacing="0.8"
+            >
+              US
+            </text>
+          </svg>
+        </div>
+
         <div className="card-floating-pill">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path
@@ -567,6 +615,7 @@ export function LoginCard({
             </div>
 
             <form className="auth-form" onSubmit={handleSubmit}>
+              <div className="auth-cred-card">
               {mode === "complete-setup" ? (
                 <div className="verified-email-pill">
                   <AtSign size={14} strokeWidth={2} />
@@ -900,13 +949,16 @@ export function LoginCard({
                   </span>
                 </button>
               )}
+              </div>
 
               {showOAuthRow && (
                 <>
                   <div className="oauth-divider">
-                    <span>OR CONTINUE WITH</span>
+                    <span className="desktop-only-inline">OR CONTINUE WITH</span>
+                    <span className="mobile-only-inline">OR USE CREDENTIALS</span>
                   </div>
 
+                  <div className="auth-oauth-card">
                   <div className="oauth-row">
                     <button
                       type="button"
@@ -932,7 +984,7 @@ export function LoginCard({
                           d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
                         />
                       </svg>
-                      <span>Google</span>
+                      <span><span className="oauth-prefix">Continue with </span>Google</span>
                     </button>
 
                     <button
@@ -944,8 +996,9 @@ export function LoginCard({
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
                       </svg>
-                      <span>GitHub</span>
+                      <span><span className="oauth-prefix">Continue with </span>GitHub</span>
                     </button>
+                  </div>
                   </div>
                 </>
               )}
