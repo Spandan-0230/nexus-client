@@ -2110,3 +2110,278 @@
     transition: none !important;
   }
 }
+
+/* ==========================================================================
+   Desktop Bento Dashboard Parity on Android / Mobile (<= 820px)
+   Keeps the 3-dash left DM drawer & right-side toggle drawer exactly as-is,
+   while bringing Desktop's sculpted monochrome bento cards & pills to mobile.
+   ========================================================================== */
+@media (max-width: 820px) {
+  .dash-shell {
+    padding:
+      calc(max(6px, env(safe-area-inset-top)) + 2px)
+      calc(max(6px, env(safe-area-inset-right)) + 2px)
+      calc(max(6px, env(safe-area-inset-bottom)) + 2px)
+      calc(max(6px, env(safe-area-inset-left)) + 2px);
+    gap: 8px;
+    background: #000000;
+  }
+
+  /* Top Floating Bento Header Bar (with 3-dash menu button kept on left) */
+  .dash-topbar {
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    background: linear-gradient(180deg, #111115 0%, #070709 100%);
+    padding: 6px 10px;
+    min-height: 46px;
+  }
+
+  .dash-mobile-menu-btn {
+    border-radius: 10px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .dash-topbar-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.85);
+    flex-shrink: 0;
+  }
+
+  /* Left 3-dash drawer styled with Desktop's rounded floating rail + sidebar */
+  .dash-nav-drawer {
+    top: calc(max(6px, env(safe-area-inset-top)) + 56px);
+    bottom: calc(max(6px, env(safe-area-inset-bottom)) + 6px);
+    left: calc(max(6px, env(safe-area-inset-left)) + 4px);
+    gap: 8px;
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+    width: min(338px, calc(100vw - 18px));
+  }
+
+  .dash-rail {
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.13);
+    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72);
+    padding: 12px 0;
+  }
+
+  .dash-sidebar {
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.13);
+    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72);
+    overflow: hidden;
+  }
+
+  .dash-sidebar-search {
+    border-radius: 10px;
+    background: #060608;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .dash-nav-item {
+    border-radius: 10px;
+  }
+
+  .dash-nav-item.is-active {
+    background: #17171b;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .dash-active-dot {
+    display: inline-block;
+  }
+
+  .dash-dm-item {
+    border-radius: 10px;
+  }
+
+  .dash-dm-item.is-active {
+    background: #17171b;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  /* Match Desktop monochrome circular avatars cleanly */
+  .dash-avatar {
+    background: #1e1e23 !important;
+    color: #ffffff !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  }
+
+  .dash-avatar--on-high {
+    background: #27272e !important;
+  }
+
+  .dash-topbar-dot-initial {
+    background: #1e1e23;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .dash-user-card-wrap {
+    background: transparent;
+    border-top: none;
+    padding: 8px;
+  }
+
+  .dash-user-card {
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: #0b0b0e;
+    padding: 7px 9px;
+  }
+
+  /* Main Workspace Bento Card matching Desktop */
+  .dash-main {
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.13);
+    background: #050507;
+  }
+
+  .dash-main-header {
+    border-radius: 16px 16px 0 0;
+    background: #09090c;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  /* Desktop segmented capsule tabs & rounded-full white Add Friend pill */
+  .dash-segmented {
+    background: #0d0d11;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .dash-seg-tab {
+    border-radius: 999px;
+    min-height: 28px;
+    padding: 4px 10px;
+  }
+
+  .dash-seg-tab.is-active {
+    background: #222228;
+    color: #ffffff;
+  }
+
+  .dash-primary-pill {
+    border-radius: 999px;
+    min-height: 32px;
+    padding: 6px 13px;
+    background: #ffffff;
+    color: #09090b;
+  }
+
+  .dash-friends-panel {
+    background: transparent;
+  }
+
+  .dash-search-status-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dash-friends-search {
+    flex: 1;
+    min-width: 0;
+    border-radius: 11px;
+    background: #0a0a0d;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .dash-search-status-row .dash-count-pill {
+    width: auto;
+    flex-shrink: 0;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 999px;
+    background: #0b0b0e;
+    padding: 6px 10px;
+    color: rgba(255, 255, 255, 0.64);
+    text-align: center;
+  }
+
+  /* Desktop rounded Bento Empty Card with icon well */
+  .dash-empty-card {
+    background: linear-gradient(180deg, #101014 0%, #070709 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    border-radius: 16px;
+    padding: 24px 18px;
+    max-width: 360px;
+    margin: 0 auto;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+
+  .dash-empty-icon-well {
+    display: grid;
+    place-items: center;
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    background: #17171c;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: rgba(255, 255, 255, 0.85);
+    margin: 0 auto 12px;
+  }
+
+  .dash-empty-copy h2 {
+    font-size: 0.96rem;
+    font-weight: 700;
+    color: #f4f4f6;
+  }
+
+  .dash-empty-copy p {
+    display: block;
+    font-size: 0.8rem;
+    color: rgba(255, 255, 255, 0.56);
+    line-height: 1.45;
+    margin-top: 4px;
+  }
+
+  /* Account Settings modal compact mobile fit */
+  .account-settings-modal {
+    width: 100%;
+    max-width: 440px;
+  }
+
+  .account-settings-tabs {
+    margin: 2px 0 12px;
+  }
+
+  /* Right-side drawer keeps toggle behavior, dressed in rounded Bento chrome */
+  .dash-context-drawer.is-open:not(.is-friends-context) {
+    border-radius: 16px 0 0 16px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-right: none;
+    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
+  }
+
+  .dash-dm-view,
+  .dash-fdm-view {
+    border-radius: 16px;
+    background: #050507;
+  }
+}
+
+@media (max-width: 820px) {
+  .nx-toast-cat {
+    font-size: 0.56rem;
+    padding: 1px 5px;
+  }
+
+  .nx-toast-time {
+    font-size: 0.64rem;
+  }
+}

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -109,6 +109,26 @@ export function syncAndroidConfig() {
     copyFileSync(from, to);
     console.log(`Synced ${from} -> ${to}`);
   }
+
+  // Copy custom Android resources (desktop-matching launcher icon drawables & mipmaps)
+  const customResDir = join(src, "res");
+  if (existsSync(customResDir)) {
+    const copyTree = (fromDir, toDir) => {
+      mkdirSync(toDir, { recursive: true });
+      for (const entry of readdirSync(fromDir)) {
+        const fromPath = join(fromDir, entry);
+        const toPath = join(toDir, entry);
+        if (statSync(fromPath).isDirectory()) {
+          copyTree(fromPath, toPath);
+        } else {
+          copyFileSync(fromPath, toPath);
+          console.log(`Synced ${fromPath} -> ${toPath}`);
+        }
+      }
+    };
+    copyTree(customResDir, join(gen, "res"));
+  }
+
   return syncGradleDependencies();
 }
 

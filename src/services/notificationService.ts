@@ -1,16 +1,34 @@
 /**
- * Lightweight per-device notification manager for Nexus incoming messages.
+ * Lightweight per-device notification manager for Nexus events.
  *
- * - Pub/sub toast queue (skips initial snapshot backlog, own messages, muted threads,
- *   and the currently open visible conversation).
- * - Preferences persisted in localStorage per device.
- * - Synthesizes a subtle Web Audio chime (zero external audio files).
- * - Dispatches Web Notification API when hidden/unfocused, or native Android
- *   notifications via `window.NexusAndroidAuth.showNotification`.
+ * Categories:
+ * - "message"                 — Incoming encrypted direct message
+ * - "friend_request_received" — Incoming friend / message request
+ * - "friend_request_sent"     — Outgoing friend request confirmation
+ * - "friend_request_accepted" — Peer accepted your friend request
+ * - "friend_request_declined" — Peer declined your friend request
+ * - "system"                  — General app / vault alerts
+ *
+ * Privacy & sync guarantees:
+ * - Masks message preview to "New encrypted message" when `showPreview` is false.
+ * - Preserves original sender `sentAtMs` timestamp across offline->online catch-up.
+ * - Dispatches in-app toast, Web Notification API (Desktop), and native multi-channel
+ *   Android notifications (`window.NexusAndroidAuth.showNotificationEx`).
  */
+
+export type NotificationCategory =
+  | "message"
+  | "friend_request_received"
+  | "friend_request_sent"
+  | "friend_request_accepted"
+  | "friend_request_declined"
+  | "system";
 
 export interface NotificationPreferences {
   enabled: boolean;
+  messagesEnabled: boolean;
+  friendRequestsEnabled: boolean;
+  requestUpdatesEnabled: boolean;
   showPreview: boolean;
   soundEnabled: boolean;
   mutedConversationIds: string[];
@@ -18,11 +36,14 @@ export interface NotificationPreferences {
 
 export interface ToastNotification {
   id: string;
+  category: NotificationCategory;
   conversationId: string;
+  actionTarget: string;
   senderUid: string;
   senderUsername: string;
   title: string;
   body: string;
+  sentAtMs: number;
   createdAt: number;
 }
 
@@ -32,24 +53,51 @@ export interface IncomingMessageNotificationInput {
   senderUsername: string;
   currentUid: string;
   previewText: string;
+  sentAtMs?: number;
   isInitialSnapshot?: boolean;
   isConversationMutedRemote?: boolean;
   messageId?: string;
 }
 
+export interface NotificationEventInput {
+  id?: string;
+  category: NotificationCategory;
+  title: string;
+  body: string;
+  conversationId?: string;
+  actionTarget?: string;
+  senderUid?: string;
+  senderUsername?: string;
+  sentAtMs?: number;
+  isConversationMutedRemote?: boolean;
+  isInitialSnapshot?: boolean;
+  forceToast?: boolean;
+  skipOsAlert?: boolean;
+}
+
 interface AndroidNotificationBridge {
   showNotification?: (title: string, body: string, conversationId: string) => void;
+  showNotificationEx?: (
+    title: string,
+    body: string,
+    target: string,
+    category: string,
+    timestampMs: number
+  ) => void;
   requestNotificationPermission?: () => void;
   hasNotificationPermission?: () => boolean;
 }
 
 const PREFS_STORAGE_KEY = "nexus_notification_prefs_v1";
-const MAX_VISIBLE_TOASTS = 4;
-const MAX_DEDUPE_IDS = 200;
+const MAX_VISIBLE_TOASTS = 5;
+const MAX_DEDUPE_IDS = 400;
 const MAX_PREVIEW_LEN = 120;
 
 const DEFAULT_PREFS: NotificationPreferences = {
   enabled: true,
+  messagesEnabled: true,
+  friendRequestsEnabled: true,
+  requestUpdatesEnabled: true,
   showPreview: true,
   soundEnabled: true,
   mutedConversationIds: [],
@@ -64,8 +112,8 @@ const prefsListeners = new Set<PrefsListener>();
 let activeConversationId: string | null = null;
 let cachedPrefs: NotificationPreferences | null = null;
 let toasts: ToastNotification[] = [];
-const notifiedMessageIds: string[] = [];
-const notifiedMessageIdSet = new Set<string>();
+const notifiedIdsQueue: string[] = [];
+const notifiedIdSet = new Set<string>();
 let audioCtx: AudioContext | null = null;
 
 function getAndroidBridge(): AndroidNotificationBridge | null {
@@ -84,6 +132,16 @@ function sanitizePrefs(raw: unknown): NotificationPreferences {
 
   return {
     enabled: typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_PREFS.enabled,
+    messagesEnabled:
+      typeof obj.messagesEnabled === "boolean" ? obj.messagesEnabled : DEFAULT_PREFS.messagesEnabled,
+    friendRequestsEnabled:
+      typeof obj.friendRequestsEnabled === "boolean"
+        ? obj.friendRequestsEnabled
+        : DEFAULT_PREFS.friendRequestsEnabled,
+    requestUpdatesEnabled:
+      typeof obj.requestUpdatesEnabled === "boolean"
+        ? obj.requestUpdatesEnabled
+        : DEFAULT_PREFS.requestUpdatesEnabled,
     showPreview: typeof obj.showPreview === "boolean" ? obj.showPreview : DEFAULT_PREFS.showPreview,
     soundEnabled: typeof obj.soundEnabled === "boolean" ? obj.soundEnabled : DEFAULT_PREFS.soundEnabled,
     mutedConversationIds,
@@ -134,13 +192,13 @@ function emitToasts(): void {
   }
 }
 
-function rememberMessageId(key: string): boolean {
-  if (notifiedMessageIdSet.has(key)) return false;
-  notifiedMessageIdSet.add(key);
-  notifiedMessageIds.push(key);
-  if (notifiedMessageIds.length > MAX_DEDUPE_IDS) {
-    const oldest = notifiedMessageIds.shift();
-    if (oldest) notifiedMessageIdSet.delete(oldest);
+function rememberNotificationId(key: string): boolean {
+  if (notifiedIdSet.has(key)) return false;
+  notifiedIdSet.add(key);
+  notifiedIdsQueue.push(key);
+  if (notifiedIdsQueue.length > MAX_DEDUPE_IDS) {
+    const oldest = notifiedIdsQueue.shift();
+    if (oldest) notifiedIdSet.delete(oldest);
   }
   return true;
 }
@@ -159,6 +217,36 @@ function isAppHiddenOrUnfocused(): boolean {
     return !document.hasFocus();
   }
   return false;
+}
+
+function isCategoryEnabled(prefs: NotificationPreferences, category: NotificationCategory): boolean {
+  if (!prefs.enabled) return false;
+  switch (category) {
+    case "message":
+      return prefs.messagesEnabled;
+    case "friend_request_received":
+      return prefs.friendRequestsEnabled;
+    case "friend_request_sent":
+    case "friend_request_accepted":
+    case "friend_request_declined":
+      return prefs.requestUpdatesEnabled;
+    case "system":
+      return true;
+  }
+}
+
+export function formatNotificationTime(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return "";
+  const date = new Date(epochMs);
+  const now = new Date();
+  const timeStr = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return timeStr;
+  const dateStr = date.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${dateStr}, ${timeStr}`;
 }
 
 export function getNotificationPreferences(): NotificationPreferences {
@@ -235,8 +323,8 @@ export function clearAllToasts(): void {
   }
 }
 
-export function openConversation(conversationId: string): void {
-  if (typeof window === "undefined" || !conversationId) return;
+export function openConversation(target: string): void {
+  if (typeof window === "undefined" || !target) return;
   try {
     window.focus();
   } catch {
@@ -244,22 +332,69 @@ export function openConversation(conversationId: string): void {
   }
   window.dispatchEvent(
     new CustomEvent("nexus-open-conversation", {
-      detail: { conversationId },
+      detail: { conversationId: target },
     })
   );
 }
 
-export function hasNotificationPermission(): boolean {
+export function getNotificationPermissionState():
+  | "granted"
+  | "denied"
+  | "default"
+  | "unsupported" {
   const androidBridge = getAndroidBridge();
   if (androidBridge?.hasNotificationPermission) {
     try {
-      return Boolean(androidBridge.hasNotificationPermission());
+      return androidBridge.hasNotificationPermission() ? "granted" : "default";
+    } catch {
+      return "default";
+    }
+  }
+  if (typeof window !== "undefined" && "Notification" in window) {
+    return Notification.permission;
+  }
+  return "unsupported";
+}
+
+export function hasNotificationPermission(): boolean {
+  return getNotificationPermissionState() === "granted";
+}
+
+export function showTestSystemNotification(): boolean {
+  const androidBridge = getAndroidBridge();
+  if (androidBridge?.showNotificationEx) {
+    try {
+      androidBridge.showNotificationEx(
+        "Nexus",
+        "Real-time alerts are enabled.",
+        "me",
+        "system",
+        Date.now()
+      );
+      return true;
     } catch {
       return false;
     }
   }
-  if (typeof window !== "undefined" && "Notification" in window) {
-    return Notification.permission === "granted";
+  if (androidBridge?.showNotification) {
+    try {
+      androidBridge.showNotification("Nexus", "Real-time alerts are enabled.", "");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+    try {
+      new Notification("Nexus", {
+        body: "System notifications are enabled.",
+        tag: "nexus-test",
+        silent: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
   return false;
 }
@@ -302,18 +437,65 @@ export async function requestNotificationPermission(): Promise<
   if (typeof window === "undefined" || !("Notification" in window)) {
     return "unsupported";
   }
+  if (Notification.permission === "granted") {
+    return "granted";
+  }
+  if (Notification.permission === "denied") {
+    return "denied";
+  }
   try {
-    return await Notification.requestPermission();
+    const res = await new Promise<NotificationPermission>((resolve) => {
+      let done = false;
+      const timer = window.setTimeout(() => {
+        if (!done) {
+          done = true;
+          resolve(Notification.permission);
+        }
+      }, 6000);
+      try {
+        const maybePromise = Notification.requestPermission((perm) => {
+          if (!done) {
+            done = true;
+            window.clearTimeout(timer);
+            resolve(perm);
+          }
+        });
+        if (maybePromise && typeof maybePromise.then === "function") {
+          maybePromise.then(
+            (perm) => {
+              if (!done) {
+                done = true;
+                window.clearTimeout(timer);
+                resolve(perm);
+              }
+            },
+            () => {
+              if (!done) {
+                done = true;
+                window.clearTimeout(timer);
+                resolve(Notification.permission);
+              }
+            }
+          );
+        }
+      } catch {
+        if (!done) {
+          done = true;
+          window.clearTimeout(timer);
+          resolve(Notification.permission);
+        }
+      }
+    });
+    return res;
   } catch {
     return "default";
   }
 }
 
 /**
- * Plays a soft, subtle two-note harmonic chime synthesized with Web Audio API.
- * Gracefully no-ops if autoplay policy blocks AudioContext.
+ * Plays a soft category-specific harmonic chime synthesized with Web Audio API.
  */
-export function playNotificationChime(): void {
+export function playNotificationChime(category: NotificationCategory = "message"): void {
   if (typeof window === "undefined") return;
   const AudioCtx =
     window.AudioContext ||
@@ -342,83 +524,171 @@ export function playNotificationChime(): void {
       osc.start(now + startOffset);
       osc.stop(now + startOffset + duration + 0.02);
     };
-    playTone(587.33, 0, 0.16, 0.055); // D5
-    playTone(880.0, 0.075, 0.24, 0.045); // A5
+
+    if (category === "friend_request_accepted") {
+      playTone(523.25, 0, 0.14, 0.05); // C5
+      playTone(659.25, 0.065, 0.14, 0.05); // E5
+      playTone(783.99, 0.13, 0.24, 0.048); // G5
+    } else if (category === "friend_request_received") {
+      playTone(659.25, 0, 0.15, 0.055); // E5
+      playTone(987.77, 0.08, 0.22, 0.045); // B5
+    } else if (category === "friend_request_sent" || category === "friend_request_declined") {
+      playTone(523.25, 0, 0.12, 0.032); // subtle soft confirmation
+    } else {
+      playTone(587.33, 0, 0.16, 0.055); // D5
+      playTone(880.0, 0.075, 0.24, 0.045); // A5
+    }
   } catch {
     // Ignore autoplay/device audio errors
   }
 }
 
-export function notifyIncomingMessage(
-  input: IncomingMessageNotificationInput
-): ToastNotification | null {
+function dispatchOsNotification(
+  category: NotificationCategory,
+  title: string,
+  body: string,
+  target: string,
+  sentAtMs: number,
+  dedupeTag: string
+): void {
+  const androidBridge = getAndroidBridge();
+  if (androidBridge?.showNotificationEx) {
+    try {
+      androidBridge.showNotificationEx(title, body, target, category, sentAtMs);
+      return;
+    } catch {
+      // Fallback to 3-arg bridge
+    }
+  }
+  if (androidBridge?.showNotification) {
+    try {
+      androidBridge.showNotification(title, body, target);
+      return;
+    } catch {
+      // Ignore native notification failures
+    }
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      const options: NotificationOptions & { timestamp?: number } = {
+        body,
+        tag: dedupeTag,
+        silent: true,
+        timestamp: sentAtMs,
+      };
+      const nativeNotif = new Notification(title, options);
+      nativeNotif.onclick = () => {
+        nativeNotif.close();
+        openConversation(target);
+      };
+    } catch {
+      // Ignore Web Notification failures (e.g. restricted WebViews)
+    }
+  }
+}
+
+export function notifyEvent(input: NotificationEventInput): ToastNotification | null {
   if (input.isInitialSnapshot) return null;
-  if (!input.senderUid || input.senderUid === input.currentUid) return null;
 
   const prefs = loadPrefsFromStorage();
-  if (!prefs.enabled) return null;
-  if (input.isConversationMutedRemote || prefs.mutedConversationIds.includes(input.conversationId)) {
+  if (!input.forceToast && !isCategoryEnabled(prefs, input.category)) {
+    return null;
+  }
+
+  const convId = input.conversationId || "";
+  if (
+    input.category === "message" &&
+    convId &&
+    (input.isConversationMutedRemote || prefs.mutedConversationIds.includes(convId))
+  ) {
     return null;
   }
 
   const hidden = isAppHiddenOrUnfocused();
-  if (!hidden && activeConversationId === input.conversationId) {
+  if (
+    input.category === "message" &&
+    !hidden &&
+    convId &&
+    activeConversationId === convId
+  ) {
     return null;
   }
 
-  if (input.messageId) {
-    const dedupeKey = `${input.conversationId}:${input.messageId}`;
-    if (!rememberMessageId(dedupeKey)) return null;
+  if (input.id && !rememberNotificationId(`${input.category}:${input.id}`)) {
+    return null;
   }
 
-  const cleanUsername = input.senderUsername.replace(/^@+/, "").trim() || "nexus_user";
-  const title = `@${cleanUsername}`;
-  const body = prefs.showPreview ? truncatePreview(input.previewText) : "New encrypted message";
+  const sentAtMs =
+    typeof input.sentAtMs === "number" && Number.isFinite(input.sentAtMs) && input.sentAtMs > 0
+      ? input.sentAtMs
+      : Date.now();
+
+  const body =
+    input.category === "message" && !prefs.showPreview
+      ? "New encrypted message"
+      : truncatePreview(input.body);
+
+  const actionTarget =
+    input.actionTarget ||
+    (input.category === "friend_request_received"
+      ? "friends:requests"
+      : input.category === "friend_request_sent"
+        ? "friends:pending"
+        : convId || "friends:all");
 
   if (prefs.soundEnabled) {
-    playNotificationChime();
+    playNotificationChime(input.category);
   }
 
   const toast: ToastNotification = {
     id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    conversationId: input.conversationId,
-    senderUid: input.senderUid,
-    senderUsername: cleanUsername,
-    title,
+    category: input.category,
+    conversationId: convId,
+    actionTarget,
+    senderUid: input.senderUid || "",
+    senderUsername: (input.senderUsername || "").replace(/^@+/, "").trim(),
+    title: input.title,
     body,
+    sentAtMs,
     createdAt: Date.now(),
   };
 
   toasts = [toast, ...toasts].slice(0, MAX_VISIBLE_TOASTS);
   emitToasts();
 
-  const androidBridge = getAndroidBridge();
-  if (hidden && androidBridge?.showNotification) {
-    try {
-      androidBridge.showNotification(title, body, input.conversationId);
-    } catch {
-      // Ignore native notification failures
-    }
-  } else if (
-    hidden &&
-    typeof window !== "undefined" &&
-    "Notification" in window &&
-    Notification.permission === "granted"
-  ) {
-    try {
-      const nativeNotif = new Notification(title, {
-        body,
-        tag: `nexus-${input.conversationId}`,
-        silent: true, // chime already handled via Web Audio when soundEnabled
-      });
-      nativeNotif.onclick = () => {
-        nativeNotif.close();
-        openConversation(input.conversationId);
-      };
-    } catch {
-      // Ignore Web Notification failures (e.g. mobile WebViews without Notification ctor)
-    }
+  // Dispatch OS / Android notification whenever permission is granted and the user isn't
+  // actively staring at that exact open conversation (works both foreground-on-another-screen
+  // and background/minimized!).
+  if (!input.skipOsAlert) {
+    const tag = input.id ? `nexus-${input.category}-${input.id}` : `nexus-${input.category}-${convId || actionTarget}`;
+    dispatchOsNotification(input.category, input.title, body, actionTarget, sentAtMs, tag);
   }
 
   return toast;
+}
+
+export function notifyIncomingMessage(
+  input: IncomingMessageNotificationInput
+): ToastNotification | null {
+  if (!input.senderUid || input.senderUid === input.currentUid) return null;
+  const cleanUsername = input.senderUsername.replace(/^@+/, "").trim() || "nexus_user";
+
+  return notifyEvent({
+    id: input.messageId ? `${input.conversationId}:${input.messageId}` : undefined,
+    category: "message",
+    title: `@${cleanUsername}`,
+    body: input.previewText || "New encrypted message",
+    conversationId: input.conversationId,
+    actionTarget: input.conversationId,
+    senderUid: input.senderUid,
+    senderUsername: cleanUsername,
+    sentAtMs: input.sentAtMs,
+    isInitialSnapshot: input.isInitialSnapshot,
+    isConversationMutedRemote: input.isConversationMutedRemote,
+  });
 }

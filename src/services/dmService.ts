@@ -17,8 +17,11 @@ import {
   collection,
   deleteDoc,
   doc,
+  enableNetwork,
   getDoc,
+  getDocs,
   increment,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -50,7 +53,7 @@ import {
   type EncryptedEnvelope,
   type IdentityPublicKeyJwk,
 } from "./e2ee";
-import { notifyIncomingMessage } from "./notificationService";
+import { notifyEvent, notifyIncomingMessage } from "./notificationService";
 
 const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
@@ -162,9 +165,9 @@ function formatShortTime(epochMs: number): string {
 function toEpochMs(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
   if (value && typeof value === "object" && "toMillis" in value) {
-    const fn = (value as { toMillis?: unknown }).toMillis;
-    if (typeof fn === "function") {
-      const ms = (fn as () => number)();
+    const candidate = value as { toMillis?: unknown };
+    if (typeof candidate.toMillis === "function") {
+      const ms = (candidate as { toMillis: () => number }).toMillis();
       if (typeof ms === "number" && Number.isFinite(ms)) return ms;
     }
   }
@@ -270,13 +273,17 @@ export async function lookupUserByUsername(rawUsername: string): Promise<PublicP
     return null;
   }
 
-  const indexSnap = await getDoc(doc(db, "usernames", normalized));
-  if (indexSnap.exists()) {
-    const targetUid = indexSnap.data()?.uid;
-    if (typeof targetUid === "string" && targetUid) {
-      const profile = await getPublicProfile(targetUid);
-      if (profile) return profile;
+  try {
+    const indexSnap = await getDoc(doc(db, "usernames", normalized));
+    if (indexSnap.exists()) {
+      const targetUid = indexSnap.data()?.uid;
+      if (typeof targetUid === "string" && targetUid) {
+        const profile = await getPublicProfile(targetUid);
+        if (profile) return profile;
+      }
     }
+  } catch (err) {
+    console.warn("[NexusDM] Direct username lookup failed; falling back to API:", err);
   }
 
   // Optional authenticated backend fallback (handles legacy accounts & filters pending deletion)
@@ -398,18 +405,13 @@ export function startPresenceHeartbeat(uid: string): () => void {
 
 /* ================= Thread Lifecycle & Friend Requests ================= */
 
-export async function getOrCreateConversation(
+async function createConversationDoc(
   myUid: string,
   peerUid: string,
   initialStatus: "pending" | "accepted" = "pending"
 ): Promise<string> {
   const convId = getConversationId(myUid, peerUid);
   const convRef = doc(db, "conversations", convId);
-  const existing = await getDoc(convRef);
-  if (existing.exists()) {
-    return convId;
-  }
-
   const participants = myUid < peerUid ? [myUid, peerUid] : [peerUid, myUid];
   await setDoc(convRef, {
     id: convId,
@@ -428,8 +430,21 @@ export async function getOrCreateConversation(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-
   return convId;
+}
+
+export async function getOrCreateConversation(
+  myUid: string,
+  peerUid: string,
+  initialStatus: "pending" | "accepted" = "pending"
+): Promise<string> {
+  const convId = getConversationId(myUid, peerUid);
+  const convRef = doc(db, "conversations", convId);
+  const existing = await getDoc(convRef);
+  if (existing.exists()) {
+    return convId;
+  }
+  return createConversationDoc(myUid, peerUid, initialStatus);
 }
 
 export async function sendFriendRequest(
@@ -437,41 +452,68 @@ export async function sendFriendRequest(
   vaultKey: CryptoKey,
   peerUsernameOrUid: { username?: string; uid?: string }
 ): Promise<{ conversationId: string; peer: PublicProfile }> {
-  let peer: PublicProfile | null = null;
-  if (peerUsernameOrUid.username) {
-    peer = await lookupUserByUsername(peerUsernameOrUid.username);
-  } else if (peerUsernameOrUid.uid) {
-    peer = await getPublicProfile(peerUsernameOrUid.uid);
-  }
-  if (!peer) {
-    throw new Error("No Nexus user found with that exact username.");
-  }
-  if (peer.uid === myUid) {
-    throw new Error("You cannot send a friend request to yourself.");
-  }
-
-  await ensureVaultIdentityKeyPair(myUid, vaultKey);
-
-  const convId = getConversationId(myUid, peer.uid);
-  const convRef = doc(db, "conversations", convId);
-  const existing = await getDoc(convRef);
-  if (existing.exists()) {
-    const status = parseDmStatus(existing.data()?.status);
-    if (status === "blocked") {
-      throw new Error("This conversation is blocked.");
+  let stage = "lookup";
+  try {
+    let peer: PublicProfile | null = null;
+    if (peerUsernameOrUid.username) {
+      peer = await lookupUserByUsername(peerUsernameOrUid.username);
+    } else if (peerUsernameOrUid.uid) {
+      peer = await getPublicProfile(peerUsernameOrUid.uid);
     }
-    if (status === "declined") {
-      await updateDoc(convRef, {
-        status: "pending",
-        blockedBy: null,
-        updatedAt: serverTimestamp(),
-      });
+    if (!peer) {
+      throw new Error("No Nexus user found with that exact username.");
     }
+    if (peer.uid === myUid) {
+      throw new Error("You cannot send a friend request to yourself.");
+    }
+
+    stage = "identity";
+    await ensureVaultIdentityKeyPair(myUid, vaultKey);
+
+    stage = "check_conversation";
+    const convId = getConversationId(myUid, peer.uid);
+    const convRef = doc(db, "conversations", convId);
+    const existing = await getDoc(convRef);
+    if (existing.exists()) {
+      const status = parseDmStatus(existing.data()?.status);
+      if (status === "blocked") {
+        throw new Error("This conversation is blocked.");
+      }
+      if (status === "declined") {
+        stage = "reopen_conversation";
+        await updateDoc(convRef, {
+          status: "pending",
+          blockedBy: null,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return { conversationId: convId, peer };
+    }
+
+    stage = "create_conversation";
+    await createConversationDoc(myUid, peer.uid, "pending");
+    notifyEvent({
+      id: `req-sent:${convId}:${Date.now()}`,
+      category: "friend_request_sent",
+      title: "Request Sent",
+      body: `Friend request sent to @${peer.username}.`,
+      conversationId: convId,
+      actionTarget: convId,
+      senderUid: myUid,
+      senderUsername: peer.username,
+      sentAtMs: Date.now(),
+      skipOsAlert: true,
+    });
     return { conversationId: convId, peer };
+  } catch (err) {
+    console.error(`[NexusDM] sendFriendRequest failed at stage=${stage}`, err);
+    if (err instanceof Error && /reading 'seconds'/.test(err.message)) {
+      throw new Error(
+        `Sync cache error (${stage}). Restart the app or clear local cache and try again.`
+      );
+    }
+    throw err;
   }
-
-  await getOrCreateConversation(myUid, peer.uid, "pending");
-  return { conversationId: convId, peer };
 }
 
 export async function acceptRequest(myUid: string, conversationId: string): Promise<void> {
@@ -559,6 +601,73 @@ export async function setConversationPinned(
 
 /* ================= Realtime Subscriptions ================= */
 
+interface StoredNotifState {
+  initialized: boolean;
+  lastNotifiedAtByConv: Record<string, number>;
+  knownStatusByConv: Record<
+    string,
+    { status: DmRequestStatus; initiatorUid: string; recipientUid: string }
+  >;
+  notifiedIds: string[];
+}
+
+const NOTIF_STATE_KEY_PREFIX = "nexus_notif_state_v2:";
+const MAX_STORED_NOTIFIED_IDS = 300;
+const MAX_CATCHUP_MESSAGES_PER_CONV = 25;
+
+function readNotifState(myUid: string): StoredNotifState {
+  const empty: StoredNotifState = {
+    initialized: false,
+    lastNotifiedAtByConv: {},
+    knownStatusByConv: {},
+    notifiedIds: [],
+  };
+  try {
+    const raw = localStorage.getItem(`${NOTIF_STATE_KEY_PREFIX}${myUid}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<StoredNotifState>;
+    return {
+      initialized: Boolean(parsed.initialized),
+      lastNotifiedAtByConv:
+        parsed.lastNotifiedAtByConv && typeof parsed.lastNotifiedAtByConv === "object"
+          ? parsed.lastNotifiedAtByConv
+          : {},
+      knownStatusByConv:
+        parsed.knownStatusByConv && typeof parsed.knownStatusByConv === "object"
+          ? parsed.knownStatusByConv
+          : {},
+      notifiedIds: Array.isArray(parsed.notifiedIds)
+        ? parsed.notifiedIds.filter((s): s is string => typeof s === "string").slice(-MAX_STORED_NOTIFIED_IDS)
+        : [],
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeNotifState(myUid: string, state: StoredNotifState): void {
+  try {
+    const trimmed: StoredNotifState = {
+      initialized: state.initialized,
+      lastNotifiedAtByConv: state.lastNotifiedAtByConv,
+      knownStatusByConv: state.knownStatusByConv,
+      notifiedIds: state.notifiedIds.slice(-MAX_STORED_NOTIFIED_IDS),
+    };
+    localStorage.setItem(`${NOTIF_STATE_KEY_PREFIX}${myUid}`, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function markNotifiedId(state: StoredNotifState, key: string): boolean {
+  if (state.notifiedIds.includes(key)) return false;
+  state.notifiedIds.push(key);
+  if (state.notifiedIds.length > MAX_STORED_NOTIFIED_IDS) {
+    state.notifiedIds.splice(0, state.notifiedIds.length - MAX_STORED_NOTIFIED_IDS);
+  }
+  return true;
+}
+
 export function subscribeConversations(
   myUid: string,
   vaultKey: CryptoKey,
@@ -578,12 +687,131 @@ export function subscribeConversations(
   const prefsByConv = new Map<string, DmPrefs>();
   const previewCache = new Map<string, { sig: string; text: string | null }>();
   const fingerprintCache = new Map<string, { sig: string; fp: string }>();
-  const lastSeenMsgByConv = new Map<string, string>();
+  const catchupInFlight = new Set<string>();
+  const notifState = readNotifState(myUid);
 
   let latestDocs: Array<{ id: string; data: RawConversationDoc }> = [];
   let isInitialSnapshot = true;
   let disposed = false;
   let recomputeSeq = 0;
+
+  const ensurePeerName = async (uid: string, current: PublicProfile | null): Promise<string> => {
+    if (current?.username) return current.username;
+    const fetched = await getPublicProfile(uid).catch(() => null);
+    if (fetched) {
+      peerProfiles.set(uid, fetched);
+      return fetched.username;
+    }
+    return "nexus_user";
+  };
+
+  const emitMissedMessagesForConv = async (
+    convId: string,
+    peerUid: string,
+    sharedKey: CryptoKey,
+    senderName: string,
+    watermarkMs: number,
+    fallbackMsgId: string,
+    fallbackPreview: string | null,
+    fallbackSentAtMs: number,
+    mutedRemote: boolean
+  ): Promise<void> => {
+    if (catchupInFlight.has(convId)) return;
+    catchupInFlight.add(convId);
+    try {
+      let deliveredAny = false;
+      try {
+        const missedQuery = query(
+          collection(db, "conversations", convId, "messages"),
+          where("clientUpdatedAt", ">", watermarkMs),
+          orderBy("clientUpdatedAt", "asc"),
+          limit(MAX_CATCHUP_MESSAGES_PER_CONV)
+        );
+        const missedSnap = await getDocs(missedQuery);
+        if (!missedSnap.empty) {
+          const decoded: Array<{ id: string; text: string; sentAtMs: number }> = [];
+          for (const mDoc of missedSnap.docs) {
+            const md = mDoc.data();
+            if (md.authorUid === myUid) continue;
+            const sentMs =
+              typeof md.clientUpdatedAt === "number" && md.clientUpdatedAt > 0
+                ? md.clientUpdatedAt
+                : toEpochMs(md.createdAt) ?? fallbackSentAtMs;
+            let text = "New encrypted message";
+            if (isEncryptedEnvelope({ v: md.v, alg: md.alg, iv: md.iv, ct: md.ct })) {
+              try {
+                const payload = await decryptJsonPayload<DecryptedDmPayload>(sharedKey, {
+                  v: md.v,
+                  alg: md.alg,
+                  iv: md.iv,
+                  ct: md.ct,
+                });
+                if (typeof payload.text === "string" && payload.text.trim()) {
+                  text = payload.text;
+                }
+                if (typeof payload.createdAtMs === "number" && payload.createdAtMs > 0) {
+                  decoded.push({ id: mDoc.id, text, sentAtMs: payload.createdAtMs });
+                  continue;
+                }
+              } catch {
+                // Keep generic encrypted text
+              }
+            }
+            decoded.push({ id: mDoc.id, text, sentAtMs: sentMs });
+          }
+
+          decoded.sort((a, b) => a.sentAtMs - b.sentAtMs);
+          for (const item of decoded) {
+            const dedupeKey = `${convId}:${item.id}`;
+            if (!markNotifiedId(notifState, dedupeKey)) continue;
+            notifState.lastNotifiedAtByConv[convId] = Math.max(
+              notifState.lastNotifiedAtByConv[convId] ?? 0,
+              item.sentAtMs
+            );
+            deliveredAny = true;
+            notifyIncomingMessage({
+              conversationId: convId,
+              senderUid: peerUid,
+              senderUsername: senderName,
+              currentUid: myUid,
+              previewText: item.text,
+              sentAtMs: item.sentAtMs,
+              isInitialSnapshot: false,
+              isConversationMutedRemote: mutedRemote,
+              messageId: item.id,
+            });
+          }
+        }
+      } catch {
+        // Fall through to latest-message fallback
+      }
+
+      if (!deliveredAny) {
+        const dedupeKey = `${convId}:${fallbackMsgId}`;
+        if (markNotifiedId(notifState, dedupeKey)) {
+          notifState.lastNotifiedAtByConv[convId] = Math.max(
+            notifState.lastNotifiedAtByConv[convId] ?? 0,
+            fallbackSentAtMs
+          );
+          notifyIncomingMessage({
+            conversationId: convId,
+            senderUid: peerUid,
+            senderUsername: senderName,
+            currentUid: myUid,
+            previewText: fallbackPreview || "New encrypted message",
+            sentAtMs: fallbackSentAtMs,
+            isInitialSnapshot: false,
+            isConversationMutedRemote: mutedRemote,
+            messageId: fallbackMsgId,
+          });
+        }
+      }
+
+      writeNotifState(myUid, notifState);
+    } finally {
+      catchupInFlight.delete(convId);
+    }
+  };
 
   const ensurePeerWatchers = (peerUid: string) => {
     if (!peerProfileUnsubs.has(peerUid)) {
@@ -676,50 +904,63 @@ export function subscribeConversations(
       let previewText: string | null = null;
       let lastMessageEncrypted = false;
       let safetyFingerprint: string | undefined;
+      let resolvedSharedKey: CryptoKey | null = null;
 
       if (peerPubKey) {
         const keySig = `${peerPubKey.x}:${peerPubKey.y}`;
         const cachedFp = fingerprintCache.get(entry.id);
+        const cachedPrev = isEncryptedEnvelope(d.lastMessagePreview)
+          ? previewCache.get(entry.id)
+          : undefined;
+        const prevSig = isEncryptedEnvelope(d.lastMessagePreview)
+          ? `${d.lastMessagePreview.iv}:${d.lastMessagePreview.ct}:${keySig}`
+          : "";
+        const needCrypto =
+          !(cachedFp && cachedFp.sig === keySig) ||
+          (isEncryptedEnvelope(d.lastMessagePreview) && (!cachedPrev || cachedPrev.sig !== prevSig));
+
         if (cachedFp && cachedFp.sig === keySig) {
           safetyFingerprint = cachedFp.fp;
-        } else {
+        }
+        if (isEncryptedEnvelope(d.lastMessagePreview)) {
+          lastMessageEncrypted = true;
+          if (cachedPrev && cachedPrev.sig === prevSig) {
+            previewText = cachedPrev.text;
+          }
+        }
+
+        if (needCrypto) {
           try {
-            const cryptoRes = await resolveConversationCrypto(myUid, vaultKey, entry.id, peerUid, peerPubKey);
+            const cryptoRes = await resolveConversationCrypto(
+              myUid,
+              vaultKey,
+              entry.id,
+              peerUid,
+              peerPubKey
+            );
+            resolvedSharedKey = cryptoRes.sharedKey;
             if (cryptoRes.safetyFingerprint) {
               fingerprintCache.set(entry.id, { sig: keySig, fp: cryptoRes.safetyFingerprint });
               safetyFingerprint = cryptoRes.safetyFingerprint;
             }
-          } catch {
-            // Leave undefined if vault identity isn't ready yet
-          }
-        }
-
-        if (isEncryptedEnvelope(d.lastMessagePreview)) {
-          lastMessageEncrypted = true;
-          const prevSig = `${d.lastMessagePreview.iv}:${d.lastMessagePreview.ct}:${keySig}`;
-          const cachedPrev = previewCache.get(entry.id);
-          if (cachedPrev && cachedPrev.sig === prevSig) {
-            previewText = cachedPrev.text;
-          } else {
-            try {
-              const cryptoRes = await resolveConversationCrypto(
-                myUid,
-                vaultKey,
-                entry.id,
-                peerUid,
-                peerPubKey
-              );
-              if (cryptoRes.sharedKey) {
+            if (
+              isEncryptedEnvelope(d.lastMessagePreview) &&
+              cryptoRes.sharedKey &&
+              (!cachedPrev || cachedPrev.sig !== prevSig)
+            ) {
+              try {
                 const payload = await decryptJsonPayload<DecryptedPreviewPayload>(
                   cryptoRes.sharedKey,
                   d.lastMessagePreview
                 );
                 previewText = typeof payload.text === "string" ? payload.text : null;
                 previewCache.set(entry.id, { sig: prevSig, text: previewText });
+              } catch {
+                previewText = "Encrypted message";
               }
-            } catch {
-              previewText = "Encrypted message";
             }
+          } catch {
+            if (lastMessageEncrypted && !previewText) previewText = "Encrypted message";
           }
         }
       } else if (isEncryptedEnvelope(d.lastMessagePreview)) {
@@ -727,34 +968,164 @@ export function subscribeConversations(
         previewText = "Encrypted message";
       }
 
-      if (allowNotifications && lastMessageId) {
-        const previousId = lastSeenMsgByConv.get(entry.id);
-        lastSeenMsgByConv.set(entry.id, lastMessageId);
-        if (!isInitialSnapshot && previousId !== lastMessageId) {
+      if (allowNotifications) {
+        const initiatorUid = typeof d.initiatorUid === "string" ? d.initiatorUid : "";
+        const recipientUid = typeof d.recipientUid === "string" ? d.recipientUid : "";
+        const prevMeta = notifState.knownStatusByConv[entry.id];
+        const eventTs =
+          lastMessageAt > 0
+            ? lastMessageAt
+            : toEpochMs((d as Record<string, unknown>).updatedAt) ?? Date.now();
+
+        if (!notifState.initialized) {
+          // Very first login on this device: seed watermarks without flooding historical backlog
+          notifState.knownStatusByConv[entry.id] = { status, initiatorUid, recipientUid };
+          if (lastMessageId) {
+            markNotifiedId(notifState, `${entry.id}:${lastMessageId}`);
+          }
+          notifState.lastNotifiedAtByConv[entry.id] = Math.max(
+            notifState.lastNotifiedAtByConv[entry.id] ?? 0,
+            lastMessageAt
+          );
+        } else {
+          // 1. Incoming friend/message request notification
           if (
+            status === "pending" &&
+            recipientUid === myUid &&
+            (!prevMeta || prevMeta.status !== "pending")
+          ) {
+            const reqKey = `req-in:${entry.id}:${eventTs}`;
+            if (markNotifiedId(notifState, reqKey)) {
+              const senderName = await ensurePeerName(peerUid, profile);
+              notifyEvent({
+                id: reqKey,
+                category: "friend_request_received",
+                title: "Friend Request",
+                body: `@${senderName} sent you a friend request`,
+                conversationId: entry.id,
+                actionTarget: "friends:requests",
+                senderUid: peerUid,
+                senderUsername: senderName,
+                sentAtMs: eventTs,
+              });
+            }
+          }
+
+          // 2. Peer accepted your outgoing friend request
+          if (
+            prevMeta &&
+            prevMeta.status === "pending" &&
+            prevMeta.initiatorUid === myUid &&
+            status === "accepted"
+          ) {
+            const accKey = `req-acc:${entry.id}:${eventTs}`;
+            if (markNotifiedId(notifState, accKey)) {
+              const peerName = await ensurePeerName(peerUid, profile);
+              notifyEvent({
+                id: accKey,
+                category: "friend_request_accepted",
+                title: "Request Accepted",
+                body: `@${peerName} accepted your friend request`,
+                conversationId: entry.id,
+                actionTarget: entry.id,
+                senderUid: peerUid,
+                senderUsername: peerName,
+                sentAtMs: eventTs,
+              });
+            }
+          }
+
+          // 3. Peer declined your outgoing friend request
+          if (
+            prevMeta &&
+            prevMeta.status === "pending" &&
+            prevMeta.initiatorUid === myUid &&
+            status === "declined"
+          ) {
+            const decKey = `req-dec:${entry.id}:${eventTs}`;
+            if (markNotifiedId(notifState, decKey)) {
+              const peerName = await ensurePeerName(peerUid, profile);
+              notifyEvent({
+                id: decKey,
+                category: "friend_request_declined",
+                title: "Request Declined",
+                body: `@${peerName} declined your friend request`,
+                conversationId: entry.id,
+                actionTarget: "friends:pending",
+                senderUid: peerUid,
+                senderUsername: peerName,
+                sentAtMs: eventTs,
+                skipOsAlert: true,
+              });
+            }
+          }
+
+          notifState.knownStatusByConv[entry.id] = { status, initiatorUid, recipientUid };
+
+          // 4. Live + Offline catch-up incoming messages (every missed msg with original timestamp!)
+          const prevWatermark = notifState.lastNotifiedAtByConv[entry.id] ?? 0;
+          const isNewMessage =
+            Boolean(lastMessageId) &&
+            (lastMessageAt > prevWatermark || !notifState.notifiedIds.includes(`${entry.id}:${lastMessageId}`));
+
+          if (
+            isNewMessage &&
+            lastMessageId &&
             lastMessageSenderUid &&
             lastMessageSenderUid !== myUid &&
             status !== "blocked" &&
             status !== "declined"
           ) {
-            let senderName = profile?.username || "";
-            if (!senderName) {
-              const fetchedProfile = await getPublicProfile(lastMessageSenderUid).catch(() => null);
-              if (fetchedProfile) {
-                peerProfiles.set(lastMessageSenderUid, fetchedProfile);
-                senderName = fetchedProfile.username;
+            const senderName = await ensurePeerName(lastMessageSenderUid, profile);
+            let sharedKeyForCatchup = resolvedSharedKey;
+            if (!sharedKeyForCatchup && peerPubKey) {
+              try {
+                const res = await resolveConversationCrypto(
+                  myUid,
+                  vaultKey,
+                  entry.id,
+                  peerUid,
+                  peerPubKey
+                );
+                sharedKeyForCatchup = res.sharedKey;
+              } catch {
+                sharedKeyForCatchup = null;
               }
             }
-            notifyIncomingMessage({
-              conversationId: entry.id,
-              senderUid: lastMessageSenderUid,
-              senderUsername: senderName || "nexus_user",
-              currentUid: myUid,
-              previewText: previewText || "New encrypted message",
-              isInitialSnapshot: false,
-              isConversationMutedRemote: prefs.muted,
-              messageId: lastMessageId,
-            });
+
+            if (sharedKeyForCatchup && prevWatermark > 0) {
+              void emitMissedMessagesForConv(
+                entry.id,
+                lastMessageSenderUid,
+                sharedKeyForCatchup,
+                senderName,
+                prevWatermark,
+                lastMessageId,
+                previewText,
+                lastMessageAt > 0 ? lastMessageAt : Date.now(),
+                prefs.muted
+              );
+            } else {
+              const dedupeKey = `${entry.id}:${lastMessageId}`;
+              if (markNotifiedId(notifState, dedupeKey)) {
+                notifState.lastNotifiedAtByConv[entry.id] = Math.max(prevWatermark, lastMessageAt);
+                notifyIncomingMessage({
+                  conversationId: entry.id,
+                  senderUid: lastMessageSenderUid,
+                  senderUsername: senderName,
+                  currentUid: myUid,
+                  previewText: previewText || "New encrypted message",
+                  sentAtMs: lastMessageAt > 0 ? lastMessageAt : Date.now(),
+                  isInitialSnapshot: false,
+                  isConversationMutedRemote: prefs.muted,
+                  messageId: lastMessageId,
+                });
+              }
+            }
+          } else if (lastMessageId && lastMessageSenderUid === myUid) {
+            // Keep watermark current on our own outgoing messages across devices
+            markNotifiedId(notifState, `${entry.id}:${lastMessageId}`);
+            notifState.lastNotifiedAtByConv[entry.id] = Math.max(prevWatermark, lastMessageAt);
           }
         }
       }
@@ -788,6 +1159,11 @@ export function subscribeConversations(
 
     if (disposed || seq !== recomputeSeq) return;
     cleanupRemovedPeers(activePeers);
+
+    if (allowNotifications && !isInitialSnapshot) {
+      notifState.initialized = true;
+      writeNotifState(myUid, notifState);
+    }
 
     summaries.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -824,11 +1200,14 @@ export function subscribeConversations(
         id: docSnap.id,
         data: docSnap.data() as RawConversationDoc,
       }));
-      await emitSummaries(true);
-      // Wait for the first non-cache server snapshot before enabling incoming toasts,
-      // so an empty local cache on fresh login never floods backlog notifications.
-      if (isInitialSnapshot && !snapshot.metadata.fromCache) {
+      const firstServerSync = isInitialSnapshot && !snapshot.metadata.fromCache;
+      if (firstServerSync) {
         isInitialSnapshot = false;
+      }
+      await emitSummaries(true);
+      if (firstServerSync && !notifState.initialized) {
+        notifState.initialized = true;
+        writeNotifState(myUid, notifState);
       }
     },
     (err) => {
@@ -836,8 +1215,25 @@ export function subscribeConversations(
     }
   );
 
+  // Instant reconnect when internet turns back on or app resumes from sleep/background
+  const wakeSync = () => {
+    void enableNetwork(db).catch(() => undefined);
+    void emitSummaries(true);
+  };
+  const handleVisibility = () => {
+    if (document.visibilityState === "visible") {
+      wakeSync();
+    }
+  };
+  window.addEventListener("online", wakeSync);
+  window.addEventListener("nexus-app-resume", wakeSync);
+  document.addEventListener("visibilitychange", handleVisibility);
+
   return () => {
     disposed = true;
+    window.removeEventListener("online", wakeSync);
+    window.removeEventListener("nexus-app-resume", wakeSync);
+    document.removeEventListener("visibilitychange", handleVisibility);
     unsubConvs();
     unsubPrefs();
     for (const unsub of peerProfileUnsubs.values()) unsub();
@@ -1138,11 +1534,12 @@ export async function sendDmMessage(
     );
   }
 
-  // Ensure thread exists and check block/decline state before writing ciphertext.
-  await getOrCreateConversation(myUid, peerUid, "pending");
+  // Single getDoc round trip to check existence & block/decline state before writing ciphertext.
   const convRef = doc(db, "conversations", convId);
   const convSnap = await getDoc(convRef);
-  if (convSnap.exists()) {
+  if (!convSnap.exists()) {
+    await createConversationDoc(myUid, peerUid, "pending");
+  } else {
     const status = parseDmStatus(convSnap.data()?.status);
     if (status === "blocked") {
       throw new Error("Cannot send messages in a blocked conversation.");

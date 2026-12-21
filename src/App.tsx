@@ -204,6 +204,7 @@ export default function App() {
             profile={profile}
             onLogout={handleLogout}
             onAccountDeleted={handleAccountDeleted}
+            onProfileUpdated={(nextProfile) => setProfile(nextProfile)}
           />
         </Suspense>
       ) : (

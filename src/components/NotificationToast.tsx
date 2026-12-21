@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Info, Lock, X } from "lucide-react";
+import { Info, Lock, Send, UserCheck, UserPlus, UserX, X } from "lucide-react";
 import {
   dismissToast as dismissServiceToast,
+  formatNotificationTime,
   openConversation,
   subscribeToasts,
+  type NotificationCategory,
   type ToastNotification,
 } from "../services/notificationService";
 
@@ -16,14 +18,17 @@ export interface UiHintEventDetail {
 interface DisplayToast {
   id: string;
   source: "service" | "hint";
-  conversationId?: string;
+  category: NotificationCategory;
+  actionTarget?: string;
   title: string;
   body: string;
+  sentAtMs?: number;
   encrypted?: boolean;
   kind: "message" | "info" | "warning";
 }
 
-const DEFAULT_AUTO_DISMISS_MS = 4500;
+const DEFAULT_AUTO_DISMISS_MS = 5200;
+const MAX_VISIBLE_TOASTS = 5;
 
 export function emitUiHint(title: string, body: string, kind: "info" | "warning" = "info"): void {
   if (typeof window === "undefined") return;
@@ -32,6 +37,21 @@ export function emitUiHint(title: string, body: string, kind: "info" | "warning"
       detail: { title, body, kind },
     })
   );
+}
+
+function getCategoryLabel(category: NotificationCategory): string | null {
+  switch (category) {
+    case "friend_request_received":
+      return "REQUEST";
+    case "friend_request_sent":
+      return "SENT";
+    case "friend_request_accepted":
+      return "ACCEPTED";
+    case "friend_request_declined":
+      return "DECLINED";
+    default:
+      return null;
+  }
 }
 
 function ToastCard({
@@ -43,7 +63,7 @@ function ToastCard({
   item: DisplayToast;
   autoDismissMs: number;
   onDismiss: (item: DisplayToast) => void;
-  onOpen?: (conversationId: string) => void;
+  onOpen?: (target: string) => void;
 }) {
   const [exiting, setExiting] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -84,8 +104,27 @@ function ToastCard({
     };
   }, []);
 
-  const isClickable = Boolean(item.conversationId && onOpen);
+  const isClickable = Boolean(item.actionTarget && onOpen);
   const initial = (item.title.replace(/^@/, "").trim().charAt(0) || "N").toUpperCase();
+  const catLabel = getCategoryLabel(item.category);
+  const timeLabel = item.sentAtMs ? formatNotificationTime(item.sentAtMs) : "";
+
+  const renderAvatar = () => {
+    switch (item.category) {
+      case "friend_request_received":
+        return <UserPlus size={14} strokeWidth={2.1} />;
+      case "friend_request_accepted":
+        return <UserCheck size={14} strokeWidth={2.1} />;
+      case "friend_request_sent":
+        return <Send size={13} strokeWidth={2.1} />;
+      case "friend_request_declined":
+        return <UserX size={14} strokeWidth={2.1} />;
+      case "system":
+        return <Info size={14} strokeWidth={2.1} />;
+      default:
+        return <span>{initial}</span>;
+    }
+  };
 
   return (
     <div
@@ -99,18 +138,14 @@ function ToastCard({
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
       onClick={() => {
-        if (item.conversationId && onOpen) {
-          onOpen(item.conversationId);
+        if (item.actionTarget && onOpen) {
+          onOpen(item.actionTarget);
           triggerDismiss();
         }
       }}
     >
       <div className="nx-toast-avatar" aria-hidden="true">
-        {item.kind === "info" || item.kind === "warning" ? (
-          <Info size={14} strokeWidth={2.1} />
-        ) : (
-          <span>{initial}</span>
-        )}
+        {renderAvatar()}
       </div>
 
       <div className="nx-toast-body">
@@ -119,6 +154,8 @@ function ToastCard({
           {item.encrypted && (
             <Lock size={10} strokeWidth={2.2} className="nx-toast-lock" aria-hidden="true" />
           )}
+          {catLabel && <span className="nx-toast-cat">{catLabel}</span>}
+          {timeLabel && <span className="nx-toast-time">{timeLabel}</span>}
         </div>
         <span className="nx-toast-preview">{item.body}</span>
       </div>
@@ -171,6 +208,7 @@ export function NotificationToast({
       const hintItem: DisplayToast = {
         id: `hint-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
         source: "hint",
+        category: "system",
         title: detail.title || "Nexus",
         body: detail.body,
         kind: detail.kind || "info",
@@ -185,14 +223,16 @@ export function NotificationToast({
     ...serviceToasts.map((t) => ({
       id: t.id,
       source: "service" as const,
-      conversationId: t.conversationId,
+      category: t.category,
+      actionTarget: t.actionTarget || t.conversationId,
       title: t.title || t.senderUsername,
       body: t.body,
-      encrypted: true,
+      sentAtMs: t.sentAtMs,
+      encrypted: t.category === "message",
       kind: "message" as const,
     })),
     ...hintToasts,
-  ].slice(-3);
+  ].slice(0, MAX_VISIBLE_TOASTS);
 
   if (items.length === 0) return null;
 
@@ -212,7 +252,7 @@ export function NotificationToast({
           item={item}
           autoDismissMs={item.source === "hint" ? 3000 : autoDismissMs}
           onDismiss={handleDismiss}
-          onOpen={(convId) => openConversation(convId)}
+          onOpen={(target) => openConversation(target)}
         />
       ))}
     </div>

@@ -70,8 +70,9 @@ class MainActivity : TauriActivity() {
 
   companion object {
     private const val TAG = "NexusAuth"
-    private const val NOTIFICATION_CHANNEL_ID = "nexus_messages"
-    private const val NOTIFICATION_CHANNEL_NAME = "Messages"
+    private const val CHANNEL_MESSAGES = "nexus_messages"
+    private const val CHANNEL_REQUESTS = "nexus_friend_requests"
+    private const val CHANNEL_SOCIAL = "nexus_social"
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
     private const val DEFAULT_NOTIFICATION_ID = 1000
     private const val ACTION_OPEN_CONVERSATION = "com.spandan.nexus.OPEN_CONVERSATION"
@@ -171,6 +172,14 @@ class MainActivity : TauriActivity() {
 
     // Defer Chrome Custom Tabs service warmup until after first paint so cold start stays zero-overhead.
     webView.postDelayed(customTabsWarmupRunnable, CUSTOM_TABS_WARMUP_DELAY_MS)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    // Wake JS Firestore listeners immediately when returning from background/sleep
+    if (attachedWebView != null) {
+      evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-resume'));")
+    }
   }
 
   override fun onDestroy() {
@@ -305,24 +314,44 @@ class MainActivity : TauriActivity() {
     if (channelEnsured.get()) return
     try {
       val manager = getSystemService(NotificationManager::class.java) ?: return
-      val existing = manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID)
-      if (existing == null) {
-        val channel = NotificationChannel(
-          NOTIFICATION_CHANNEL_ID,
-          NOTIFICATION_CHANNEL_NAME,
-          NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-          description = "Encrypted direct messages and replies"
-          enableVibration(true)
-          enableLights(true)
-          lightColor = Color.WHITE
-          setShowBadge(true)
-        }
-        manager.createNotificationChannel(channel)
+      if (manager.getNotificationChannel(CHANNEL_MESSAGES) == null) {
+        manager.createNotificationChannel(
+          NotificationChannel(CHANNEL_MESSAGES, "Messages", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Encrypted direct messages and replies"
+            enableVibration(true)
+            enableLights(true)
+            lightColor = Color.WHITE
+            setShowBadge(true)
+          }
+        )
+      }
+      if (manager.getNotificationChannel(CHANNEL_REQUESTS) == null) {
+        manager.createNotificationChannel(
+          NotificationChannel(
+            CHANNEL_REQUESTS,
+            "Friend Requests",
+            NotificationManager.IMPORTANCE_HIGH
+          ).apply {
+            description = "Incoming friend and message requests"
+            enableVibration(true)
+            enableLights(true)
+            lightColor = Color.WHITE
+            setShowBadge(true)
+          }
+        )
+      }
+      if (manager.getNotificationChannel(CHANNEL_SOCIAL) == null) {
+        manager.createNotificationChannel(
+          NotificationChannel(CHANNEL_SOCIAL, "Friend Updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "Accepted requests and account notifications"
+            enableVibration(false)
+            setShowBadge(true)
+          }
+        )
       }
       channelEnsured.set(true)
     } catch (e: Exception) {
-      Log.w(TAG, "Failed to create notification channel: ${e.message}")
+      Log.w(TAG, "Failed to create notification channels: ${e.message}")
     }
   }
 
@@ -585,24 +614,62 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun showNotification(title: String, body: String, conversationId: String) {
+      showNotificationEx(title, body, conversationId, "message", System.currentTimeMillis().toDouble())
+    }
+
+    @JavascriptInterface
+    fun showNotificationEx(
+      title: String,
+      body: String,
+      target: String,
+      category: String,
+      timestampMs: Double
+    ) {
       if (!hasNotificationPermissionInternal()) return
       ensureNotificationChannel()
 
       val safeTitle = title.trim().take(MAX_TITLE_LEN).ifEmpty { "Nexus" }
       val safeBody = body.trim().take(MAX_BODY_LEN)
-      val rawConvId = conversationId.trim()
-      val safeConvId = if (conversationIdPattern.matches(rawConvId)) rawConvId else ""
-      val notificationId = if (safeConvId.isNotEmpty()) {
-        (safeConvId.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
-      } else {
-        DEFAULT_NOTIFICATION_ID
+      val rawTarget = target.trim()
+      val safeTarget = if (conversationIdPattern.matches(rawTarget)) rawTarget else ""
+      val normCat = category.trim().lowercase()
+
+      val channelId = when (normCat) {
+        "friend_request_received" -> CHANNEL_REQUESTS
+        "friend_request_accepted", "friend_request_sent", "friend_request_declined", "system" -> CHANNEL_SOCIAL
+        else -> CHANNEL_MESSAGES
       }
+      val notifCategory = when (normCat) {
+        "friend_request_received", "friend_request_accepted", "friend_request_sent", "friend_request_declined" ->
+          NotificationCompat.CATEGORY_SOCIAL
+        "system" -> NotificationCompat.CATEGORY_STATUS
+        else -> NotificationCompat.CATEGORY_MESSAGE
+      }
+      val priority = if (channelId == CHANNEL_SOCIAL) {
+        NotificationCompat.PRIORITY_DEFAULT
+      } else {
+        NotificationCompat.PRIORITY_HIGH
+      }
+      val smallIcon = if (normCat.startsWith("friend_request")) {
+        android.R.drawable.ic_menu_add
+      } else {
+        android.R.drawable.stat_notify_chat
+      }
+      val safeWhen = if (timestampMs.isFinite() && timestampMs > 1_600_000_000_000.0) {
+        timestampMs.toLong()
+      } else {
+        System.currentTimeMillis()
+      }
+
+      // Unique ID per (target, category, timestamp) so offline catch-up delivers every missed item
+      val seed = "$normCat:$safeTarget:$safeWhen:${safeBody.hashCode()}"
+      val notificationId = (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
 
       val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
         action = ACTION_OPEN_CONVERSATION
         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        if (safeConvId.isNotEmpty()) {
-          putExtra(EXTRA_CONVERSATION_ID, safeConvId)
+        if (safeTarget.isNotEmpty()) {
+          putExtra(EXTRA_CONVERSATION_ID, safeTarget)
         }
       }
 
@@ -613,13 +680,16 @@ class MainActivity : TauriActivity() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       )
 
-      val builder = NotificationCompat.Builder(this@MainActivity, NOTIFICATION_CHANNEL_ID)
-        .setSmallIcon(android.R.drawable.stat_notify_chat)
+      val builder = NotificationCompat.Builder(this@MainActivity, channelId)
+        .setSmallIcon(smallIcon)
         .setContentTitle(safeTitle)
         .setContentText(safeBody)
         .setColor(NOTIFICATION_ACCENT_COLOR)
-        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(notifCategory)
+        .setPriority(priority)
+        .setWhen(safeWhen)
+        .setShowWhen(true)
+        .setGroup("nexus_${normCat}_${safeTarget.ifEmpty { "general" }}")
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
@@ -628,14 +698,12 @@ class MainActivity : TauriActivity() {
         builder.setStyle(NotificationCompat.BigTextStyle().bigText(safeBody))
       }
 
-      val notification = builder.build()
-
       try {
-        NotificationManagerCompat.from(this@MainActivity).notify(notificationId, notification)
+        NotificationManagerCompat.from(this@MainActivity).notify(notificationId, builder.build())
       } catch (e: SecurityException) {
-        Log.w(TAG, "showNotification denied: ${e.message}")
+        Log.w(TAG, "showNotificationEx denied: ${e.message}")
       } catch (e: Exception) {
-        Log.w(TAG, "showNotification failed: ${e.message}")
+        Log.w(TAG, "showNotificationEx failed: ${e.message}")
       }
     }
 

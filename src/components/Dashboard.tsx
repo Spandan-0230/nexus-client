@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  AtSign,
   Bell,
   BellOff,
   Check,
@@ -32,6 +33,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { AccountSettingsModal, type AccountSettingsTab } from "./AccountSettingsModal";
 import { DeleteAccountModal } from "./DeleteAccountModal";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
 import { emitUiHint } from "./NotificationToast";
@@ -78,9 +80,11 @@ import {
 } from "../services/dmService";
 import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
 import {
+  getNotificationPermissionState,
   getNotificationPreferences,
   hasNotificationPermission,
   requestNotificationPermission,
+  showTestSystemNotification,
   subscribeNotificationPreferences,
   toggleMuteConversation,
   updateNotificationPreferences,
@@ -91,6 +95,7 @@ interface DashboardProps {
   profile: NexusUserProfile;
   onLogout: () => Promise<void>;
   onAccountDeleted: (message: string) => Promise<void>;
+  onProfileUpdated: (nextProfile: NexusUserProfile) => void;
 }
 
 type FriendsTab = "online" | "all" | "pending" | "requests" | "add";
@@ -163,7 +168,12 @@ function consumeAndroidPendingConversation(): string {
   }
 }
 
-export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProps) {
+export function Dashboard({
+  profile,
+  onLogout,
+  onAccountDeleted,
+  onProfileUpdated,
+}: DashboardProps) {
   const [navHistory, setNavHistory] = useState<NavEntry[]>([{ view: "friends", tab: "online" }]);
   const [historyIndex, setHistoryIndex] = useState(0);
   const currentNav = navHistory[historyIndex] ?? { view: "friends", tab: "online" };
@@ -190,8 +200,11 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const [notifPermissionGranted, setNotifPermissionGranted] = useState<boolean>(() =>
     hasNotificationPermission()
   );
+  const [notifPermBusy, setNotifPermBusy] = useState(false);
+  const [notifPermHint, setNotifPermHint] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [accountSettingsTab, setAccountSettingsTab] = useState<AccountSettingsTab | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
 
@@ -422,6 +435,12 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       if (!convId) return;
       if (convId === "me") {
         navigate({ view: "me", tab: friendsTab });
+      } else if (convId === "friends:requests") {
+        navigate({ view: "friends", tab: "requests" });
+      } else if (convId === "friends:pending") {
+        navigate({ view: "friends", tab: "pending" });
+      } else if (convId === "friends:all") {
+        navigate({ view: "friends", tab: "all" });
       } else {
         setPendingConvJump(convId);
         navigate({ view: "dm", tab: friendsTab, conversationId: convId });
@@ -881,9 +900,45 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   };
 
   const handleToggleNativePerm = () => {
-    void requestNotificationPermission().then((status) => {
-      setNotifPermissionGranted(status === "granted");
-    });
+    if (notifPermBusy) return;
+    setNotifPermBusy(true);
+    setNotifPermHint(null);
+    void requestNotificationPermission()
+      .then((status) => {
+        if (status === "granted") {
+          setNotifPermissionGranted(true);
+          setNotifPermHint(null);
+          showTestSystemNotification();
+          emitUiHint("System alerts enabled", "Nexus can now notify you when minimized.");
+        } else if (status === "denied") {
+          setNotifPermissionGranted(false);
+          setNotifPermHint(
+            "Blocked by OS/WebView settings. In-app toasts & chimes remain active."
+          );
+          emitUiHint(
+            "Notifications blocked",
+            "Enable notifications for Nexus in Windows/Android settings.",
+            "warning"
+          );
+        } else if (status === "unsupported") {
+          setNotifPermissionGranted(false);
+          setNotifPermHint("System alerts unavailable here — in-app toasts stay active.");
+          emitUiHint("In-app alerts active", "This desktop runtime uses in-app toasts instead.");
+        } else {
+          setNotifPermissionGranted(getNotificationPermissionState() === "granted");
+          setNotifPermHint(
+            "Permission prompt dismissed or unavailable. In-app toasts stay active."
+          );
+          emitUiHint(
+            "Permission not granted",
+            "Allow notifications in Windows/system settings if you want OS banners.",
+            "warning"
+          );
+        }
+      })
+      .finally(() => {
+        setNotifPermBusy(false);
+      });
   };
 
   const topTitle =
@@ -1279,6 +1334,34 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                     className="dash-popover-btn dash-popover-btn--left"
                     onClick={() => {
                       setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setAccountSettingsTab("username");
+                    }}
+                  >
+                    <AtSign size={14} strokeWidth={2} />
+                    <span>Change Username</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setAccountSettingsTab("password");
+                    }}
+                  >
+                    <ShieldCheck size={14} strokeWidth={2} />
+                    <span>Password &amp; Reset</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
                       setFreshRecoveryKey(null);
                       setRecoveryModalOpen(true);
                     }}
@@ -1308,6 +1391,48 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                           }
                         />
                         <span className={`dash-toggle-track ${notifPrefs.enabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      <label className="dash-pref-toggle">
+                        <span>Messages</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.messagesEnabled}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ messagesEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.messagesEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      <label className="dash-pref-toggle">
+                        <span>Friend requests</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.friendRequestsEnabled}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ friendRequestsEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.friendRequestsEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      <label className="dash-pref-toggle">
+                        <span>Request updates</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.requestUpdatesEnabled}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ requestUpdatesEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.requestUpdatesEnabled ? "is-on" : ""}`}>
                           <span className="dash-toggle-thumb" />
                         </span>
                       </label>
@@ -1349,13 +1474,23 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                           <span>System alerts enabled</span>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          className="dash-pref-perm-btn"
-                          onClick={handleToggleNativePerm}
-                        >
-                          Enable system notifications
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="dash-pref-perm-btn"
+                            disabled={notifPermBusy}
+                            onClick={handleToggleNativePerm}
+                          >
+                            {notifPermBusy
+                              ? "Requesting permission..."
+                              : "Enable system notifications"}
+                          </button>
+                          {notifPermHint && (
+                            <p className="dash-pref-hint" role="status">
+                              {notifPermHint}
+                            </p>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -1989,6 +2124,17 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
           onClose={() => {
             setRecoveryModalOpen(false);
             setFreshRecoveryKey(null);
+          }}
+        />
+      )}
+
+      {accountSettingsTab && (
+        <AccountSettingsModal
+          profile={profile}
+          initialTab={accountSettingsTab}
+          onClose={() => setAccountSettingsTab(null)}
+          onProfileUpdated={(nextProfile) => {
+            onProfileUpdated(nextProfile);
           }}
         />
       )}

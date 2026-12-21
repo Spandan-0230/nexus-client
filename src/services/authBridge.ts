@@ -8,12 +8,14 @@ import {
   GoogleAuthProvider,
   linkWithCredential,
   onAuthStateChanged,
+  reauthenticateWithCredential,
   sendPasswordResetEmail,
   setPersistence,
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   updateProfile,
   type AuthCredential,
   type User,
@@ -1568,6 +1570,146 @@ export async function sendPasswordReset(emailInput: string): Promise<string> {
       handleCodeInApp: false,
     });
     return `Password reset email sent to ${email}.`;
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export function currentUserHasPassword(): boolean {
+  const user = auth.currentUser;
+  if (!user) return false;
+  return user.providerData.some((p) => p.providerId === "password");
+}
+
+async function reauthenticateCurrentUser(password: string): Promise<User> {
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error("You must be signed in to verify your password.");
+  }
+  if (!currentUserHasPassword()) {
+    throw new Error(
+      "No password is set on this account yet. Use 'Send Password Reset Email' to create one first."
+    );
+  }
+  if (!password) {
+    throw new Error("Enter your current password to continue.");
+  }
+  try {
+    const cred = EmailAuthProvider.credential(user.email, password);
+    await reauthenticateWithCredential(user, cred);
+    return user;
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    if (
+      code === "auth/wrong-password" ||
+      code === "auth/invalid-credential" ||
+      code === "auth/invalid-login-credentials"
+    ) {
+      throw new Error("Incorrect current password.");
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function changeUsernameWithPassword(
+  newUsernameRaw: string,
+  currentPassword: string
+): Promise<NexusUserProfile> {
+  const newUsername = newUsernameRaw.trim();
+  const formatErr = validateUsernameFormat(newUsername);
+  if (formatErr) throw new Error(formatErr);
+  const newLower = newUsername.toLowerCase();
+
+  const user = await reauthenticateCurrentUser(currentPassword);
+
+  const updatedProfile = await runTransaction(db, async (tx) => {
+    const userRef = doc(db, "users", user.uid);
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists()) {
+      throw new Error("Account profile could not be loaded.");
+    }
+    const existing = userSnap.data();
+    const oldUsername = String(existing.username ?? "");
+    const oldLower = String(existing.usernameLower ?? oldUsername.toLowerCase());
+
+    if (oldUsername === newUsername) {
+      throw new Error("That is already your current username.");
+    }
+
+    const newUnameRef = doc(db, "usernames", newLower);
+    const newUnameSnap = await tx.get(newUnameRef);
+    if (newUnameSnap.exists() && newUnameSnap.data()?.uid !== user.uid) {
+      throw new Error(`@${newUsername} is already taken. Try another username.`);
+    }
+
+    const pubRef = doc(db, PUBLIC_PROFILES_COLLECTION, user.uid);
+    const pubSnap = await tx.get(pubRef);
+    const existingPubKey = pubSnap.exists() ? pubSnap.data()?.identityPubKey : undefined;
+
+    if (!newUnameSnap.exists()) {
+      tx.set(newUnameRef, {
+        uid: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const nextProviders = Array.isArray(existing.providers)
+      ? existing.providers.map(String)
+      : getLinkedProviders(user);
+
+    tx.update(userRef, {
+      username: newUsername,
+      usernameLower: newLower,
+      providers: nextProviders.length ? nextProviders : ["password"],
+      updatedAt: serverTimestamp(),
+    });
+
+    const nextPublic: Record<string, unknown> = {
+      uid: user.uid,
+      username: newUsername,
+      usernameLower: newLower,
+      updatedAt: serverTimestamp(),
+    };
+    if (existingPubKey && typeof existingPubKey === "object") {
+      nextPublic.identityPubKey = existingPubKey;
+    }
+    tx.set(pubRef, nextPublic, { merge: true });
+
+    if (oldLower && oldLower !== newLower) {
+      tx.delete(doc(db, "usernames", oldLower));
+    }
+
+    return {
+      uid: user.uid,
+      email: String(existing.email ?? user.email ?? ""),
+      username: newUsername,
+      usernameLower: newLower,
+      providers: nextProviders.length ? nextProviders : ["password"],
+      setupComplete: Boolean(existing.setupComplete),
+    } satisfies NexusUserProfile;
+  });
+
+  // Update Auth displayName & local cache cleanly
+  await updateProfile(user, { displayName: newUsername }).catch(() => undefined);
+  lastSyncedPublicProfileKey = `${user.uid}:${newUsername}:${newLower}`;
+  writeCachedProfile(updatedProfile);
+  return updatedProfile;
+}
+
+export async function changePasswordWithCurrent(
+  currentPassword: string,
+  newPassword: string
+): Promise<string> {
+  const pwErr = validatePasswordStrength(newPassword);
+  if (pwErr) throw new Error(pwErr);
+  if (currentPassword === newPassword) {
+    throw new Error("New password must be different from your current password.");
+  }
+
+  const user = await reauthenticateCurrentUser(currentPassword);
+  try {
+    await updatePassword(user, newPassword);
+    return "Password updated successfully.";
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
