@@ -193,6 +193,24 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
     }
 }
 
+fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -325,8 +343,10 @@ async fn start_oauth_browser_auth(
             .map_err(|e| format!("Failed to read callback port: {e}"))?
             .port();
 
+        let encoded_provider = percent_encode(&provider_name);
+        let encoded_api_key = percent_encode(&api_key);
         let live_url = format!(
-            "https://{auth_domain}/google-auth.html?provider={provider_name}&port={port}&apiKey={api_key}"
+            "https://{auth_domain}/google-auth.html?provider={encoded_provider}&port={port}&apiKey={encoded_api_key}"
         );
         open_system_browser(&app_handle, &live_url, prefer_custom_tab)?;
 
@@ -484,8 +504,18 @@ fn configure_desktop_webview(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init());
+    let builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+
+    let builder = builder.plugin(tauri_plugin_opener::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
