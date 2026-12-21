@@ -46,6 +46,8 @@ import androidx.credentials.exceptions.NoCredentialException
 import androidx.lifecycle.lifecycleScope
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.messaging.FirebaseMessaging
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -80,6 +82,18 @@ class MainActivity : TauriActivity() {
     private const val CUSTOM_TABS_WARMUP_DELAY_MS = 1200L
     private const val MAX_TITLE_LEN = 120
     private const val MAX_BODY_LEN = 500
+
+    @Volatile private var activeInstanceRef: WeakReference<MainActivity>? = null
+    @Volatile private var isActivityForeground: Boolean = false
+    @Volatile private var activeOpenConversationId: String? = null
+
+    fun isForegroundOnConversation(conversationId: String): Boolean {
+      return isActivityForeground && activeOpenConversationId == conversationId
+    }
+
+    fun emitFcmTokenIfActive(token: String) {
+      activeInstanceRef?.get()?.dispatchFcmToken(token)
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -167,6 +181,7 @@ class MainActivity : TauriActivity() {
       }
       if (!isFinishing && !isDestroyed) {
         ensureNotificationChannel()
+        fetchAndCacheFcmToken()
       }
     }
 
@@ -176,13 +191,24 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    activeInstanceRef = WeakReference(this)
+    isActivityForeground = true
     // Wake JS Firestore listeners immediately when returning from background/sleep
     if (attachedWebView != null) {
       evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-resume'));")
     }
   }
 
+  override fun onPause() {
+    isActivityForeground = false
+    super.onPause()
+  }
+
   override fun onDestroy() {
+    isActivityForeground = false
+    if (activeInstanceRef?.get() === this) {
+      activeInstanceRef = null
+    }
     attachedWebView?.removeCallbacks(customTabsWarmupRunnable)
     attachedWebView = null
     if (isCustomTabsBound) {
@@ -304,6 +330,33 @@ class MainActivity : TauriActivity() {
     val js =
       "window.dispatchEvent(new CustomEvent('nexus-notification-permission', { detail: { granted: $granted } }));"
     evaluateJs(js)
+  }
+
+  private fun dispatchFcmToken(token: String) {
+    val quoted = JSONObject.quote(token)
+    val js =
+      "window.__nexusFcmToken = $quoted;" +
+        "window.dispatchEvent(new CustomEvent('nexus-fcm-token', { detail: { token: $quoted } }));"
+    evaluateJs(js)
+  }
+
+  private fun fetchAndCacheFcmToken() {
+    try {
+      FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+        if (!task.isSuccessful) {
+          Log.w(TAG, "FCM token fetch failed: ${task.exception?.message}")
+          return@addOnCompleteListener
+        }
+        val token = task.result?.trim() ?: return@addOnCompleteListener
+        if (token.isNotEmpty()) {
+          NexusMessagingService.saveToken(applicationContext, token)
+          Log.i(TAG, "FCM token ready (len=${token.length})")
+          dispatchFcmToken(token)
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "FCM token request skipped: ${e.message}")
+    }
   }
 
   private fun ensureNotificationChannel() {
@@ -712,6 +765,52 @@ class MainActivity : TauriActivity() {
       val convId = pendingConversationId ?: return ""
       pendingConversationId = null
       return convId
+    }
+
+    @JavascriptInterface
+    fun getFcmToken(): String {
+      val cached = NexusMessagingService.getCachedToken(applicationContext)
+      if (cached.isEmpty()) {
+        fetchAndCacheFcmToken()
+      }
+      return cached
+    }
+
+    @JavascriptInterface
+    fun refreshFcmToken() {
+      fetchAndCacheFcmToken()
+    }
+
+    @JavascriptInterface
+    fun clearFcmToken() {
+      NexusMessagingService.clearToken(applicationContext)
+      try {
+        FirebaseMessaging.getInstance().deleteToken()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
+    }
+
+    @JavascriptInterface
+    fun setActiveConversation(conversationId: String) {
+      val raw = conversationId.trim()
+      activeOpenConversationId = if (raw.isNotEmpty() && conversationIdPattern.matches(raw)) raw else null
+    }
+
+    @JavascriptInterface
+    fun syncNotificationPrefs(prefsJson: String) {
+      val trimmed = prefsJson.trim()
+      if (trimmed.length > 16_384) return
+      try {
+        // Validate JSON before persisting
+        JSONObject(trimmed)
+        getSharedPreferences(NexusMessagingService.PREFS_NOTIF, Context.MODE_PRIVATE)
+          .edit()
+          .putString(NexusMessagingService.KEY_NOTIF_JSON, trimmed)
+          .apply()
+      } catch (_: Exception) {
+        // Ignore malformed prefs JSON
+      }
     }
 
     @JavascriptInterface

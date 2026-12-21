@@ -7,9 +7,11 @@ All Android-specific files live in this folder so **Desktop** and **Android** co
 ```text
 android/
   config/
-    AndroidManifest.xml   # Permissions & OAuth return deep link (nexus://auth)
-    MainActivity.kt       # Edge-to-edge OLED bars, display cutout, IME insets
-    themes.xml            # Theme.nexus_client pure black Material 3 theme
+    AndroidManifest.xml       # Permissions, OAuth deep link (nexus://auth), FCM service
+    MainActivity.kt           # Edge-to-edge OLED bars, Credential Manager, notifications, FCM bridge
+    NexusMessagingService.kt  # Background FCM service for closed-app notification bar alerts
+    google-services.json      # Public Firebase Android client config (synced into gen/android/app)
+    themes.xml                # Theme.nexus_client pure black Material 3 theme
   styles/
     mobile.css            # All <= 820px / Android layout rules (loaded after theme.css)
   scripts/
@@ -94,5 +96,5 @@ node android/scripts/run-device.mjs --build --release
   - **Swipe left** on your own message to Edit (within the **15-minute** window; older messages gently resist and display an `Edit window expired (15m)` hint).
   - **Long-press** (~420ms, cancelled if scrolling/swiping) to open the pure-obsidian bottom action sheet (`48px` tap targets, zero `backdrop-filter` blur lag).
 - **15-Minute Edit Window:** Edits are strictly enforced in both UI and Firestore rules; edited messages show a subtle `(edited)` label next to the timestamp.
-- **Native Notifications & Deep-Linking:** `MainActivity.kt` registers the `nexus_messages` (`IMPORTANCE_HIGH`) notification channel, requests `POST_NOTIFICATIONS` on Android 13+ via `window.NexusAndroidAuth.requestNotificationPermission()`, displays dark-accented private notifications via `showNotification(title, body, conversationId)`, and deep-links straight into the conversation on tap via the `nexus-open-conversation` event (plus `consumePendingConversation()` on cold start). Floating in-app toasts render cleanly below the notch/status-bar safe-area inset and respect mute/preview preferences.
+- **Native Notifications, Background FCM & Deep-Linking:** `NexusMessagingService.kt` receives high-priority **data-only** FCM pushes even when Nexus is closed, swiped away, or the phone is locked (zero plaintext bodies — privacy-safe metadata only). Multi-category channels (`nexus_messages`, `nexus_friend_requests`, `nexus_social`) preserve original send timestamps (`setWhen`), stack alerts cleanly, obey per-category/mute prefs synced via `syncNotificationPrefs`, and deep-link straight into the conversation or Friends tab on tap (`nexus-open-conversation` + `consumePendingConversation()`). Device tokens register in owner-only `users/{uid}/devices/{deviceId}` and are removed on logout.
 - **Haptics:** `window.NexusAndroidAuth.hapticTick("light" | "medium" | "selection")` uses `VibrationEffect.createPredefined` on Android 13+ (with `View.performHapticFeedback` fallback) so swipe thresholds and long-press actions feel crisp and native.

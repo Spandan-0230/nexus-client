@@ -29,6 +29,7 @@ const STATUS_RATE_MAX_REQUESTS = 40;
 const RECOVER_LINK_RATE_MAX_REQUESTS = 15;
 const VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS = 5;
 const LOOKUP_RATE_MAX_REQUESTS = 60;
+const PUSH_RATE_MAX_REQUESTS = 120;
 
 const OTP_COLLECTION = "email_otps";
 const PENDING_DELETIONS_COLLECTION = "pending_deletions";
@@ -1292,6 +1293,171 @@ app.get("/api/users/lookup", async (req, res) => {
   } catch (err) {
     logServerError("users/lookup", err);
     res.status(500).json({ error: "Could not look up user right now." });
+  }
+});
+
+/* ================= Closed-App FCM Push Notifications ================= */
+
+const ALLOWED_PUSH_CATEGORIES = new Set([
+  "message",
+  "friend_request_received",
+  "friend_request_accepted",
+  "friend_request_declined",
+]);
+
+app.post("/api/push/notify", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("push-ip", clientIp, PUSH_RATE_MAX_REQUESTS)) {
+    res.status(429).json({ error: "Too many notification requests." });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  if (isRateLimited("push-uid", decoded.uid, PUSH_RATE_MAX_REQUESTS)) {
+    res.status(429).json({ error: "Too many notification requests." });
+    return;
+  }
+
+  const recipientUid = typeof req.body?.recipientUid === "string" ? req.body.recipientUid.trim() : "";
+  const category = typeof req.body?.category === "string" ? req.body.category.trim().toLowerCase() : "";
+  const conversationId =
+    typeof req.body?.conversationId === "string" ? req.body.conversationId.trim() : "";
+  const messageId =
+    typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
+  const rawSentAtMs = Number(req.body?.sentAtMs);
+  const sentAtMs =
+    Number.isFinite(rawSentAtMs) && rawSentAtMs > 1_600_000_000_000 ? Math.floor(rawSentAtMs) : Date.now();
+
+  if (!UID_REGEX.test(recipientUid) || recipientUid === decoded.uid) {
+    res.status(400).json({ error: "Invalid recipient." });
+    return;
+  }
+  if (!ALLOWED_PUSH_CATEGORIES.has(category)) {
+    res.status(400).json({ error: "Unsupported notification category." });
+    return;
+  }
+  if (!conversationId || conversationId.length > 260) {
+    res.status(400).json({ error: "Invalid conversation ID." });
+    return;
+  }
+
+  const db = admin.firestore();
+  try {
+    const convSnap = await db.collection(CONVERSATIONS_COLLECTION).doc(conversationId).get();
+    if (!convSnap.exists) {
+      res.status(404).json({ error: "Conversation not found." });
+      return;
+    }
+    const convData = convSnap.data() ?? {};
+    const participants = Array.isArray(convData.participants)
+      ? convData.participants.map(String)
+      : [];
+    if (!participants.includes(decoded.uid) || !participants.includes(recipientUid)) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    if (convData.status === "blocked") {
+      res.json({ ok: true, sent: 0, skipped: "blocked" });
+      return;
+    }
+
+    const [senderPubSnap, prefsSnap, devicesSnap] = await Promise.all([
+      db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get(),
+      db.collection("users").doc(recipientUid).collection("dm_prefs").doc(conversationId).get(),
+      db.collection("users").doc(recipientUid).collection("devices").get(),
+    ]);
+
+    if (category === "message" && prefsSnap.exists && Boolean(prefsSnap.data()?.muted)) {
+      res.json({ ok: true, sent: 0, skipped: "muted" });
+      return;
+    }
+
+    if (devicesSnap.empty) {
+      res.json({ ok: true, sent: 0 });
+      return;
+    }
+
+    const tokens: string[] = [];
+    const tokenDocRefs: admin.firestore.DocumentReference[] = [];
+    for (const d of devicesSnap.docs) {
+      const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
+      if (token.length >= 20 && token.length <= 4096) {
+        tokens.push(token);
+        tokenDocRefs.push(d.ref);
+      }
+    }
+    if (tokens.length === 0) {
+      res.json({ ok: true, sent: 0 });
+      return;
+    }
+
+    const rawUsername = String(senderPubSnap.data()?.username || "nexus_user")
+      .replace(/[^a-zA-Z0-9_]/g, "")
+      .slice(0, 20);
+    const senderName = rawUsername || "nexus_user";
+
+    // Zero-knowledge privacy: NEVER send plaintext message bodies through FCM!
+    let title = `@${senderName}`;
+    let body = "New encrypted message";
+    let target = conversationId;
+
+    if (category === "friend_request_received") {
+      title = "Friend Request";
+      body = `@${senderName} sent you a friend request`;
+      target = "friends:requests";
+    } else if (category === "friend_request_accepted") {
+      title = "Request Accepted";
+      body = `@${senderName} accepted your friend request`;
+      target = conversationId;
+    } else if (category === "friend_request_declined") {
+      title = "Request Declined";
+      body = `@${senderName} declined your friend request`;
+      target = "friends:pending";
+    }
+
+    const response = await admin.messaging().sendEachForMulticast({
+      tokens,
+      data: {
+        category,
+        title,
+        body,
+        target,
+        conversationId,
+        messageId,
+        sentAtMs: String(sentAtMs),
+      },
+      android: {
+        priority: "high",
+        ttl: 7 * 24 * 60 * 60 * 1000,
+      },
+    });
+
+    // Prune stale/unregistered FCM tokens automatically
+    const pruneOps: Array<Promise<unknown>> = [];
+    response.responses.forEach((resp, idx) => {
+      if (!resp.success) {
+        const code = resp.error?.code || "";
+        if (
+          code === "messaging/registration-token-not-registered" ||
+          code === "messaging/invalid-registration-token"
+        ) {
+          pruneOps.push(tokenDocRefs[idx].delete().catch(() => undefined));
+        }
+      }
+    });
+    if (pruneOps.length > 0) {
+      await Promise.allSettled(pruneOps);
+    }
+
+    res.json({ ok: true, sent: response.successCount, failed: response.failureCount });
+  } catch (err) {
+    logServerError("push/notify", err);
+    res.status(500).json({ error: "Could not dispatch push notification." });
   }
 });
 

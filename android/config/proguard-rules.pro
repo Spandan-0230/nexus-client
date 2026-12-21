@@ -1,9 +1,11 @@
-# Preserve JS bridge, Credential Manager, Custom Tabs, and NotificationCompat classes under R8 / ProGuard
+# Preserve JS bridge, Credential Manager, Custom Tabs, NotificationCompat, and FCM classes under R8 / ProGuard
 -keepattributes JavascriptInterface
 -keepattributes *Annotation*
 -keepclassmembers class com.spandan.nexus.MainActivity$NexusAuthBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+-keep class com.spandan.nexus.NexusMessagingService { *; }
+-keep class com.google.firebase.messaging.** { *; }
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 -keep class androidx.browser.customtabs.** { *; }

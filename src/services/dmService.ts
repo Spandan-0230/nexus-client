@@ -54,6 +54,7 @@ import {
   type IdentityPublicKeyJwk,
 } from "./e2ee";
 import { notifyEvent, notifyIncomingMessage } from "./notificationService";
+import { triggerRemotePush } from "./pushService";
 
 const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
@@ -492,8 +493,9 @@ export async function sendFriendRequest(
 
     stage = "create_conversation";
     await createConversationDoc(myUid, peer.uid, "pending");
+    const reqTs = Date.now();
     notifyEvent({
-      id: `req-sent:${convId}:${Date.now()}`,
+      id: `req-sent:${convId}:${reqTs}`,
       category: "friend_request_sent",
       title: "Request Sent",
       body: `Friend request sent to @${peer.username}.`,
@@ -501,8 +503,14 @@ export async function sendFriendRequest(
       actionTarget: convId,
       senderUid: myUid,
       senderUsername: peer.username,
-      sentAtMs: Date.now(),
+      sentAtMs: reqTs,
       skipOsAlert: true,
+    });
+    triggerRemotePush({
+      recipientUid: peer.uid,
+      category: "friend_request_received",
+      conversationId: convId,
+      sentAtMs: reqTs,
     });
     return { conversationId: convId, peer };
   } catch (err) {
@@ -523,6 +531,15 @@ export async function acceptRequest(myUid: string, conversationId: string): Prom
     blockedBy: null,
     updatedAt: serverTimestamp(),
   });
+  const peerUid = getPeerUidFromParticipants(myUid, conversationId.split("_"));
+  if (peerUid) {
+    triggerRemotePush({
+      recipientUid: peerUid,
+      category: "friend_request_accepted",
+      conversationId,
+      sentAtMs: Date.now(),
+    });
+  }
 }
 
 export async function declineRequest(myUid: string, conversationId: string): Promise<void> {
@@ -531,6 +548,15 @@ export async function declineRequest(myUid: string, conversationId: string): Pro
     status: "declined",
     updatedAt: serverTimestamp(),
   });
+  const peerUid = getPeerUidFromParticipants(myUid, conversationId.split("_"));
+  if (peerUid) {
+    triggerRemotePush({
+      recipientUid: peerUid,
+      category: "friend_request_declined",
+      conversationId,
+      sentAtMs: Date.now(),
+    });
+  }
 }
 
 export async function removeFriend(myUid: string, conversationId: string): Promise<void> {
@@ -1619,6 +1645,15 @@ export async function sendDmMessage(
     updatedAt: serverTimestamp(),
   });
   await batch.commit();
+
+  // Wake recipient's phone/device even if Nexus is closed or locked (privacy-safe metadata only)
+  triggerRemotePush({
+    recipientUid: peerUid,
+    category: "message",
+    conversationId: convId,
+    messageId: msgId,
+    sentAtMs: now,
+  });
 
   return { ...optimisticMsg, deliveryStatus: "synced" };
 }

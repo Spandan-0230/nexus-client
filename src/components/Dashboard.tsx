@@ -90,6 +90,7 @@ import {
   updateNotificationPreferences,
   type NotificationPreferences,
 } from "../services/notificationService";
+import { startPushTokenRegistration } from "../services/pushService";
 
 interface DashboardProps {
   profile: NexusUserProfile;
@@ -289,10 +290,14 @@ export function Dashboard({
     };
   }, []);
 
-  // Presence heartbeat
+  // Presence heartbeat & Android FCM closed-app push registration
   useEffect(() => {
-    const stop = startPresenceHeartbeat(profile.uid);
-    return () => stop();
+    const stopPresence = startPresenceHeartbeat(profile.uid);
+    const stopPush = startPushTokenRegistration(profile.uid);
+    return () => {
+      stopPresence();
+      stopPush();
+    };
   }, [profile.uid]);
 
   useEffect(() => {

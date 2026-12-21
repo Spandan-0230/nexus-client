@@ -386,6 +386,87 @@ fn create_qr_session() -> QrSessionResponse {
     }
 }
 
+/// Shows a real native OS notification bar / Windows Action Center toast on desktop.
+#[tauri::command]
+fn send_desktop_notification(
+    #[allow(unused_variables)] app: AppHandle,
+    #[allow(unused_variables)] title: String,
+    #[allow(unused_variables)] body: String,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let safe_title: String = title.trim().chars().take(120).collect();
+        let safe_body: String = body.trim().chars().take(400).collect();
+        app.notification()
+            .builder()
+            .title(if safe_title.is_empty() {
+                "Nexus".to_string()
+            } else {
+                safe_title
+            })
+            .body(safe_body)
+            .show()
+            .map_err(|e| format!("Notification failed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn setup_desktop_tray(app: &tauri::App) {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let Ok(show_item) = MenuItem::with_id(app, "show", "Open Nexus", true, None::<&str>) else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "quit", "Quit Nexus", true, None::<&str>) else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id("nexus-tray")
+        .menu(&menu)
+        .tooltip("Nexus")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _ = builder.build(app);
+}
+
 #[cfg(target_os = "windows")]
 fn configure_desktop_webview(app: &tauri::App) {
     if let Some(window) = app.get_webview_window("main") {
@@ -403,20 +484,38 @@ fn configure_desktop_webview(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| {
+            // Hide to system tray on close so live notifications keep firing in the background
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
+            }
+        });
+
+    builder
         .manage(OAuthSessionState {
             session_seq: Arc::new(AtomicU64::new(0)),
         })
         .setup(|_app| {
             #[cfg(target_os = "windows")]
             configure_desktop_webview(_app);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            setup_desktop_tray(_app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_oauth_browser_auth,
             cancel_oauth_browser_auth,
-            create_qr_session
+            create_qr_session,
+            send_desktop_notification
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexus client");

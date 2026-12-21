@@ -104,6 +104,13 @@ service cloud.firestore {
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
     //
+    // Subcollection: users/{uid}/devices
+    // Document ID: {deviceId} (1..128 chars, not '.' or '..')
+    // Fields:
+    //   - token: string (required, 20..4096 chars)
+    //   - platform: string (required, 'android' | 'desktop' | 'web')
+    //   - updatedAt: timestamp (required)
+    //
     // Collection: usernames
     // Document ID: {usernameLower} (matches ^[a-z0-9_]{3,20}$)
     // Fields:
@@ -821,6 +828,18 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidDevice(data) {
+      let allowedFields = ['token', 'platform', 'updatedAt'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.token is string &&
+             data.token.size() >= 20 &&
+             data.token.size() <= 4096 &&
+             data.platform is string &&
+             data.platform in ['android', 'desktop', 'web'] &&
+             data.updatedAt is timestamp;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -939,6 +958,18 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isOwner(uid);
+    }
+
+    // Owner-only per-device FCM push token registrations (closed-app Android notifications)
+    match /users/{uid}/devices/{deviceId} {
+      allow get, list, delete: if isOwner(uid);
+
+      allow create, update: if isOwner(uid) &&
+                              deviceId.size() >= 1 &&
+                              deviceId.size() <= 128 &&
+                              deviceId != '.' &&
+                              deviceId != '..' &&
+                              isValidDevice(request.resource.data);
     }
 
     // Global username uniqueness reservation index

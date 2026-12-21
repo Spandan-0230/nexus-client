@@ -15,7 +15,26 @@ const GRADLE_NATIVE_AUTH_BLOCK = `    ${GRADLE_MARKER_START}
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
     implementation("androidx.browser:browser:1.8.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("com.google.firebase:firebase-messaging:24.1.0")
     ${GRADLE_MARKER_END}`;
+
+function syncRootGradleGoogleServices() {
+  const rootGradlePath = join(repoRoot, "src-tauri", "gen", "android", "build.gradle.kts");
+  if (!existsSync(rootGradlePath)) return true;
+  let content = readFileSync(rootGradlePath, "utf8");
+  const original = content;
+  if (!content.includes("com.google.gms:google-services")) {
+    content = content.replace(
+      /(classpath\("org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^"]+"\))/,
+      `$1\n        classpath("com.google.gms:google-services:4.4.2")`
+    );
+  }
+  if (content !== original) {
+    writeFileSync(rootGradlePath, content, "utf8");
+    console.log(`Added google-services classpath in ${rootGradlePath}`);
+  }
+  return true;
+}
 
 function syncGradleDependencies() {
   const gradlePath = join(repoRoot, "src-tauri", "gen", "android", "app", "build.gradle.kts");
@@ -68,6 +87,15 @@ function syncGradleDependencies() {
     content = `${content.slice(0, insertAt)}\n${GRADLE_NATIVE_AUTH_BLOCK}${content.slice(insertAt)}`;
   }
 
+  if (!syncRootGradleGoogleServices()) return false;
+
+  if (!content.includes('id("com.google.gms.google-services")')) {
+    content = content.replace(
+      /(id\("com\.android\.application"\))/,
+      `$1\n    id("com.google.gms.google-services")`
+    );
+  }
+
   if (content !== original) {
     writeFileSync(gradlePath, content, "utf8");
     console.log(`Updated native auth & slim debug settings in ${gradlePath}`);
@@ -90,6 +118,14 @@ export function syncAndroidConfig() {
     [
       join(src, "MainActivity.kt"),
       join(gen, "java", "com", "spandan", "nexus", "MainActivity.kt"),
+    ],
+    [
+      join(src, "NexusMessagingService.kt"),
+      join(gen, "java", "com", "spandan", "nexus", "NexusMessagingService.kt"),
+    ],
+    [
+      join(src, "google-services.json"),
+      join(repoRoot, "src-tauri", "gen", "android", "app", "google-services.json"),
     ],
     [join(src, "AndroidManifest.xml"), join(gen, "AndroidManifest.xml")],
     [join(src, "themes.xml"), join(gen, "res", "values", "themes.xml")],

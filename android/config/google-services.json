@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "802314776330",
+    "project_id": "studio-9065238273-1cb46",
+    "storage_bucket": "studio-9065238273-1cb46.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:802314776330:android:db43d4024e779fcd3914f3",
+        "android_client_info": {
+          "package_name": "com.spandan.nexus"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "802314776330-9j0cs8svjc8irnua5h1hjr97r2khtb4g.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.spandan.nexus",
+            "certificate_hash": "7235e277b598091d12efb7f61fe564f123e130e4"
+          }
+        },
+        {
+          "client_id": "802314776330-arqn1pc80e4ocelb6rgv0k75rd4uv3te.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDjRMPdqg2EehZnJyodrRKGkb6ViNg7DTg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "802314776330-arqn1pc80e4ocelb6rgv0k75rd4uv3te.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

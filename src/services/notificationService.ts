@@ -16,6 +16,8 @@
  *   Android notifications (`window.NexusAndroidAuth.showNotificationEx`).
  */
 
+import { invoke } from "@tauri-apps/api/core";
+
 export type NotificationCategory =
   | "message"
   | "friend_request_received"
@@ -86,7 +88,14 @@ interface AndroidNotificationBridge {
   ) => void;
   requestNotificationPermission?: () => void;
   hasNotificationPermission?: () => boolean;
+  setActiveConversation?: (conversationId: string) => void;
+  syncNotificationPrefs?: (prefsJson: string) => void;
 }
+
+const isTauriDesktop = (): boolean =>
+  typeof window !== "undefined" &&
+  "__TAURI_INTERNALS__" in window &&
+  !getAndroidBridge()?.showNotificationEx;
 
 const PREFS_STORAGE_KEY = "nexus_notification_prefs_v1";
 const MAX_VISIBLE_TOASTS = 5;
@@ -167,6 +176,11 @@ function persistPrefs(next: NotificationPreferences): void {
     }
   } catch {
     // ignore storage quota errors
+  }
+  try {
+    getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(next));
+  } catch {
+    // ignore native sync errors
   }
   const snapshot: NotificationPreferences = {
     ...next,
@@ -294,6 +308,11 @@ export function toggleMuteConversation(conversationId: string): boolean {
 
 export function setActiveConversationId(conversationId: string | null): void {
   activeConversationId = conversationId;
+  try {
+    getAndroidBridge()?.setActiveConversation?.(conversationId || "");
+  } catch {
+    // ignore native sync errors
+  }
 }
 
 export function getActiveConversationId(): string | null {
@@ -350,6 +369,10 @@ export function getNotificationPermissionState():
       return "default";
     }
   }
+  // Native Windows/macOS/Linux Tauri desktop app posts directly via OS Notification Center
+  if (isTauriDesktop()) {
+    return "granted";
+  }
   if (typeof window !== "undefined" && "Notification" in window) {
     return Notification.permission;
   }
@@ -375,6 +398,13 @@ export function showTestSystemNotification(): boolean {
     } catch {
       return false;
     }
+  }
+  if (isTauriDesktop()) {
+    void invoke("send_desktop_notification", {
+      title: "Nexus",
+      body: "Windows notification bar alerts are active.",
+    }).catch(() => undefined);
+    return true;
   }
   if (androidBridge?.showNotification) {
     try {
@@ -567,6 +597,12 @@ function dispatchOsNotification(
     } catch {
       // Ignore native notification failures
     }
+  }
+
+  // Native Desktop OS notification bar (Windows Action Center / macOS / Linux)
+  if (isTauriDesktop()) {
+    void invoke("send_desktop_notification", { title, body }).catch(() => undefined);
+    return;
   }
 
   if (
