@@ -14,22 +14,30 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
+import { registerLogoutHook } from "./authBridge";
 import {
   base64ToBytes,
   buildKeyWrap,
   bytesToBase64,
   cacheEncryptedMediaBlob,
+  cacheIdentityKeyPair,
   clearCachedVaultKey,
+  clearSharedKeyCache,
+  clearTrustedDeviceKeys,
   decryptBytes,
+  decryptIdentityBundle,
   decryptJsonPayload,
   deleteCachedMediaBlob,
   deriveRecoveryKek,
   encryptBytes,
   encryptJsonPayload,
+  generateEncryptedIdentityBundle,
   generateMasterKeyBytes,
   generateRecoveryKey,
   importMasterKeyNonExtractable,
   isEncryptedEnvelope,
+  isValidIdentityPublicKeyJwk,
+  loadCachedIdentityKeyPair,
   loadCachedVaultKey,
   loadEncryptedList,
   MAX_MEDIA_FILE_BYTES,
@@ -37,14 +45,13 @@ import {
   PBKDF2_ITERATIONS,
   readCachedMediaBlob,
   saveCachedVaultKey,
-  unlockViaKeyWrap,
   unwrapMasterBytesWithPassphrase,
   unwrapMasterKeyBytes,
   VAULT_CANARY,
-  verifyAndUnlockVault,
   verifyCachedKeyMatchesVault,
   wrapMasterKeyBytes,
   type EncryptedEnvelope,
+  type IdentityPublicKeyJwk,
   type VaultKeyWrap,
   type VaultMeta,
   type VaultRecoveryMeta,
@@ -69,16 +76,90 @@ export interface AttachmentMeta {
   language?: string;
 }
 
+export const EDIT_WINDOW_MS = 15 * 60 * 1000;
+export const MAX_SELF_TEXT_LENGTH = 16_000;
+
+export type MessageDeliveryStatus = "sending" | "synced" | "error";
+
 export interface SelfMessage {
   id: string;
   text: string;
   timestamp: string;
   createdAt?: string;
-  editedAt?: string;
+  createdAtMs?: number;
+  editedAt?: number;
   pinned?: boolean;
   note?: string;
   replyTo?: ReplyRef;
   attachments?: AttachmentMeta[];
+  /** Local-only transient delivery indicator (never stored in ciphertext). */
+  deliveryStatus?: MessageDeliveryStatus;
+}
+
+const VALID_MIN_EPOCH_MS = 1_600_000_000_000;
+const VALID_MAX_EPOCH_MS = 4_000_000_000_000;
+
+export function getMessageCreatedMs(msg: {
+  createdAtMs?: number;
+  createdAt?: string | number;
+  id?: string;
+}): number | null {
+  if (typeof msg.createdAtMs === "number" && Number.isFinite(msg.createdAtMs) && msg.createdAtMs > 0) {
+    return msg.createdAtMs;
+  }
+  if (typeof msg.createdAt === "number" && Number.isFinite(msg.createdAt) && msg.createdAt > 0) {
+    return msg.createdAt;
+  }
+  if (typeof msg.createdAt === "string" && msg.createdAt.trim()) {
+    const parsed = Date.parse(msg.createdAt);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (typeof msg.id === "string") {
+    const prefix = msg.id.split("-")[0];
+    if (prefix && /^\d{13}$/.test(prefix)) {
+      const ts = Number(prefix);
+      if (ts >= VALID_MIN_EPOCH_MS && ts <= VALID_MAX_EPOCH_MS) return ts;
+    }
+  }
+  return null;
+}
+
+export function canEditMessage(
+  msg: { createdAtMs?: number; createdAt?: string | number; id?: string },
+  now: number = Date.now()
+): boolean {
+  const createdMs = getMessageCreatedMs(msg);
+  if (createdMs === null) return false;
+  if (createdMs > now + 60_000) return false;
+  return now - createdMs <= EDIT_WINDOW_MS;
+}
+
+export function getEditRemainingMs(
+  msg: { createdAtMs?: number; createdAt?: string | number; id?: string },
+  now: number = Date.now()
+): number {
+  const createdMs = getMessageCreatedMs(msg);
+  if (createdMs === null) return 0;
+  return Math.max(0, EDIT_WINDOW_MS - (now - createdMs));
+}
+
+function normalizeSelfMessage(
+  raw: Omit<SelfMessage, "editedAt"> & { editedAt?: number | string }
+): SelfMessage {
+  const createdAtMs = getMessageCreatedMs(raw) ?? undefined;
+  let editedAt: number | undefined;
+  if (typeof raw.editedAt === "number" && Number.isFinite(raw.editedAt) && raw.editedAt > 0) {
+    editedAt = raw.editedAt;
+  } else if (typeof raw.editedAt === "string" && raw.editedAt.trim()) {
+    const parsed = Date.parse(raw.editedAt);
+    if (Number.isFinite(parsed) && parsed > 0) editedAt = parsed;
+  }
+  const { deliveryStatus: _ignored, editedAt: _oldEditedAt, ...clean } = raw;
+  return {
+    ...clean,
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(editedAt !== undefined ? { editedAt } : {}),
+  };
 }
 
 export type VaultStatus = "checking" | "needs_setup" | "needs_unlock" | "unlocked" | "error";
@@ -241,6 +322,81 @@ function parseVaultRecovery(raw: Record<string, unknown> | undefined): VaultReco
   return null;
 }
 
+const inFlightIdentity = new Map<
+  string,
+  Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }>
+>();
+let lastActiveVaultUid: string | null = null;
+
+// Automatically wipe trusted-device vault keys, cached ECDH keys, and derived
+// conversation keys whenever authBridge logs out or forces sign-out on deletion.
+registerLogoutHook(async (uid) => {
+  const target = uid || lastActiveVaultUid;
+  lastActiveVaultUid = null;
+  if (target) {
+    await clearTrustedDeviceKeys(target);
+  } else {
+    clearSharedKeyCache();
+  }
+});
+
+function parseVaultIdentityPublicKey(
+  raw: Record<string, unknown> | undefined
+): IdentityPublicKeyJwk | null {
+  if (!raw) return null;
+  return isValidIdentityPublicKeyJwk(raw.publicKey) ? raw.publicKey : null;
+}
+
+/**
+ * Ensures the user's vault-backed ECDH P-256 identity keypair exists in
+ * `users/{uid}/vault/identity` (encrypted under the master vault key) and is cached
+ * locally as a non-extractable CryptoKeyPair.
+ */
+export async function ensureVaultIdentityKeyPair(
+  uid: string,
+  vaultKey: CryptoKey
+): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }> {
+  lastActiveVaultUid = uid;
+  const cached = await loadCachedIdentityKeyPair(uid);
+  if (cached) return cached;
+
+  const existingPromise = inFlightIdentity.get(uid);
+  if (existingPromise) return existingPromise;
+
+  const work = (async () => {
+    const idRef = doc(db, "users", uid, "vault", "identity");
+    const snap = await getDoc(idRef);
+    if (snap.exists()) {
+      const data = snap.data();
+      const envelope = { v: data.v, alg: data.alg, iv: data.iv, ct: data.ct };
+      if (!isEncryptedEnvelope(envelope)) {
+        throw new Error("Encrypted identity keypair metadata is invalid.");
+      }
+      const decrypted = await decryptIdentityBundle(vaultKey, envelope);
+      await cacheIdentityKeyPair(uid, decrypted.pair, decrypted.publicJwk);
+      return decrypted;
+    }
+
+    const bundle = await generateEncryptedIdentityBundle(vaultKey);
+    await setDoc(idRef, {
+      v: bundle.envelope.v,
+      alg: bundle.envelope.alg,
+      iv: bundle.envelope.iv,
+      ct: bundle.envelope.ct,
+      publicKey: bundle.publicJwk,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await cacheIdentityKeyPair(uid, bundle.pair, bundle.publicJwk);
+    return { pair: bundle.pair, publicJwk: bundle.publicJwk };
+  })().finally(() => {
+    inFlightIdentity.delete(uid);
+  });
+
+  inFlightIdentity.set(uid, work);
+  return work;
+}
+
 export async function inspectSyncVault(uid: string): Promise<
   | { status: "needs_setup" }
   | {
@@ -255,14 +411,16 @@ export async function inspectSyncVault(uid: string): Promise<
       keyWrap: VaultKeyWrap | null;
       recovery: VaultRecoveryMeta | null;
       key: CryptoKey;
+      identityPublicKey?: IdentityPublicKeyJwk;
     }
   | { status: "error"; message: string }
 > {
   try {
-    const [metaSnap, wrapSnap, recSnap] = await Promise.all([
+    const [metaSnap, wrapSnap, recSnap, idSnap] = await Promise.all([
       getDoc(doc(db, "users", uid, "vault", "meta")),
       getDoc(doc(db, "users", uid, "vault", "keywrap")),
       getDoc(doc(db, "users", uid, "vault", "recovery")),
+      getDoc(doc(db, "users", uid, "vault", "identity")),
     ]);
 
     if (!metaSnap.exists()) {
@@ -274,12 +432,23 @@ export async function inspectSyncVault(uid: string): Promise<
     }
     const keyWrap = wrapSnap.exists() ? parseVaultKeyWrap(wrapSnap.data()) : null;
     const recovery = recSnap.exists() ? parseVaultRecovery(recSnap.data()) : null;
+    const identityPublicKey = idSnap.exists()
+      ? (parseVaultIdentityPublicKey(idSnap.data()) ?? undefined)
+      : undefined;
 
     const cachedKey = await loadCachedVaultKey(uid);
     if (cachedKey) {
       const ok = await verifyCachedKeyMatchesVault(cachedKey, meta);
       if (ok) {
-        return { status: "unlocked", meta, keyWrap, recovery, key: cachedKey };
+        lastActiveVaultUid = uid;
+        return {
+          status: "unlocked",
+          meta,
+          keyWrap,
+          recovery,
+          key: cachedKey,
+          identityPublicKey,
+        };
       }
       await clearCachedVaultKey(uid);
     }
@@ -301,6 +470,7 @@ export async function setupNewSyncVault(
   recovery: VaultRecoveryMeta;
   key: CryptoKey;
   recoveryKey: string;
+  identityPublicKey: IdentityPublicKeyJwk;
 }> {
   const masterBytes = generateMasterKeyBytes();
   try {
@@ -329,6 +499,7 @@ export async function setupNewSyncVault(
       wrappedKeyCt: wrappedRec.wrappedKeyCt,
       keyId,
     };
+    const identityBundle = await generateEncryptedIdentityBundle(masterKey);
 
     const batch = writeBatch(db);
     batch.set(doc(db, "users", uid, "vault", "meta"), {
@@ -345,10 +516,28 @@ export async function setupNewSyncVault(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    batch.set(doc(db, "users", uid, "vault", "identity"), {
+      v: identityBundle.envelope.v,
+      alg: identityBundle.envelope.alg,
+      iv: identityBundle.envelope.iv,
+      ct: identityBundle.envelope.ct,
+      publicKey: identityBundle.publicJwk,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     await batch.commit();
 
-    await saveCachedVaultKey(uid, masterKey);
-    return { meta, keyWrap, recovery, key: masterKey, recoveryKey };
+    await saveCachedVaultKey(uid, masterKey, masterBytes);
+    await cacheIdentityKeyPair(uid, identityBundle.pair, identityBundle.publicJwk);
+    lastActiveVaultUid = uid;
+    return {
+      meta,
+      keyWrap,
+      recovery,
+      key: masterKey,
+      recoveryKey,
+      identityPublicKey: identityBundle.publicJwk,
+    };
   } finally {
     masterBytes.fill(0);
   }
@@ -360,11 +549,17 @@ export async function unlockExistingSyncVault(
   meta: VaultMeta,
   keyWrap: VaultKeyWrap | null
 ): Promise<CryptoKey> {
-  const key = keyWrap
-    ? await unlockViaKeyWrap(passphrase, keyWrap, meta)
-    : await verifyAndUnlockVault(passphrase, meta);
-  await saveCachedVaultKey(uid, key);
-  return key;
+  const masterBytes = await unwrapMasterBytesWithPassphrase(passphrase, meta, keyWrap);
+  try {
+    const key = await importMasterKeyNonExtractable(masterBytes);
+    await saveCachedVaultKey(uid, key, masterBytes);
+    lastActiveVaultUid = uid;
+    // Warm vault-backed ECDH identity keypair in background without delaying unlock UI.
+    void ensureVaultIdentityKeyPair(uid, key).catch(() => undefined);
+    return key;
+  } finally {
+    masterBytes.fill(0);
+  }
 }
 
 /**
@@ -438,7 +633,9 @@ export async function recoverVaultWithRecoveryKey(
       ...keyWrap,
       updatedAt: serverTimestamp(),
     });
-    await saveCachedVaultKey(uid, masterKey);
+    await saveCachedVaultKey(uid, masterKey, masterBytes);
+    lastActiveVaultUid = uid;
+    void ensureVaultIdentityKeyPair(uid, masterKey).catch(() => undefined);
     return { key: masterKey, keyWrap };
   } catch (err) {
     if (err instanceof Error && err.message.includes("Recovery Key")) throw err;
@@ -503,12 +700,13 @@ export async function purgeAndResetVault(uid: string): Promise<void> {
   }
 
   const vaultBatch = writeBatch(db);
+  vaultBatch.delete(doc(db, "users", uid, "vault", "identity"));
   vaultBatch.delete(doc(db, "users", uid, "vault", "recovery"));
   vaultBatch.delete(doc(db, "users", uid, "vault", "keywrap"));
   vaultBatch.delete(doc(db, "users", uid, "vault", "meta"));
   await vaultBatch.commit();
 
-  await clearCachedVaultKey(uid);
+  await clearTrustedDeviceKeys(uid);
   try {
     localStorage.removeItem(`nexus_self_dm_${uid}`);
   } catch {
@@ -551,14 +749,18 @@ export function subscribeSelfMessages(
 ): Unsubscribe {
   const colRef = collection(db, "users", uid, "self_messages");
   const q = query(colRef, orderBy("createdAt", "asc"));
+  const decryptCache = new Map<string, { sig: string; msg: SelfMessage }>();
 
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     async (snapshot) => {
       const results: SelfMessage[] = [];
       let failures = 0;
+      const liveIds = new Set<string>();
 
       for (const docSnap of snapshot.docs) {
+        liveIds.add(docSnap.id);
         const data = docSnap.data();
         const envelope = {
           v: data.v,
@@ -570,16 +772,33 @@ export function subscribeSelfMessages(
           failures += 1;
           continue;
         }
+        const sig = `${envelope.iv}:${envelope.ct}`;
+        const deliveryStatus: MessageDeliveryStatus = docSnap.metadata.hasPendingWrites
+          ? "sending"
+          : "synced";
+
+        const cached = decryptCache.get(docSnap.id);
+        if (cached && cached.sig === sig) {
+          results.push({ ...cached.msg, deliveryStatus });
+          continue;
+        }
+
         try {
           const decrypted = await decryptJsonPayload<unknown>(vaultKey, envelope);
           if (isSelfMessage(decrypted)) {
-            results.push(decrypted);
+            const normalized = normalizeSelfMessage(decrypted);
+            decryptCache.set(docSnap.id, { sig, msg: normalized });
+            results.push({ ...normalized, deliveryStatus });
           } else {
             failures += 1;
           }
         } catch {
           failures += 1;
         }
+      }
+
+      for (const cachedId of Array.from(decryptCache.keys())) {
+        if (!liveIds.has(cachedId)) decryptCache.delete(cachedId);
       }
 
       onUpdate(results, failures);
@@ -596,7 +815,12 @@ export async function upsertEncryptedSelfMessage(
   message: SelfMessage,
   isCreate: boolean
 ): Promise<void> {
-  const envelope: EncryptedEnvelope = await encryptJsonPayload(vaultKey, message);
+  const { deliveryStatus: _ignored, ...clean } = message;
+  const payload: SelfMessage = {
+    ...clean,
+    createdAtMs: getMessageCreatedMs(clean) ?? Date.now(),
+  };
+  const envelope: EncryptedEnvelope = await encryptJsonPayload(vaultKey, payload);
   const ref = doc(db, "users", uid, "self_messages", message.id);
 
   if (isCreate) {
@@ -619,6 +843,36 @@ export async function upsertEncryptedSelfMessage(
       updatedAt: serverTimestamp(),
     });
   }
+}
+
+/**
+ * Edits an existing self-DM message strictly enforcing the 15-minute edit window
+ * and stamping `editedAt` (epoch ms).
+ */
+export async function editSelfMessage(
+  uid: string,
+  vaultKey: CryptoKey,
+  existing: SelfMessage,
+  newText: string
+): Promise<SelfMessage> {
+  const trimmed = newText.trim();
+  if (!trimmed) {
+    throw new Error("Message cannot be empty.");
+  }
+  if (trimmed.length > MAX_SELF_TEXT_LENGTH) {
+    throw new Error(`Message exceeds the ${MAX_SELF_TEXT_LENGTH.toLocaleString()} character limit.`);
+  }
+  if (!canEditMessage(existing)) {
+    throw new Error("Messages can only be edited within 15 minutes of sending.");
+  }
+  const updated: SelfMessage = {
+    ...existing,
+    text: trimmed,
+    createdAtMs: getMessageCreatedMs(existing) ?? Date.now(),
+    editedAt: Date.now(),
+  };
+  await upsertEncryptedSelfMessage(uid, vaultKey, updated, false);
+  return { ...updated, deliveryStatus: "synced" };
 }
 
 export async function deleteEncryptedSelfMessage(

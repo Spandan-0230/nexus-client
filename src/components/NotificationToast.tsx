@@ -1,0 +1,220 @@
+import { useEffect, useRef, useState } from "react";
+import { Info, Lock, X } from "lucide-react";
+import {
+  dismissToast as dismissServiceToast,
+  openConversation,
+  subscribeToasts,
+  type ToastNotification,
+} from "../services/notificationService";
+
+export interface UiHintEventDetail {
+  title: string;
+  body: string;
+  kind?: "info" | "warning";
+}
+
+interface DisplayToast {
+  id: string;
+  source: "service" | "hint";
+  conversationId?: string;
+  title: string;
+  body: string;
+  encrypted?: boolean;
+  kind: "message" | "info" | "warning";
+}
+
+const DEFAULT_AUTO_DISMISS_MS = 4500;
+
+export function emitUiHint(title: string, body: string, kind: "info" | "warning" = "info"): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<UiHintEventDetail>("nexus-toast-hint", {
+      detail: { title, body, kind },
+    })
+  );
+}
+
+function ToastCard({
+  item,
+  autoDismissMs,
+  onDismiss,
+  onOpen,
+}: {
+  item: DisplayToast;
+  autoDismissMs: number;
+  onDismiss: (item: DisplayToast) => void;
+  onOpen?: (conversationId: string) => void;
+}) {
+  const [exiting, setExiting] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const remainingRef = useRef(autoDismissMs);
+  const startedAtRef = useRef<number>(Date.now());
+  const dismissTimerRef = useRef<number | null>(null);
+  const exitTimerRef = useRef<number | null>(null);
+
+  const triggerDismiss = () => {
+    if (exiting) return;
+    setExiting(true);
+    exitTimerRef.current = window.setTimeout(() => {
+      onDismiss(item);
+    }, 220);
+  };
+
+  useEffect(() => {
+    if (paused || exiting) return;
+    startedAtRef.current = Date.now();
+    dismissTimerRef.current = window.setTimeout(() => {
+      triggerDismiss();
+    }, Math.max(250, remainingRef.current));
+
+    return () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      const elapsed = Date.now() - startedAtRef.current;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+    };
+  }, [paused, exiting]);
+
+  useEffect(() => {
+    return () => {
+      if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
+      if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
+    };
+  }, []);
+
+  const isClickable = Boolean(item.conversationId && onOpen);
+  const initial = (item.title.replace(/^@/, "").trim().charAt(0) || "N").toUpperCase();
+
+  return (
+    <div
+      className={`nx-toast-card ${exiting ? "is-exiting" : "is-entering"} ${
+        item.kind === "warning" ? "is-warning" : ""
+      } ${isClickable ? "is-clickable" : ""}`}
+      role="status"
+      aria-live="polite"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
+      onClick={() => {
+        if (item.conversationId && onOpen) {
+          onOpen(item.conversationId);
+          triggerDismiss();
+        }
+      }}
+    >
+      <div className="nx-toast-avatar" aria-hidden="true">
+        {item.kind === "info" || item.kind === "warning" ? (
+          <Info size={14} strokeWidth={2.1} />
+        ) : (
+          <span>{initial}</span>
+        )}
+      </div>
+
+      <div className="nx-toast-body">
+        <div className="nx-toast-head">
+          <span className="nx-toast-title">{item.title}</span>
+          {item.encrypted && (
+            <Lock size={10} strokeWidth={2.2} className="nx-toast-lock" aria-hidden="true" />
+          )}
+        </div>
+        <span className="nx-toast-preview">{item.body}</span>
+      </div>
+
+      <button
+        type="button"
+        className="nx-toast-dismiss"
+        aria-label="Dismiss notification"
+        onClick={(e) => {
+          e.stopPropagation();
+          triggerDismiss();
+        }}
+      >
+        <X size={13} strokeWidth={2.2} />
+      </button>
+
+      {!exiting && (
+        <span
+          className="nx-toast-progress"
+          style={{
+            animationDuration: `${autoDismissMs}ms`,
+            animationPlayState: paused ? "paused" : "running",
+          }}
+          aria-hidden="true"
+        />
+      )}
+    </div>
+  );
+}
+
+export function NotificationToast({
+  autoDismissMs = DEFAULT_AUTO_DISMISS_MS,
+}: {
+  autoDismissMs?: number;
+}) {
+  const [serviceToasts, setServiceToasts] = useState<ToastNotification[]>([]);
+  const [hintToasts, setHintToasts] = useState<DisplayToast[]>([]);
+
+  useEffect(() => {
+    const unsub = subscribeToasts((next) => {
+      setServiceToasts(next);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    const onHint = (e: Event) => {
+      const detail = (e as CustomEvent<UiHintEventDetail>).detail;
+      if (!detail || !detail.body) return;
+      const hintItem: DisplayToast = {
+        id: `hint-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
+        source: "hint",
+        title: detail.title || "Nexus",
+        body: detail.body,
+        kind: detail.kind || "info",
+      };
+      setHintToasts((prev) => [...prev.slice(-2), hintItem]);
+    };
+    window.addEventListener("nexus-toast-hint", onHint);
+    return () => window.removeEventListener("nexus-toast-hint", onHint);
+  }, []);
+
+  const items: DisplayToast[] = [
+    ...serviceToasts.map((t) => ({
+      id: t.id,
+      source: "service" as const,
+      conversationId: t.conversationId,
+      title: t.title || t.senderUsername,
+      body: t.body,
+      encrypted: true,
+      kind: "message" as const,
+    })),
+    ...hintToasts,
+  ].slice(-3);
+
+  if (items.length === 0) return null;
+
+  const handleDismiss = (item: DisplayToast) => {
+    if (item.source === "service") {
+      dismissServiceToast(item.id);
+    } else {
+      setHintToasts((prev) => prev.filter((t) => t.id !== item.id));
+    }
+  };
+
+  return (
+    <div className="nx-toast-stack" aria-label="Notifications">
+      {items.map((item) => (
+        <ToastCard
+          key={item.id}
+          item={item}
+          autoDismissMs={item.source === "hint" ? 3000 : autoDismissMs}
+          onDismiss={handleDismiss}
+          onOpen={(convId) => openConversation(convId)}
+        />
+      ))}
+    </div>
+  );
+}

@@ -158,7 +158,43 @@ Files up to **10 MB** are sliced into **512 KB** (`524288` bytes) raw chunks and
 
 **Delete order:** Delete all chunk docs -> delete `self_media/{mediaId}` -> delete `self_messages/{msgId}`.
 
-## 3. Kotlin / Android Interop Quick Reference
+## 4. Trusted-Device Silent Auto-Unlock
+
+Once a user creates or unlocks their vault on a device, the derived 256-bit `masterKey` is cached locally so restarts unlock silently without re-prompting:
+
+- **Primary storage (Desktop & modern Android WebView):** Non-extractable `CryptoKey` handle inside IndexedDB (`nexus_e2ee_keystore`, key `vault_v1:{uid}`). Raw key bytes are never exposed to JS or `localStorage`.
+- **Fallback storage (restricted WebViews where IDB rejects `CryptoKey` persistence):** Base64 raw key under `localStorage["nexus_trusted_vault_v1:{uid}"]`. Trade-off: readable by same-origin XSS, so it is used only if IndexedDB fails, opportunistically migrated back to non-extractable IDB on later launches, and cleared immediately on logout or explicit lock via `clearTrustedDeviceKeys(uid)`.
+- **Recovery Key (`NX-XXXX-...`) & passphrase changes:** Unchanged (`vault/keywrap` + `vault/recovery`).
+
+## 5. 1:1 Friend DMs (ECDH P-256 + HKDF-SHA256)
+
+### A. Per-User Identity Keypair
+- **Private vault backup:** `users/{uid}/vault/identity` (owner-only, `update: false`, `delete: isOwner(uid)` for vault reset). Stores `{ v: 1, alg: "AES-GCM-256", iv, ct, publicKey, createdAt, updatedAt }` where `ct` encrypts `{ v: 1, privateJwk, publicJwk, createdAt }` under the user's `masterKey`.
+- **Local device cache:** Non-extractable ECDH P-256 `CryptoKeyPair` in IndexedDB (`ecdh_id_v1:{uid}` + `ecdh_pub_v1:{uid}`). Never written in plaintext to `localStorage`.
+- **Public discovery:** `public_profiles/{uid}` (readable by authenticated users via `get` only; `list: false`; **ZERO email/provider fields**): `{ uid, username, usernameLower, identityPubKey: { kty: "EC", crv: "P-256", x, y }, updatedAt }`.
+- Lookup uses exact match `usernames/{usernameLower}` → `public_profiles/{uid}`.
+
+### B. Conversation Key Derivation & Safety Code
+- **Deterministic ID:** `convId = minUid + "_" + maxUid` (lexicographical sort).
+- **Shared Key:** `ECDH(myPrivateKey, peerPublicKey)` (256-bit secret) → `HKDF-SHA256(salt="nexus-dm-salt-v1", info="nexus-dm-e2ee-v1:" + convId)` → non-extractable `AES-GCM-256` key.
+- **No silent plaintext fallback:** If a peer has not published `identityPubKey` yet, sending throws an actionable error instead of sending plaintext.
+- **Safety Fingerprint (SAS):** First 12 bytes of `SHA-256("nexus-sas-v1:" + min(pubA, pubB) + "|" + max(pubA, pubB))`, formatted as `XXXX XXXX XXXX XXXX XXXX XXXX`.
+
+### C. Friend DM Firestore Paths
+- `conversations/{convId}`: `{ id, participants[2], initiatorUid, recipientUid, status ('pending'|'accepted'|'declined'|'blocked'), blockedBy, lastMessageAt, lastMessageId, lastMessageSenderUid, lastMessagePreview (E2EE AES-GCM envelope | null), lastReadAt, unreadCounts, typing, createdAt, updatedAt }`. `list` requires `request.auth.uid in resource.data.participants`; `delete: false`.
+- `conversations/{convId}/messages/{msgId}`: `{ v: 1, alg: "AES-GCM-256", iv, ct, authorUid, pinned, editedAt (int|null), clientUpdatedAt, createdAt, updatedAt }`. Only `text`, `replyTo`, `timestamp`, `createdAtMs`, `editedAt`, and optional metadata sit inside `ct`.
+- `users/{uid}/dm_prefs/{convId}` (owner-only): `{ muted, pinned, hidden, updatedAt }`.
+- `users/{uid}/dm_notes/{convId_msgId}` (owner-only, encrypted with user's `masterKey`): `{ v: 1, alg: "AES-GCM-256", iv, ct, convId, msgId, updatedAt }`.
+- `presence/{uid}` (authenticated `get`, `list: false`, owner writes): `{ uid, online, lastSeenAt }`.
+
+## 6. 15-Minute Edit Rule & Optimistic Sync
+
+- **`EDIT_WINDOW_MS = 15 * 60 * 1000` (900,000 ms)** enforced in both client services (`canEditMessage`, `editSelfMessage`, `editDmMessage`) and `firestore.rules` (for Friend DMs: `request.auth.uid == resource.data.authorUid && request.time <= resource.data.createdAt + duration.value(15, 'm')`).
+- Messages store `createdAtMs` (number, with fallback parsing for legacy ISO `createdAt` strings and ID prefixes) and `editedAt?: number` (epoch ms).
+- Pin toggles on Friend DM messages update only `pinned` + `updatedAt` without modifying ciphertext or requiring the 15-minute window.
+- Real-time listeners subscribe with `{ includeMetadataChanges: true }` and per-message `(id, iv, ct)` decrypt caching to expose instant `deliveryStatus: "sending" | "synced" | "error"` ticks across Desktop ↔ Android.
+
+## 7. Kotlin / Android Interop Quick Reference
 
 ```kotlin
 // Key derivation

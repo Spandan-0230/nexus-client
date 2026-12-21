@@ -21,7 +21,8 @@
         "resizable": true,
         "center": true,
         "decorations": false,
-        "backgroundColor": "#000000"
+        "backgroundColor": "#000000",
+        "browserAcceleratorKeys": false
       }
     ],
     "security": {

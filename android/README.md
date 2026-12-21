@@ -11,7 +11,7 @@ android/
     MainActivity.kt       # Edge-to-edge OLED bars, display cutout, IME insets
     themes.xml            # Theme.nexus_client pure black Material 3 theme
   styles/
-    mobile.css            # All <= 760px / Android layout rules (loaded after theme.css)
+    mobile.css            # All <= 820px / Android layout rules (loaded after theme.css)
   scripts/
     sync.mjs              # Copies android/config/* -> src-tauri/gen/android/
     run-device.mjs        # Auto-detects SDK/NDK/JDK + USB device + adb reverse runner
@@ -25,7 +25,7 @@ android/
 | Area | Primary Location | Notes |
 | --- | --- | --- |
 | Android manifest, Kotlin, theme | `android/config/` | Synced into `src-tauri/gen/android/` via `npm run android:sync` |
-| Mobile / Android responsive CSS | `android/styles/mobile.css` | Desktop (`> 760px`) stays untouched in `src/styles/theme.css` |
+| Mobile / Android responsive CSS | `android/styles/mobile.css` | Desktop (`> 820px`) stays untouched in `src/styles/theme.css` |
 | Android dev/build tooling | `android/scripts/` | Run via `npm run android:*` |
 | Desktop UI & styles | `src/components/`, `src/styles/theme.css` | Keep mobile overrides inside `android/styles/mobile.css` |
 | Shared Auth & E2EE Sync | `src/services/`, `docs/E2EE_SYNC_SPEC.md` | Single contract shared by Desktop & Android |
@@ -84,4 +84,15 @@ node android/scripts/run-device.mjs --build --release
 
 - **Google Sign-In (native, zero browser):** `android/config/MainActivity.kt` exposes `window.NexusAndroidAuth.signInWithGoogle` using **Android Credential Manager** (`androidx.credentials` + `googleid`), showing Google's native bottom-sheet account picker right inside Nexus. Requires `com.spandan.nexus` registered in Firebase (`1:802314776330:android:db43d4024e779fcd3914f3`) with your debug/release keystore **SHA-1** fingerprint. Falls back automatically to the Custom Tab flow if Credential Manager is unavailable.
 - **GitHub Sign-In (in-app black Chrome Custom Tab):** GitHub's mobile app does not expose an OAuth API to third-party apps, so `MainActivity.kt` opens Firebase Hosting's `google-auth.html` inside a pure-black **Chrome Custom Tab** (`androidx.browser:browser`) using your existing Chrome session and returns cleanly via `nexus://auth/done` (`launchMode="singleTask"`).
-- `android/scripts/sync.mjs` automatically injects the Credential Manager, Google ID, Coroutines, and Browser dependencies into gitignored `src-tauri/gen/android/app/build.gradle.kts`.
+- `android/scripts/sync.mjs` automatically injects the Credential Manager, Google ID, Coroutines, Core KTX, and Browser dependencies into gitignored `src-tauri/gen/android/app/build.gradle.kts`.
+
+## Messaging, Gestures & Native Android Features
+
+- **E2EE Friend DMs (`<= 820px` & Desktop):** Message any registered Nexus user by exact username lookup (zero email exposure) with **ECDH P-256 + HKDF-SHA256 + AES-GCM-256** end-to-end encryption, safety fingerprint verification, message request banners (Accept / Decline / Block), typing indicators, and delivery/read ticks. Private keys stay inside the user's vault with silent trusted-device auto-unlock (cleared on logout) and Recovery Key fallback (`NX-XXXX-...`).
+- **Swipe & Long-Press Gestures:**
+  - **Swipe right** on any message to reveal the Reply pill and quote-reply.
+  - **Swipe left** on your own message to Edit (within the **15-minute** window; older messages gently resist and display an `Edit window expired (15m)` hint).
+  - **Long-press** (~420ms, cancelled if scrolling/swiping) to open the pure-obsidian bottom action sheet (`48px` tap targets, zero `backdrop-filter` blur lag).
+- **15-Minute Edit Window:** Edits are strictly enforced in both UI and Firestore rules; edited messages show a subtle `(edited)` label next to the timestamp.
+- **Native Notifications & Deep-Linking:** `MainActivity.kt` registers the `nexus_messages` (`IMPORTANCE_HIGH`) notification channel, requests `POST_NOTIFICATIONS` on Android 13+ via `window.NexusAndroidAuth.requestNotificationPermission()`, displays dark-accented private notifications via `showNotification(title, body, conversationId)`, and deep-links straight into the conversation on tap via the `nexus-open-conversation` event (plus `consumePendingConversation()` on cold start). Floating in-app toasts render cleanly below the notch/status-bar safe-area inset and respect mute/preview preferences.
+- **Haptics:** `window.NexusAndroidAuth.hapticTick("light" | "medium" | "selection")` uses `VibrationEffect.createPredefined` on Android 13+ (with `View.performHapticFeedback` fallback) so swipe thresholds and long-press actions feel crisp and native.

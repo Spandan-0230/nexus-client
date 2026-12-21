@@ -7,9 +7,13 @@
  *   appended to ciphertext (standard Web Crypto & javax.crypto `AES/GCM/NoPadding` format).
  * - Encoding: standard Base64 (no line wraps).
  * - Key caching: non-extractable `CryptoKey` handle stored in IndexedDB (`nexus_e2ee_keystore`) so
- *   users enter their Sync Passphrase once per device and raw key bytes are never exposed to JS/localStorage.
+ *   users enter their Sync Passphrase once per device and stay silently unlocked across restarts.
+ *   If IndexedDB refuses persistent `CryptoKey` storage (rare older WebViews), falls back to a
+ *   same-origin `localStorage` raw-key copy with automatic upgrade back to IndexedDB and full
+ *   cleanup on logout/explicit lock (trade-off: `localStorage` is readable by same-origin XSS).
  * - Media caching: encrypted blobs cached in IndexedDB (`nexus_media_cache`) to avoid redundant downloads.
- * - ECDH P-256 identity keypair helpers included for future 1:1 / group encrypted chats.
+ * - ECDH P-256 identity keypair: vault-backed per-user keypair encrypted with the master vault key
+ *   and cached locally (non-extractable) for 1:1 Friend DMs via ECDH + HKDF-SHA256 -> AES-GCM-256.
  */
 
 export interface EncryptedEnvelope {
@@ -17,6 +21,13 @@ export interface EncryptedEnvelope {
   alg: "AES-GCM-256";
   iv: string;
   ct: string;
+}
+
+export interface IdentityPublicKeyJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
 }
 
 export interface VaultMeta {
@@ -62,9 +73,45 @@ const MEDIA_CACHE_STORE = "blobs";
 
 const AES_ALGO = { name: "AES-GCM", length: 256 } as const;
 const ECDH_ALGO = { name: "ECDH", namedCurve: "P-256" } as const;
+const JWK_COORD_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+const TRUSTED_VAULT_LS_PREFIX = "nexus_trusted_vault_v1:";
+const TRUSTED_VAULT_MODE_PREFIX = "nexus_trusted_mode_v1:";
+
+const DM_HKDF_SALT = new TextEncoder().encode("nexus-dm-salt-v1");
 
 const memoryKeyFallback = new Map<string, CryptoKey>();
 const memoryPairFallback = new Map<string, CryptoKeyPair>();
+const memoryPubJwkFallback = new Map<string, IdentityPublicKeyJwk>();
+const sharedKeyCache = new Map<string, CryptoKey>();
+
+function safeLsGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeLsSet(key: string, value: string): boolean {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeLsRemove(key: string): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -434,24 +481,102 @@ export async function unwrapMasterBytesWithPassphrase(
   return rawKeyBytes;
 }
 
-export async function saveCachedVaultKey(uid: string, key: CryptoKey): Promise<void> {
+export async function saveCachedVaultKey(
+  uid: string,
+  key: CryptoKey,
+  rawBytesForFallback?: Uint8Array<ArrayBufferLike>
+): Promise<"idb" | "localStorage" | "memory"> {
   const storeKey = `vault_v1:${uid}`;
+  memoryKeyFallback.set(storeKey, key);
+
   const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, key);
-  if (!stored) {
-    memoryKeyFallback.set(storeKey, key);
+  if (stored) {
+    // Clean up any legacy/fallback localStorage raw key once non-extractable IDB succeeds.
+    safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+    safeLsSet(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`, "idb");
+    return "idb";
   }
+
+  // Trade-off: localStorage is accessible to same-origin XSS. Used only when IndexedDB
+  // fails to persist a non-extractable CryptoKey across restarts (e.g. restricted WebViews).
+  // Cleared immediately on logout or explicit lock and upgraded to IDB whenever possible.
+  if (rawBytesForFallback && rawBytesForFallback.byteLength === 32) {
+    const b64 = bytesToBase64(new Uint8Array(rawBytesForFallback));
+    if (safeLsSet(`${TRUSTED_VAULT_LS_PREFIX}${uid}`, b64)) {
+      safeLsSet(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`, "localStorage");
+      return "localStorage";
+    }
+  }
+
+  return "memory";
 }
 
 export async function loadCachedVaultKey(uid: string): Promise<CryptoKey | null> {
   const storeKey = `vault_v1:${uid}`;
+  const inMemory = memoryKeyFallback.get(storeKey);
+  if (inMemory) return inMemory;
+
   const existing = await idbGet<CryptoKey>(
     KEYSTORE_DB_NAME,
     KEYSTORE_DB_VERSION,
     KEYSTORE_STORE,
     storeKey
   );
-  if (existing) return existing;
-  return memoryKeyFallback.get(storeKey) ?? null;
+  if (existing) {
+    memoryKeyFallback.set(storeKey, existing);
+    safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+    return existing;
+  }
+
+  const fallbackB64 = safeLsGet(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+  if (fallbackB64) {
+    let rawBytes: Uint8Array<ArrayBuffer> | null = null;
+    try {
+      rawBytes = base64ToBytes(fallbackB64);
+      if (rawBytes.byteLength !== 32) {
+        safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+        safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
+        return null;
+      }
+      const key = await importMasterKeyNonExtractable(rawBytes);
+      memoryKeyFallback.set(storeKey, key);
+      // Opportunistically upgrade back to non-extractable IndexedDB storage.
+      const upgraded = await idbSet(
+        KEYSTORE_DB_NAME,
+        KEYSTORE_DB_VERSION,
+        KEYSTORE_STORE,
+        storeKey,
+        key
+      );
+      if (upgraded) {
+        safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+        safeLsSet(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`, "idb");
+      }
+      return key;
+    } catch {
+      safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+      safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
+      return null;
+    } finally {
+      rawBytes?.fill(0);
+    }
+  }
+
+  return null;
+}
+
+export async function getTrustedDeviceStorageMode(
+  uid: string
+): Promise<"idb" | "localStorage" | "none"> {
+  const existing = await idbGet<CryptoKey>(
+    KEYSTORE_DB_NAME,
+    KEYSTORE_DB_VERSION,
+    KEYSTORE_STORE,
+    `vault_v1:${uid}`
+  );
+  if (existing) return "idb";
+  if (safeLsGet(`${TRUSTED_VAULT_LS_PREFIX}${uid}`)) return "localStorage";
+  return "none";
 }
 
 export async function verifyCachedKeyMatchesVault(key: CryptoKey, meta: VaultMeta): Promise<boolean> {
@@ -466,7 +591,41 @@ export async function verifyCachedKeyMatchesVault(key: CryptoKey, meta: VaultMet
 export async function clearCachedVaultKey(uid: string): Promise<void> {
   const storeKey = `vault_v1:${uid}`;
   memoryKeyFallback.delete(storeKey);
+  safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+  safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
   await idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
+}
+
+/**
+ * Clears all trusted-device secrets for `uid` (vault key, localStorage fallback,
+ * cached ECDH identity keypair, and derived conversation shared keys).
+ * Call on logout or explicit device lock.
+ */
+export async function clearTrustedDeviceKeys(uid: string): Promise<void> {
+  await clearCachedVaultKey(uid);
+  const pairKey = `ecdh_id_v1:${uid}`;
+  const pubKey = `ecdh_pub_v1:${uid}`;
+  memoryPairFallback.delete(pairKey);
+  memoryPubJwkFallback.delete(pubKey);
+  clearSharedKeyCache(uid);
+  await Promise.all([
+    idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
+    idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
+  ]);
+}
+
+export function clearSharedKeyCache(uid?: string): void {
+  if (!uid) {
+    sharedKeyCache.clear();
+    return;
+  }
+  for (const cacheKey of Array.from(sharedKeyCache.keys())) {
+    const convId = cacheKey.split("|")[0] ?? "";
+    const parts = convId.split("_");
+    if (parts[0] === uid || parts[1] === uid) {
+      sharedKeyCache.delete(cacheKey);
+    }
+  }
 }
 
 /* ================= Local Fallback Key & ECDH Identity ================= */
@@ -492,29 +651,257 @@ export async function getOrCreateLocalChatKey(uid: string): Promise<CryptoKey> {
   return key;
 }
 
+export function isValidIdentityPublicKeyJwk(value: unknown): value is IdentityPublicKeyJwk {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.kty === "EC" &&
+    candidate.crv === "P-256" &&
+    typeof candidate.x === "string" &&
+    JWK_COORD_RE.test(candidate.x) &&
+    typeof candidate.y === "string" &&
+    JWK_COORD_RE.test(candidate.y)
+  );
+}
+
+function normalizeIdentityPublicJwk(jwk: JsonWebKey): IdentityPublicKeyJwk {
+  const normalized = {
+    kty: jwk.kty,
+    crv: jwk.crv,
+    x: jwk.x,
+    y: jwk.y,
+  };
+  if (!isValidIdentityPublicKeyJwk(normalized)) {
+    throw new Error("Invalid ECDH P-256 public key JWK.");
+  }
+  return normalized;
+}
+
+/**
+ * Deterministic 1:1 conversation document ID (`${minUid}_${maxUid}`).
+ * Guarantees both participants always resolve the exact same Firestore thread.
+ */
+export function getConversationId(uidA: string, uidB: string): string {
+  const a = uidA.trim();
+  const b = uidB.trim();
+  if (!a || !b) {
+    throw new Error("Both participant user IDs are required.");
+  }
+  if (a === b) {
+    throw new Error("Cannot create a friend DM conversation with yourself.");
+  }
+  if (a.includes("_") || b.includes("_") || a.includes("/") || b.includes("/")) {
+    throw new Error("Invalid user ID format for conversation key.");
+  }
+  return a < b ? `${a}_${b}` : `${b}_${a}`;
+}
+
 export async function getOrCreateIdentityKeyPair(uid: string): Promise<CryptoKeyPair> {
   const storeKey = `ecdh_id_v1:${uid}`;
+  const cached = memoryPairFallback.get(storeKey);
+  if (cached && cached.privateKey.usages.includes("deriveBits")) return cached;
+
   const existing = await idbGet<CryptoKeyPair>(
     KEYSTORE_DB_NAME,
     KEYSTORE_DB_VERSION,
     KEYSTORE_STORE,
     storeKey
   );
-  if (existing) return existing;
-
-  const cached = memoryPairFallback.get(storeKey);
-  if (cached) return cached;
-
-  const pair = await crypto.subtle.generateKey(ECDH_ALGO, false, ["deriveKey"]);
-  const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, pair);
-  if (!stored) {
-    memoryPairFallback.set(storeKey, pair);
+  if (existing && existing.privateKey.usages.includes("deriveBits")) {
+    memoryPairFallback.set(storeKey, existing);
+    return existing;
   }
+
+  const pair = await crypto.subtle.generateKey(ECDH_ALGO, false, ["deriveKey", "deriveBits"]);
+  memoryPairFallback.set(storeKey, pair);
+  await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, pair);
   return pair;
 }
 
-export async function exportPublicKeyJwk(publicKey: CryptoKey): Promise<JsonWebKey> {
-  return crypto.subtle.exportKey("jwk", publicKey);
+/**
+ * Generates a fresh ECDH P-256 identity keypair, encrypts its JWK bundle using the user's
+ * master vault key for zero-knowledge cross-device sync, and returns a non-extractable
+ * private `CryptoKey` handle for runtime use.
+ */
+export async function generateEncryptedIdentityBundle(
+  vaultKey: CryptoKey
+): Promise<{
+  pair: CryptoKeyPair;
+  publicJwk: IdentityPublicKeyJwk;
+  envelope: EncryptedEnvelope;
+}> {
+  const tempPair = await crypto.subtle.generateKey(ECDH_ALGO, true, ["deriveKey", "deriveBits"]);
+  const privateJwk = await crypto.subtle.exportKey("jwk", tempPair.privateKey);
+  const publicJwk = normalizeIdentityPublicJwk(await crypto.subtle.exportKey("jwk", tempPair.publicKey));
+
+  const envelope = await encryptJsonPayload(vaultKey, {
+    v: 1,
+    privateJwk,
+    publicJwk,
+    createdAt: Date.now(),
+  });
+
+  const nonExtractablePrivateKey = await crypto.subtle.importKey(
+    "jwk",
+    privateJwk,
+    ECDH_ALGO,
+    false,
+    ["deriveKey", "deriveBits"]
+  );
+  const publicKey = await crypto.subtle.importKey("jwk", publicJwk, ECDH_ALGO, true, []);
+
+  return {
+    pair: { privateKey: nonExtractablePrivateKey, publicKey },
+    publicJwk,
+    envelope,
+  };
+}
+
+/**
+ * Decrypts a vault-backed ECDH P-256 identity keypair envelope and imports the private key
+ * as non-extractable.
+ */
+export async function decryptIdentityBundle(
+  vaultKey: CryptoKey,
+  envelope: EncryptedEnvelope
+): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }> {
+  const payload = await decryptJsonPayload<{
+    v?: unknown;
+    privateJwk?: JsonWebKey;
+    publicJwk?: unknown;
+  }>(vaultKey, envelope);
+
+  if (!payload.privateJwk || typeof payload.privateJwk.d !== "string") {
+    throw new Error("Decrypted identity bundle is missing private key material.");
+  }
+  const publicJwk = isValidIdentityPublicKeyJwk(payload.publicJwk)
+    ? payload.publicJwk
+    : normalizeIdentityPublicJwk(payload.privateJwk);
+
+  const privateKey = await crypto.subtle.importKey(
+    "jwk",
+    payload.privateJwk,
+    ECDH_ALGO,
+    false,
+    ["deriveKey", "deriveBits"]
+  );
+  const publicKey = await crypto.subtle.importKey("jwk", publicJwk, ECDH_ALGO, true, []);
+
+  return {
+    pair: { privateKey, publicKey },
+    publicJwk,
+  };
+}
+
+export async function cacheIdentityKeyPair(
+  uid: string,
+  pair: CryptoKeyPair,
+  publicJwk: IdentityPublicKeyJwk
+): Promise<void> {
+  const pairKey = `ecdh_id_v1:${uid}`;
+  const pubKey = `ecdh_pub_v1:${uid}`;
+  memoryPairFallback.set(pairKey, pair);
+  memoryPubJwkFallback.set(pubKey, publicJwk);
+  // Private CryptoKey is non-extractable and stored in IndexedDB only — never localStorage.
+  await Promise.all([
+    idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey, pair),
+    idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey, publicJwk),
+  ]);
+}
+
+export async function loadCachedIdentityKeyPair(
+  uid: string
+): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk } | null> {
+  const pairKey = `ecdh_id_v1:${uid}`;
+  const pubKey = `ecdh_pub_v1:${uid}`;
+
+  const memPair = memoryPairFallback.get(pairKey);
+  const memPub = memoryPubJwkFallback.get(pubKey);
+  if (memPair && memPub && memPair.privateKey.usages.includes("deriveBits")) {
+    return { pair: memPair, publicJwk: memPub };
+  }
+
+  const [idbPair, idbPub] = await Promise.all([
+    idbGet<CryptoKeyPair>(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
+    idbGet<IdentityPublicKeyJwk>(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
+  ]);
+
+  if (!idbPair || !idbPair.privateKey.usages.includes("deriveBits")) {
+    return null;
+  }
+
+  let publicJwk: IdentityPublicKeyJwk | null = isValidIdentityPublicKeyJwk(idbPub) ? idbPub : null;
+  if (!publicJwk) {
+    try {
+      publicJwk = await exportPublicKeyJwk(idbPair.publicKey);
+    } catch {
+      return null;
+    }
+  }
+
+  memoryPairFallback.set(pairKey, idbPair);
+  memoryPubJwkFallback.set(pubKey, publicJwk);
+  return { pair: idbPair, publicJwk };
+}
+
+export async function exportPublicKeyJwk(publicKey: CryptoKey): Promise<IdentityPublicKeyJwk> {
+  const jwk = await crypto.subtle.exportKey("jwk", publicKey);
+  return normalizeIdentityPublicJwk(jwk);
+}
+
+/**
+ * Derives a per-conversation AES-GCM-256 shared key using ECDH P-256 + HKDF-SHA256
+ * domain-separated by the deterministic `conversationId`.
+ */
+export async function deriveConversationSharedKey(
+  myPrivateKey: CryptoKey,
+  peerPublicKeyJwk: IdentityPublicKeyJwk,
+  conversationId: string
+): Promise<CryptoKey> {
+  if (!isValidIdentityPublicKeyJwk(peerPublicKeyJwk)) {
+    throw new Error("Peer encryption public key is invalid.");
+  }
+
+  const cacheKey = `${conversationId}|${peerPublicKeyJwk.x}|${peerPublicKeyJwk.y}`;
+  const cached = sharedKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const peerPublicKey = await crypto.subtle.importKey(
+    "jwk",
+    peerPublicKeyJwk,
+    ECDH_ALGO,
+    false,
+    []
+  );
+
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: "ECDH", public: peerPublicKey },
+    myPrivateKey,
+    256
+  );
+  const sharedBytes = new Uint8Array(sharedBits);
+
+  try {
+    const hkdfKey = await crypto.subtle.importKey("raw", sharedBytes, "HKDF", false, [
+      "deriveKey",
+    ]);
+    const derived = await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: DM_HKDF_SALT,
+        info: new TextEncoder().encode(`nexus-dm-e2ee-v1:${conversationId}`),
+      },
+      hkdfKey,
+      AES_ALGO,
+      false,
+      ["encrypt", "decrypt"]
+    );
+    sharedKeyCache.set(cacheKey, derived);
+    return derived;
+  } finally {
+    sharedBytes.fill(0);
+  }
 }
 
 export async function deriveSharedChatKey(
@@ -535,6 +922,29 @@ export async function deriveSharedChatKey(
     false,
     ["encrypt", "decrypt"]
   );
+}
+
+/**
+ * Computes a symmetric 24-hex-char Safety Code (SAS fingerprint) so both participants
+ * can verify their ECDH P-256 public keys match without any MITM substitution.
+ */
+export async function computeSafetyFingerprint(
+  myPubJwk: IdentityPublicKeyJwk,
+  peerPubJwk: IdentityPublicKeyJwk
+): Promise<string> {
+  const a = `${myPubJwk.x}:${myPubJwk.y}`;
+  const b = `${peerPubJwk.x}:${peerPubJwk.y}`;
+  const canonical = a < b ? `${a}|${b}` : `${b}|${a}`;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`nexus-sas-v1:${canonical}`)
+  );
+  const bytes = new Uint8Array(digest).subarray(0, 12);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0").toUpperCase();
+  }
+  return hex.match(/.{1,4}/g)?.join(" ") ?? hex;
 }
 
 /* ================= AES-256-GCM JSON & Binary Helpers ================= */

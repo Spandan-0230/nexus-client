@@ -162,8 +162,9 @@ export function VaultRecoveryModal({
             <div className="modal-header">
               <h2 id="vault-rec-title">Save your Emergency Recovery Key</h2>
               <p>
-                If you ever forget your Sync Passphrase, use this key to unlock your chats and set
-                a new passphrase without losing any messages or media.
+                Trusted devices stay unlocked automatically across restarts. Keep this key only for
+                setting up a new device or resetting a forgotten Sync Passphrase with zero data
+                loss.
               </p>
             </div>
 
@@ -190,11 +191,11 @@ export function VaultRecoveryModal({
               onClick={() => void handleEmailKey()}
             >
               {emailing ? <Loader2 size={13} className="is-spinning" /> : <Mail size={13} strokeWidth={2} />}
-              <span>{emailing ? "Sending..." : `Email key once to ${email}`}</span>
+              <span>{emailing ? "Sending..." : `Email my Recovery Key to ${email}`}</span>
             </button>
             <p className="dash-rec-caveat">
-              Emailing sends this key once through Nexus mail and never stores or logs it. For
-              strict zero-knowledge, keep it offline and delete the email later.
+              Sent once via Nexus mail and never stored or logged. For strict zero-knowledge, save
+              it offline too and delete the email when done.
             </p>
 
             {feedback && (
@@ -219,8 +220,8 @@ export function VaultRecoveryModal({
               </h2>
               <p>
                 {hasExistingRecovery
-                  ? "Confirm your current Sync Passphrase to replace your old Recovery Key with a new one."
-                  : "Confirm your current Sync Passphrase to create a Recovery Key that can reset a forgotten passphrase without losing data."}
+                  ? "Confirm your current Sync Passphrase to generate a fresh Recovery Key. Devices already unlocked stay signed in automatically."
+                  : "Confirm your current Sync Passphrase to create a backup key you can email to yourself or save offline for brand-new devices."}
               </p>
             </div>
 

@@ -3,33 +3,46 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  Bell,
+  BellOff,
+  Check,
   Compass,
   HeadphoneOff,
   Headphones,
   HelpCircle,
   Inbox,
+  KeyRound,
+  Loader2,
+  Lock,
   LogOut,
   Menu,
+  MessageSquare,
   MessageSquarePlus,
   Mic,
   MicOff,
   Plus,
   Search,
   Settings,
+  ShieldCheck,
   Trash2,
   UserPlus,
   UserSearch,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { DeleteAccountModal } from "./DeleteAccountModal";
+import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
+import { emitUiHint } from "./NotificationToast";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
 import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
 import {
-  createOrRotateRecoveryKey,
   deleteEncryptedSelfMessage,
+  editSelfMessage,
+  ensureVaultIdentityKeyPair,
   inspectSyncVault,
   migrateLegacyLocalMessages,
   purgeAndResetVault,
@@ -45,11 +58,34 @@ import {
   type VaultStatus,
 } from "../services/chatSync";
 import {
-  getOrCreateIdentityKeyPair,
-  type VaultKeyWrap,
-  type VaultMeta,
-  type VaultRecoveryMeta,
-} from "../services/e2ee";
+  acceptRequest,
+  blockUser,
+  declineRequest,
+  getOrCreateConversation,
+  lookupUserByUsername,
+  publishIdentityPublicKey,
+  removeFriend,
+  sendFriendRequest,
+  setConversationMuted,
+  setDmMessageNote,
+  startPresenceHeartbeat,
+  subscribeConversations,
+  togglePinDmMessage,
+  unblockUser,
+  type ConversationSummary,
+  type DmMessage,
+  type PublicProfile,
+} from "../services/dmService";
+import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
+import {
+  getNotificationPreferences,
+  hasNotificationPermission,
+  requestNotificationPermission,
+  subscribeNotificationPreferences,
+  toggleMuteConversation,
+  updateNotificationPreferences,
+  type NotificationPreferences,
+} from "../services/notificationService";
 
 interface DashboardProps {
   profile: NexusUserProfile;
@@ -57,13 +93,12 @@ interface DashboardProps {
   onAccountDeleted: (message: string) => Promise<void>;
 }
 
-type ActiveView = "friends" | "me";
-type FriendsTab = "online" | "all" | "add";
+type FriendsTab = "online" | "all" | "pending" | "requests" | "add";
 
-interface NavEntry {
-  view: ActiveView;
-  tab: FriendsTab;
-}
+type NavEntry =
+  | { view: "friends"; tab: FriendsTab }
+  | { view: "me"; tab: FriendsTab }
+  | { view: "dm"; tab: FriendsTab; conversationId: string };
 
 const AVATAR_PALETTE = [
   "#2563EB",
@@ -75,6 +110,8 @@ const AVATAR_PALETTE = [
   "#DB2777",
   "#4F46E5",
 ];
+
+const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,20}$/;
 
 function getAvatarColor(seed: string): string {
   let hash = 0;
@@ -94,20 +131,65 @@ function readBoolPref(key: string, fallback: boolean): boolean {
   }
 }
 
+function formatShortTime(ts: number): string {
+  if (!ts) return "";
+  const diffMs = Date.now() - ts;
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return "now";
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHrs = Math.floor(diffMin / 60);
+  if (diffHrs < 24) return `${diffHrs}h`;
+  const diffDays = Math.floor(diffHrs / 24);
+  if (diffDays < 7) return `${diffDays}d`;
+  return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function consumeAndroidPendingConversation(): string {
+  try {
+    const win = window as unknown as {
+      NexusAndroidAuth?: { consumePendingConversation?: () => string };
+      __nexusPendingConversationId?: string;
+    };
+    const fromBridge = win.NexusAndroidAuth?.consumePendingConversation?.() || "";
+    if (fromBridge) return fromBridge;
+    const fromVar = win.__nexusPendingConversationId || "";
+    if (fromVar) {
+      win.__nexusPendingConversationId = "";
+      return fromVar;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProps) {
   const [navHistory, setNavHistory] = useState<NavEntry[]>([{ view: "friends", tab: "online" }]);
   const [historyIndex, setHistoryIndex] = useState(0);
   const currentNav = navHistory[historyIndex] ?? { view: "friends", tab: "online" };
   const activeView = currentNav.view;
   const friendsTab = currentNav.tab;
+  const activeConversationId = currentNav.view === "dm" ? currentNav.conversationId : null;
 
   const [convoQuery, setConvoQuery] = useState("");
   const [friendsSearch, setFriendsSearch] = useState("");
   const [addFriendInput, setAddFriendInput] = useState("");
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupResult, setLookupResult] = useState<PublicProfile | null>(null);
+  const [lookupError, setLookupError] = useState<string | null>(null);
   const [addFriendNotice, setAddFriendNotice] = useState<string | null>(null);
+  const [sidebarLookupBusy, setSidebarLookupBusy] = useState(false);
+
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notifPrefsOpen, setNotifPrefsOpen] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
+    getNotificationPreferences()
+  );
+  const [notifPermissionGranted, setNotifPermissionGranted] = useState<boolean>(() =>
+    hasNotificationPermission()
+  );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -122,6 +204,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const [savedSpaceOpen, setSavedSpaceOpen] = useState(() =>
     isMobileViewport() ? false : readBoolPref(savedSpacePrefKey, true)
   );
+  const [dmInfoOpen, setDmInfoOpen] = useState(() =>
+    isMobileViewport() ? false : true
+  );
   const [skipDeleteConfirm, setSkipDeleteConfirm] = useState(() =>
     readBoolPref(skipDeletePrefKey, false)
   );
@@ -135,6 +220,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultAttempt, setVaultAttempt] = useState(0);
   const [selfMessages, setSelfMessages] = useState<SelfMessage[]>([]);
+  const [optimisticSelfMsgs, setOptimisticSelfMsgs] = useState<SelfMessage[]>([]);
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
   const [freshRecoveryKey, setFreshRecoveryKey] = useState<{
@@ -142,9 +228,31 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     keyId: string;
   } | null>(null);
 
+  // Friend DMs state
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [activeDmMessages, setActiveDmMessages] = useState<DmMessage[]>([]);
+  const [activeDmFingerprint, setActiveDmFingerprint] = useState<string | null>(null);
+  const [activeDmPeerHasKey, setActiveDmPeerHasKey] = useState<boolean>(true);
+  const [pendingConvJump, setPendingConvJump] = useState<string | null>(null);
+
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const addFriendInputRef = useRef<HTMLInputElement | null>(null);
   const messagesRef = useRef<SelfMessage[]>([]);
-  messagesRef.current = selfMessages;
+
+  const mergedSelfMessages = useMemo(() => {
+    const map = new Map<string, SelfMessage>();
+    for (const m of selfMessages) map.set(m.id, m);
+    for (const o of optimisticSelfMsgs) {
+      if (!map.has(o.id)) map.set(o.id, o);
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const aMs = a.createdAtMs ?? (a.createdAt ? new Date(a.createdAt).getTime() : 0);
+      const bMs = b.createdAtMs ?? (b.createdAt ? new Date(b.createdAt).getTime() : 0);
+      return aMs - bMs;
+    });
+  }, [selfMessages, optimisticSelfMsgs]);
+
+  messagesRef.current = mergedSelfMessages;
 
   const displayName = profile.username || profile.email.split("@")[0] || "User";
   const initial = displayName.charAt(0).toUpperCase();
@@ -152,6 +260,27 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     () => getAvatarColor(profile.uid || displayName),
     [profile.uid, displayName]
   );
+
+  // Sync notification prefs & native permission event
+  useEffect(() => {
+    const unsub = subscribeNotificationPreferences((next) => setNotifPrefs(next));
+    const onPerm = (e: Event) => {
+      const granted = (e as CustomEvent<{ granted?: boolean }>).detail?.granted;
+      if (typeof granted === "boolean") setNotifPermissionGranted(granted);
+      else setNotifPermissionGranted(hasNotificationPermission());
+    };
+    window.addEventListener("nexus-notification-permission", onPerm);
+    return () => {
+      unsub();
+      window.removeEventListener("nexus-notification-permission", onPerm);
+    };
+  }, []);
+
+  // Presence heartbeat
+  useEffect(() => {
+    const stop = startPresenceHeartbeat(profile.uid);
+    return () => stop();
+  }, [profile.uid]);
 
   useEffect(() => {
     setSavedSpaceOpen(isMobileViewport() ? false : readBoolPref(savedSpacePrefKey, true));
@@ -161,7 +290,26 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     setSkipDeleteConfirm(readBoolPref(skipDeletePrefKey, false));
   }, [skipDeletePrefKey]);
 
-  // Inspect vault state (auto-unlocks silently when device key is already cached in IndexedDB)
+  const publishIdentitySafe = useCallback(
+    async (key: CryptoKey) => {
+      try {
+        const { publicJwk } = await ensureVaultIdentityKeyPair(profile.uid, key);
+        if (profile.username && profile.usernameLower) {
+          await publishIdentityPublicKey(
+            profile.uid,
+            profile.username,
+            profile.usernameLower,
+            publicJwk
+          );
+        }
+      } catch {
+        // Non-fatal: will retry on next unlock/session
+      }
+    },
+    [profile.uid, profile.username, profile.usernameLower]
+  );
+
+  // Inspect vault state (auto-unlocks silently on trusted devices!)
   useEffect(() => {
     let active = true;
     setVaultStatus("checking");
@@ -186,7 +334,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
         setVaultRecovery(result.recovery);
         setVaultKey(result.key);
         setVaultStatus("unlocked");
-        void getOrCreateIdentityKeyPair(profile.uid);
+        void publishIdentitySafe(result.key);
         void migrateLegacyLocalMessages(profile.uid, result.key);
       } else {
         setVaultError(result.message);
@@ -197,7 +345,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     return () => {
       active = false;
     };
-  }, [profile.uid, vaultAttempt]);
+  }, [profile.uid, vaultAttempt, publishIdentitySafe]);
 
   // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
   useEffect(() => {
@@ -208,6 +356,10 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       (msgs, failures) => {
         setSelfMessages(msgs);
         setDecryptFailures(failures);
+        const confirmedIds = new Set(msgs.map((m) => m.id));
+        setOptimisticSelfMsgs((prev) =>
+          prev.filter((o) => o.deliveryStatus === "error" || !confirmedIds.has(o.id))
+        );
       },
       (errMsg) => {
         setVaultError(errMsg);
@@ -215,6 +367,88 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     );
     return () => unsubscribe();
   }, [profile.uid, vaultStatus, vaultKey]);
+
+  // Real-time Friend DMs & Message Requests subscription
+  useEffect(() => {
+    if (vaultStatus !== "unlocked" || !vaultKey) {
+      setConversations([]);
+      return;
+    }
+    const unsub = subscribeConversations(
+      profile.uid,
+      vaultKey,
+      (convs) => {
+        setConversations(convs);
+      },
+      (errMsg) => {
+        emitUiHint("Sync warning", errMsg, "warning");
+      }
+    );
+    return () => unsub();
+  }, [profile.uid, vaultStatus, vaultKey]);
+
+  const navigate = useCallback(
+    (entry: NavEntry) => {
+      setHistoryIndex((prevIdx) => {
+        const current = navHistory[prevIdx] ?? { view: "friends", tab: "online" };
+        const same =
+          current.view === entry.view &&
+          current.tab === entry.tab &&
+          (current.view !== "dm" ||
+            entry.view !== "dm" ||
+            current.conversationId === entry.conversationId);
+        if (same) return prevIdx;
+        const trimmed = navHistory.slice(0, prevIdx + 1);
+        trimmed.push(entry);
+        setNavHistory(trimmed);
+        return trimmed.length - 1;
+      });
+      if (entry.view === "friends" && entry.tab === "add") {
+        setAddFriendNotice(null);
+        window.setTimeout(() => addFriendInputRef.current?.focus(), 60);
+      }
+      if (entry.view === "dm") {
+        setActiveDmMessages([]);
+        if (isMobileViewport()) setDmInfoOpen(false);
+      }
+      setMobileSidebarOpen(false);
+    },
+    [navHistory]
+  );
+
+  // Notification tap deep-link (both live onNewIntent event & cold-start pending id)
+  useEffect(() => {
+    const handleOpenConv = (convId: string) => {
+      if (!convId) return;
+      if (convId === "me") {
+        navigate({ view: "me", tab: friendsTab });
+      } else {
+        setPendingConvJump(convId);
+        navigate({ view: "dm", tab: friendsTab, conversationId: convId });
+      }
+    };
+
+    const initialConv = consumeAndroidPendingConversation();
+    if (initialConv) {
+      handleOpenConv(initialConv);
+    }
+
+    const listener = (e: Event) => {
+      const convId = (e as CustomEvent<{ conversationId?: string }>).detail?.conversationId;
+      if (convId) handleOpenConv(convId);
+    };
+
+    window.addEventListener("nexus-open-conversation", listener);
+    return () => window.removeEventListener("nexus-open-conversation", listener);
+  }, [navigate, friendsTab]);
+
+  useEffect(() => {
+    if (!pendingConvJump) return;
+    if (conversations.some((c) => c.id === pendingConvJump)) {
+      navigate({ view: "dm", tab: friendsTab, conversationId: pendingConvJump });
+      setPendingConvJump(null);
+    }
+  }, [pendingConvJump, conversations, navigate, friendsTab]);
 
   const handleSetupVault = useCallback(
     async (passphrase: string) => {
@@ -230,10 +464,10 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       setVaultError(null);
       setFreshRecoveryKey({ recoveryKey, keyId: recovery.keyId });
       setRecoveryModalOpen(true);
-      void getOrCreateIdentityKeyPair(profile.uid);
+      void publishIdentitySafe(key);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
-    [profile.uid]
+    [profile.uid, publishIdentitySafe]
   );
 
   const handleUnlockVault = useCallback(
@@ -245,10 +479,10 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
-      void getOrCreateIdentityKeyPair(profile.uid);
+      void publishIdentitySafe(key);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
-    [profile.uid, vaultMeta, vaultKeyWrap]
+    [profile.uid, vaultMeta, vaultKeyWrap, publishIdentitySafe]
   );
 
   const handleRecoverVault = useCallback(
@@ -267,13 +501,15 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
+      void publishIdentitySafe(key);
     },
-    [profile.uid, vaultMeta, vaultRecovery]
+    [profile.uid, vaultMeta, vaultRecovery, publishIdentitySafe]
   );
 
   const handleResetVault = useCallback(async () => {
     await purgeAndResetVault(profile.uid);
     setSelfMessages([]);
+    setOptimisticSelfMsgs([]);
     setVaultKey(null);
     setVaultMeta(null);
     setVaultKeyWrap(null);
@@ -287,12 +523,9 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       if (!vaultMeta) {
         throw new Error("Vault metadata not loaded yet.");
       }
-      const { recoveryKey, recovery, keyWrap } = await createOrRotateRecoveryKey(
-        profile.uid,
-        currentPassphrase,
-        vaultMeta,
-        vaultKeyWrap
-      );
+      const { recoveryKey, recovery, keyWrap } = await (
+        await import("../services/chatSync")
+      ).createOrRotateRecoveryKey(profile.uid, currentPassphrase, vaultMeta, vaultKeyWrap);
       setVaultRecovery(recovery);
       setVaultKeyWrap(keyWrap);
       return { recoveryKey, keyId: recovery.keyId };
@@ -323,16 +556,18 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
   useEffect(() => {
     if (!settingsOpen) return;
-
     const handleClickOutside = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setSettingsOpen(false);
+        setNotifPrefsOpen(false);
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSettingsOpen(false);
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+        setNotifPrefsOpen(false);
+      }
     };
-
     window.addEventListener("mousedown", handleClickOutside);
     window.addEventListener("keydown", handleEsc);
     return () => {
@@ -341,41 +576,81 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     };
   }, [settingsOpen]);
 
-  const navigate = useCallback(
-    (nextView: ActiveView, nextTab?: FriendsTab) => {
-      setHistoryIndex((prevIdx) => {
-        const current = navHistory[prevIdx] ?? { view: "friends", tab: "online" };
-        const resolvedTab = nextTab ?? current.tab;
-        if (current.view === nextView && current.tab === resolvedTab) {
-          return prevIdx;
-        }
-        const trimmed = navHistory.slice(0, prevIdx + 1);
-        trimmed.push({ view: nextView, tab: resolvedTab });
-        setNavHistory(trimmed);
-        return trimmed.length - 1;
-      });
-      if (nextTab === "add") {
-        setAddFriendNotice(null);
-      }
-      setMobileSidebarOpen(false);
-    },
-    [navHistory]
-  );
-
   const canGoBack = historyIndex > 0;
   const canGoForward = historyIndex < navHistory.length - 1;
 
-  const showSelfDmRow = useMemo(() => {
-    const q = convoQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      displayName.toLowerCase().includes(q) ||
-      "me".includes(q) ||
-      "saved".includes(q) ||
-      "notes".includes(q)
-    );
-  }, [convoQuery, displayName]);
+  // Derived friend & DM lists
+  const visibleConversations = useMemo(() => {
+    return conversations
+      .filter((c) => !c.hidden && c.status !== "declined")
+      .slice()
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+      });
+  }, [conversations]);
 
+  const acceptedFriends = useMemo(
+    () => visibleConversations.filter((c) => c.status === "accepted"),
+    [visibleConversations]
+  );
+
+  const onlineFriends = useMemo(
+    () => acceptedFriends.filter((c) => c.peerOnline),
+    [acceptedFriends]
+  );
+
+  const outgoingPending = useMemo(
+    () => visibleConversations.filter((c) => c.status === "pending" && c.initiatorUid === profile.uid),
+    [visibleConversations, profile.uid]
+  );
+
+  const incomingRequests = useMemo(
+    () => visibleConversations.filter((c) => c.status === "pending" && c.recipientUid === profile.uid),
+    [visibleConversations, profile.uid]
+  );
+
+  const activeConversation = useMemo(
+    () => (activeConversationId ? conversations.find((c) => c.id === activeConversationId) ?? null : null),
+    [activeConversationId, conversations]
+  );
+
+  const cleanConvoQuery = convoQuery.trim().replace(/^@/, "").toLowerCase();
+
+  const showSelfDmRow = useMemo(() => {
+    if (!cleanConvoQuery) return true;
+    return (
+      displayName.toLowerCase().includes(cleanConvoQuery) ||
+      "me".includes(cleanConvoQuery) ||
+      "saved".includes(cleanConvoQuery) ||
+      "notes".includes(cleanConvoQuery)
+    );
+  }, [cleanConvoQuery, displayName]);
+
+  const filteredSidebarConvos = useMemo(() => {
+    if (!cleanConvoQuery) return visibleConversations;
+    return visibleConversations.filter((c) => {
+      const uname = c.peerProfile?.usernameLower || "";
+      const preview = (c.lastMessagePreviewText || "").toLowerCase();
+      return uname.includes(cleanConvoQuery) || preview.includes(cleanConvoQuery);
+    });
+  }, [visibleConversations, cleanConvoQuery]);
+
+  const canOfferDirectLookup =
+    USERNAME_PATTERN.test(cleanConvoQuery) &&
+    cleanConvoQuery !== profile.usernameLower &&
+    !visibleConversations.some((c) => c.peerProfile?.usernameLower === cleanConvoQuery);
+
+  const filterFriendsList = useCallback(
+    (list: ConversationSummary[]) => {
+      const q = friendsSearch.trim().replace(/^@/, "").toLowerCase();
+      if (!q) return list;
+      return list.filter((c) => (c.peerProfile?.usernameLower || "").includes(q));
+    },
+    [friendsSearch]
+  );
+
+  // Self-DM handlers with optimistic instant send & 15m edit rule
   const handleSendSelfMessage = useCallback(
     async (
       text: string,
@@ -385,6 +660,33 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     ) => {
       if (!vaultKey) {
         throw new Error("Encrypted vault is locked.");
+      }
+
+      const nowDate = new Date();
+      const nowMs = nowDate.getTime();
+      const msgId = `${nowMs}-${crypto.randomUUID().slice(0, 8)}`;
+      const timestamp = nowDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+      if (files.length === 0) {
+        const optimistic: SelfMessage = {
+          id: msgId,
+          text,
+          timestamp,
+          createdAt: nowDate.toISOString(),
+          createdAtMs: nowMs,
+          deliveryStatus: "sending",
+          ...(replyTo ? { replyTo } : {}),
+        };
+        setOptimisticSelfMsgs((prev) => [...prev, optimistic]);
+        try {
+          await upsertEncryptedSelfMessage(profile.uid, vaultKey, optimistic, true);
+        } catch (err) {
+          setOptimisticSelfMsgs((prev) =>
+            prev.map((m) => (m.id === msgId ? { ...m, deliveryStatus: "error" } : m))
+          );
+          throw err;
+        }
+        return;
       }
 
       const attachments: AttachmentMeta[] = [];
@@ -402,18 +704,34 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
         attachments.push(uploaded);
       }
 
-      const nowDate = new Date();
-      const timestamp = nowDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       const msg: SelfMessage = {
-        id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+        id: msgId,
         text,
         timestamp,
         createdAt: nowDate.toISOString(),
+        createdAtMs: nowMs,
         ...(replyTo ? { replyTo } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
       };
-
       await upsertEncryptedSelfMessage(profile.uid, vaultKey, msg, true);
+    },
+    [profile.uid, vaultKey]
+  );
+
+  const handleRetrySelfMessage = useCallback(
+    async (msg: SelfMessage) => {
+      if (!vaultKey) return;
+      setOptimisticSelfMsgs((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, deliveryStatus: "sending" } : m))
+      );
+      try {
+        await upsertEncryptedSelfMessage(profile.uid, vaultKey, msg, true);
+      } catch (err) {
+        setOptimisticSelfMsgs((prev) =>
+          prev.map((m) => (m.id === msg.id ? { ...m, deliveryStatus: "error" } : m))
+        );
+        emitUiHint("Retry failed", err instanceof Error ? err.message : "Could not send message.", "warning");
+      }
     },
     [profile.uid, vaultKey]
   );
@@ -423,12 +741,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
       if (!vaultKey) return;
       const target = messagesRef.current.find((m) => m.id === id);
       if (!target) return;
-      await upsertEncryptedSelfMessage(
-        profile.uid,
-        vaultKey,
-        { ...target, text, editedAt: new Date().toISOString() },
-        false
-      );
+      await editSelfMessage(profile.uid, vaultKey, target, text);
     },
     [profile.uid, vaultKey]
   );
@@ -451,6 +764,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
 
   const handleDeleteSelfMessage = useCallback(
     async (msg: SelfMessage) => {
+      setOptimisticSelfMsgs((prev) => prev.filter((m) => m.id !== msg.id));
       await deleteEncryptedSelfMessage(profile.uid, msg);
     },
     [profile.uid]
@@ -471,13 +785,90 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     [profile.uid, vaultKey]
   );
 
-  const handleAddFriendSubmit = (e: FormEvent) => {
+  // Message-first username lookup helpers
+  const startDmWithProfile = useCallback(
+    async (peer: PublicProfile) => {
+      if (vaultStatus !== "unlocked" || !vaultKey) {
+        emitUiHint("Unlock vault first", "Open Saved Space (Me) once to unlock your encryption key.", "warning");
+        navigate({ view: "me", tab: friendsTab });
+        return;
+      }
+      try {
+        const convId = await getOrCreateConversation(profile.uid, peer.uid, "pending");
+        setConvoQuery("");
+        navigate({ view: "dm", tab: friendsTab, conversationId: convId });
+      } catch (err) {
+        emitUiHint("Could not start chat", err instanceof Error ? err.message : "Try again.", "warning");
+      }
+    },
+    [profile.uid, vaultStatus, vaultKey, navigate, friendsTab]
+  );
+
+  const handleSidebarDirectLookup = useCallback(async () => {
+    if (!canOfferDirectLookup || sidebarLookupBusy) return;
+    setSidebarLookupBusy(true);
+    try {
+      const found = await lookupUserByUsername(cleanConvoQuery);
+      if (!found) {
+        emitUiHint("User not found", `No Nexus account matched @${cleanConvoQuery}.`, "warning");
+        return;
+      }
+      await startDmWithProfile(found);
+    } catch (err) {
+      emitUiHint("Lookup failed", err instanceof Error ? err.message : "Could not search user.", "warning");
+    } finally {
+      setSidebarLookupBusy(false);
+    }
+  }, [canOfferDirectLookup, sidebarLookupBusy, cleanConvoQuery, startDmWithProfile]);
+
+  const handleAddFriendLookup = async (e: FormEvent) => {
     e.preventDefault();
-    const target = addFriendInput.trim();
-    if (!target) return;
-    setAddFriendNotice(
-      `Friend requests aren't connected yet. Once enabled, you'll be able to add @${target.replace(/^@/, "")}.`
-    );
+    const cleaned = addFriendInput.trim().replace(/^@/, "");
+    setLookupError(null);
+    setAddFriendNotice(null);
+    setLookupResult(null);
+
+    if (!USERNAME_PATTERN.test(cleaned)) {
+      setLookupError("Enter a valid username (3–20 letters, numbers, or underscores).");
+      return;
+    }
+    if (cleaned.toLowerCase() === profile.usernameLower) {
+      setLookupError("That's your own username — use Saved Space (Me) in the sidebar.");
+      return;
+    }
+
+    setLookupBusy(true);
+    try {
+      const found = await lookupUserByUsername(cleaned);
+      if (!found) {
+        setLookupError(`No Nexus user found for "@${cleaned}".`);
+      } else {
+        setLookupResult(found);
+      }
+    } catch (err) {
+      setLookupError(err instanceof Error ? err.message : "Could not look up username.");
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleSendFriendRequestClick = async (peer: PublicProfile) => {
+    if (!vaultKey) {
+      emitUiHint("Unlock vault first", "Unlock your encrypted vault before sending friend requests.", "warning");
+      navigate({ view: "me", tab: friendsTab });
+      return;
+    }
+    setLookupBusy(true);
+    setAddFriendNotice(null);
+    try {
+      const res = await sendFriendRequest(profile.uid, vaultKey, { uid: peer.uid });
+      setAddFriendNotice(`Request sent to @${res.peer.username}! You can also message them immediately.`);
+      navigate({ view: "dm", tab: "pending", conversationId: res.conversationId });
+    } catch (err) {
+      setLookupError(err instanceof Error ? err.message : "Could not send request.");
+    } finally {
+      setLookupBusy(false);
+    }
   };
 
   const handleConfirmLogout = async () => {
@@ -489,7 +880,98 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
     }
   };
 
-  const topTitle = activeView === "friends" ? "Friends" : `${displayName} (Me)`;
+  const handleToggleNativePerm = () => {
+    void requestNotificationPermission().then((status) => {
+      setNotifPermissionGranted(status === "granted");
+    });
+  };
+
+  const topTitle =
+    activeView === "friends"
+      ? "Friends"
+      : activeView === "me"
+        ? `${displayName} (Me)`
+        : `@${activeConversation?.peerProfile?.username || "Direct Message"}`;
+
+  const renderFriendRow = (conv: ConversationSummary, variant: "friend" | "pending" | "request") => {
+    const uname = conv.peerProfile?.username || "User";
+    const init = uname.charAt(0).toUpperCase();
+    return (
+      <div key={conv.id} className="dash-friend-row">
+        <button
+          type="button"
+          className="dash-friend-row-main"
+          onClick={() => navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })}
+        >
+          <div className="dash-avatar dash-avatar--sm dash-avatar--on-card">
+            <span>{init}</span>
+            {conv.peerOnline && <span className="dash-online-dot" aria-hidden="true" />}
+          </div>
+          <div className="dash-friend-row-copy">
+            <span className="dash-friend-row-name">
+              @{uname}
+              {conv.muted && <BellOff size={11} strokeWidth={2} className="dash-muted-icon" />}
+            </span>
+            <span className="dash-friend-row-sub">
+              {variant === "request"
+                ? "Incoming message request"
+                : variant === "pending"
+                  ? "Request pending"
+                  : conv.peerOnline
+                    ? "Online"
+                    : "Offline"}
+            </span>
+          </div>
+        </button>
+
+        <div className="dash-friend-row-actions">
+          {variant === "request" ? (
+            <>
+              <button
+                type="button"
+                className="dash-primary-pill dash-primary-pill--sm"
+                onClick={() =>
+                  void acceptRequest(profile.uid, conv.id).catch((e) =>
+                    emitUiHint("Error", e instanceof Error ? e.message : "Could not accept.", "warning")
+                  )
+                }
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                className="dash-pill-secondary dash-pill-secondary--sm"
+                onClick={() =>
+                  void declineRequest(profile.uid, conv.id).catch((e) =>
+                    emitUiHint("Error", e instanceof Error ? e.message : "Could not decline.", "warning")
+                  )
+                }
+              >
+                Decline
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="dash-circle-action dash-tooltip-btn"
+              data-tooltip="Message"
+              aria-label={`Message ${uname}`}
+              onClick={() => navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })}
+            >
+              <MessageSquare size={13.5} strokeWidth={1.9} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const rightPanelOpen =
+    activeView === "friends"
+      ? true
+      : activeView === "me"
+        ? savedSpaceOpen
+        : dmInfoOpen;
 
   return (
     <div
@@ -541,14 +1023,22 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             <Users size={15} strokeWidth={2} className="mobile-only-inline" aria-hidden="true" />
           ) : (
             <span className="dash-topbar-dot-initial mobile-only-inline" aria-hidden="true">
-              {initial}
+              {activeView === "me"
+                ? initial
+                : (activeConversation?.peerProfile?.username || "D").charAt(0).toUpperCase()}
             </span>
           )}
           <span className="dash-topbar-title">{topTitle}</span>
         </div>
 
         <div className="dash-topbar-right">
-          <button type="button" className="dash-icon-btn" aria-label="Inbox" title="Inbox">
+          <button
+            type="button"
+            className="dash-icon-btn"
+            aria-label="Message requests"
+            title="Message Requests"
+            onClick={() => navigate({ view: "friends", tab: "requests" })}
+          >
             <Inbox size={14} strokeWidth={1.9} />
           </button>
           <button type="button" className="dash-icon-btn" aria-label="Help" title="Help">
@@ -559,250 +1049,420 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
         </div>
       </header>
 
-      {/* Modern Modular Bento Workspace on Pure Black (Desktop) / Drawer Shell (Mobile) */}
+      {/* Modern Modular Bento Workspace */}
       <div className={`dash-bento-grid ${mobileSidebarOpen ? "is-mobile-nav-open" : ""}`}>
         <div className="dash-nav-drawer">
-        {/* 1. Floating Server Rail */}
-        <nav aria-label="Workspaces" className="dash-rail">
-          <div className="dash-rail-top">
-            <div className="dash-rail-item-wrap">
-              <span className="dash-rail-indicator" aria-hidden="true" />
+          {/* 1. Floating Server Rail */}
+          <nav aria-label="Workspaces" className="dash-rail">
+            <div className="dash-rail-top">
+              <div className="dash-rail-item-wrap">
+                <span className="dash-rail-indicator" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="dash-rail-home"
+                  onClick={() => navigate({ view: "friends", tab: "online" })}
+                  aria-label="Nexus Home"
+                  title="Nexus Home"
+                >
+                  <span>N</span>
+                </button>
+              </div>
+
+              <div className="dash-rail-divider" aria-hidden="true" />
+
               <button
                 type="button"
-                className="dash-rail-home"
-                onClick={() => navigate("friends")}
-                aria-label="Nexus Home"
-                title="Nexus Home"
+                className="dash-rail-add"
+                aria-label="Start new message"
+                title="Message someone"
+                onClick={() => navigate({ view: "friends", tab: "add" })}
               >
-                <span>N</span>
+                <Plus size={17} strokeWidth={1.9} />
               </button>
             </div>
-
-            <div className="dash-rail-divider" aria-hidden="true" />
 
             <button
               type="button"
-              className="dash-rail-add"
-              aria-label="Add workspace"
-              title="Add workspace"
+              className="dash-rail-explore"
+              aria-label="Explore workspaces"
+              title="Explore workspaces"
             >
-              <Plus size={17} strokeWidth={1.9} />
+              <Compass size={17} strokeWidth={1.8} />
             </button>
-          </div>
+          </nav>
 
-          <button
-            type="button"
-            className="dash-rail-explore"
-            aria-label="Explore workspaces"
-            title="Explore workspaces"
-          >
-            <Compass size={17} strokeWidth={1.8} />
-          </button>
-        </nav>
-
-        {/* 2. Direct Messages Sidebar */}
-        <aside aria-label="Direct messages" className="dash-sidebar">
-          <div className="dash-sidebar-top">
-            <form
-              role="search"
-              className="dash-input-box dash-sidebar-search"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (showSelfDmRow) navigate("me");
-              }}
-            >
-              <Search size={13} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
-              <input
-                id="conversation-search"
-                type="search"
-                aria-label="Find or start a conversation"
-                placeholder="Find or start a conversation"
-                value={convoQuery}
-                onChange={(e) => setConvoQuery(e.target.value)}
-              />
-              {convoQuery && (
-                <button
-                  type="button"
-                  className="dash-input-clear"
-                  aria-label="Clear conversation search"
-                  onClick={() => setConvoQuery("")}
-                >
-                  <X size={13} strokeWidth={2} />
-                </button>
-              )}
-            </form>
-
-            <div className="dash-nav-group">
-              <button
-                type="button"
-                className={`dash-nav-item ${activeView === "friends" ? "is-active" : ""}`}
-                onClick={() => navigate("friends")}
+          {/* 2. Direct Messages Sidebar */}
+          <aside aria-label="Direct messages" className="dash-sidebar">
+            <div className="dash-sidebar-top">
+              <form
+                role="search"
+                className="dash-input-box dash-sidebar-search"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (canOfferDirectLookup) {
+                    void handleSidebarDirectLookup();
+                  } else if (filteredSidebarConvos.length > 0 && cleanConvoQuery) {
+                    navigate({
+                      view: "dm",
+                      tab: friendsTab,
+                      conversationId: filteredSidebarConvos[0].id,
+                    });
+                  } else if (showSelfDmRow) {
+                    navigate({ view: "me", tab: friendsTab });
+                  }
+                }}
               >
-                <span className="dash-nav-item-label">
-                  <Users size={15} strokeWidth={1.9} />
-                  <span>Friends</span>
-                </span>
-                {activeView === "friends" && <span className="dash-active-dot" aria-hidden="true" />}
-              </button>
-            </div>
-
-            <div className="dash-dm-section">
-              <div className="dash-dm-section-head">
-                <span className="dash-label-caps">DIRECT MESSAGES</span>
-                <button
-                  type="button"
-                  className="dash-dm-plus-btn"
-                  aria-label="Create direct message"
-                  title="Add a friend to start a DM"
-                  onClick={() => navigate("friends", "add")}
-                >
-                  <Plus size={14} strokeWidth={2} />
-                </button>
-              </div>
-
-              <div className="dash-dm-entries">
-                {showSelfDmRow ? (
+                <Search size={13} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+                <input
+                  id="conversation-search"
+                  type="search"
+                  aria-label="Find or start a conversation"
+                  placeholder="Find or start a conversation"
+                  value={convoQuery}
+                  onChange={(e) => setConvoQuery(e.target.value)}
+                />
+                {convoQuery && (
                   <button
                     type="button"
-                    className={`dash-dm-item ${activeView === "me" ? "is-active" : ""}`}
-                    onClick={() => navigate("me")}
+                    className="dash-input-clear"
+                    aria-label="Clear conversation search"
+                    onClick={() => setConvoQuery("")}
                   >
-                    <div
-                      className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                      role="img"
-                      aria-label={`${displayName} avatar`}
+                    <X size={13} strokeWidth={2} />
+                  </button>
+                )}
+              </form>
+
+              <div className="dash-nav-group">
+                <button
+                  type="button"
+                  className={`dash-nav-item ${activeView === "friends" ? "is-active" : ""}`}
+                  onClick={() => navigate({ view: "friends", tab: friendsTab })}
+                >
+                  <span className="dash-nav-item-label">
+                    <Users size={15} strokeWidth={1.9} />
+                    <span>Friends</span>
+                  </span>
+                  {incomingRequests.length > 0 ? (
+                    <span className="dash-dm-unread-pill">{incomingRequests.length}</span>
+                  ) : (
+                    activeView === "friends" && <span className="dash-active-dot" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+
+              <div className="dash-dm-section">
+                <div className="dash-dm-section-head">
+                  <span className="dash-label-caps">DIRECT MESSAGES</span>
+                  <button
+                    type="button"
+                    className="dash-dm-plus-btn"
+                    aria-label="Start a new direct message"
+                    title="Message any Nexus user"
+                    onClick={() => navigate({ view: "friends", tab: "add" })}
+                  >
+                    <Plus size={14} strokeWidth={2} />
+                  </button>
+                </div>
+
+                <div className="dash-dm-entries">
+                  {canOfferDirectLookup && (
+                    <button
+                      type="button"
+                      className="dash-dm-item dash-dm-lookup-cta"
+                      disabled={sidebarLookupBusy}
+                      onClick={() => void handleSidebarDirectLookup()}
                     >
-                      <span>{initial}</span>
-                      <span className="dash-online-dot" aria-hidden="true" />
+                      <div className="dash-avatar dash-avatar--sm dash-avatar--on-black">
+                        {sidebarLookupBusy ? (
+                          <Loader2 size={12} className="is-spinning" />
+                        ) : (
+                          <MessageSquarePlus size={13} strokeWidth={2} />
+                        )}
+                      </div>
+                      <div className="dash-dm-item-meta">
+                        <span className="dash-dm-item-name">Message @{cleanConvoQuery}</span>
+                      </div>
+                    </button>
+                  )}
+
+                  {showSelfDmRow && (
+                    <button
+                      type="button"
+                      className={`dash-dm-item ${activeView === "me" ? "is-active" : ""}`}
+                      onClick={() => navigate({ view: "me", tab: friendsTab })}
+                    >
+                      <div
+                        className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
+                        role="img"
+                        aria-label={`${displayName} avatar`}
+                      >
+                        <span>{initial}</span>
+                        <span className="dash-online-dot" aria-hidden="true" />
+                      </div>
+                      <div className="dash-dm-item-meta">
+                        <span className="dash-dm-item-name">{displayName}</span>
+                        <span className="dash-dm-item-tag">(Me)</span>
+                      </div>
+                      {activeView === "me" ? (
+                        <span className="dash-active-dot" aria-hidden="true" />
+                      ) : (
+                        mergedSelfMessages.length > 0 && (
+                          <span className="dash-dm-count">{mergedSelfMessages.length}</span>
+                        )
+                      )}
+                    </button>
+                  )}
+
+                  {filteredSidebarConvos.map((conv) => {
+                    const uname = conv.peerProfile?.username || "User";
+                    const init = uname.charAt(0).toUpperCase();
+                    const isActive = activeView === "dm" && activeConversationId === conv.id;
+                    const isReq = conv.status === "pending" && conv.recipientUid === profile.uid;
+                    const preview =
+                      conv.lastMessagePreviewText ||
+                      (conv.lastMessageEncrypted ? "Encrypted message" : isReq ? "Message request" : "Start chatting");
+
+                    return (
+                      <button
+                        key={conv.id}
+                        type="button"
+                        className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
+                        onClick={() =>
+                          navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })
+                        }
+                      >
+                        <div
+                          className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
+                        >
+                          <span>{init}</span>
+                          {conv.peerOnline && <span className="dash-online-dot" aria-hidden="true" />}
+                        </div>
+                        <div className="dash-dm-item-col">
+                          <div className="dash-dm-item-top">
+                            <span className="dash-dm-item-name">@{uname}</span>
+                            {isReq && <span className="dash-dm-req-tag">REQ</span>}
+                            {conv.lastMessageAt > 0 && (
+                              <span className="dash-dm-item-time">
+                                {formatShortTime(conv.lastMessageAt)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="dash-dm-item-bottom">
+                            <span className="dash-dm-item-preview">{preview}</span>
+                            {conv.muted && (
+                              <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
+                            )}
+                            {conv.unreadCount > 0 && !isActive && (
+                              <span className="dash-dm-unread-pill">{conv.unreadCount}</span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {!showSelfDmRow && filteredSidebarConvos.length === 0 && !canOfferDirectLookup && (
+                    <p className="dash-dm-no-match">
+                      No match. Type a username (3–20 chars) to start a new DM.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="dash-user-card-wrap" ref={popoverRef}>
+              {settingsOpen && (
+                <div className="dash-settings-popover" role="dialog" aria-label="Account & preferences">
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setFreshRecoveryKey(null);
+                      setRecoveryModalOpen(true);
+                    }}
+                  >
+                    <KeyRound size={14} strokeWidth={2} />
+                    <span>Vault &amp; Recovery Key</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => setNotifPrefsOpen((p) => !p)}
+                  >
+                    {notifPrefs.enabled ? <Bell size={14} strokeWidth={2} /> : <BellOff size={14} strokeWidth={2} />}
+                    <span>Notifications</span>
+                  </button>
+
+                  {notifPrefsOpen && (
+                    <div className="dash-notif-prefs-box">
+                      <label className="dash-pref-toggle">
+                        <span>In-app toasts</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.enabled}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ enabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.enabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      <label className="dash-pref-toggle">
+                        <span>Message previews</span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.showPreview}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ showPreview: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.showPreview ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      <label className="dash-pref-toggle">
+                        <span>
+                          {notifPrefs.soundEnabled ? <Volume2 size={11} /> : <VolumeX size={11} />}
+                          {" "}Sound chime
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={notifPrefs.soundEnabled}
+                          onChange={(e) =>
+                            updateNotificationPreferences({ soundEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${notifPrefs.soundEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+
+                      {notifPermissionGranted ? (
+                        <div className="dash-pref-status">
+                          <Check size={11} strokeWidth={2.4} />
+                          <span>System alerts enabled</span>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="dash-pref-perm-btn"
+                          onClick={handleToggleNativePerm}
+                        >
+                          Enable system notifications
+                        </button>
+                      )}
                     </div>
-                    <div className="dash-dm-item-meta">
-                      <span className="dash-dm-item-name">{displayName}</span>
-                      <span className="dash-dm-item-tag">(Me)</span>
-                    </div>
-                    {activeView === "me" ? (
-                      <span className="dash-active-dot" aria-hidden="true" />
+                  )}
+
+                  <div className="dash-popover-divider" />
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    disabled={loggingOut}
+                    onClick={() => void handleConfirmLogout()}
+                  >
+                    <LogOut size={14} strokeWidth={2} />
+                    <span>{loggingOut ? "Logging out..." : "Log Out"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left dash-popover-btn--danger"
+                    disabled={loggingOut}
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setDeleteModalOpen(true);
+                    }}
+                  >
+                    <Trash2 size={14} strokeWidth={2} />
+                    <span>Delete Account</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="dash-user-card">
+                <div className="dash-user-identity">
+                  <div
+                    className="dash-avatar dash-avatar--sm dash-avatar--on-card"
+                    role="img"
+                    aria-label={`${displayName} avatar`}
+                  >
+                    <span>{initial}</span>
+                    <span className="dash-online-dot" aria-hidden="true" />
+                  </div>
+                  <div className="dash-user-text">
+                    <span className="dash-user-name">{displayName}</span>
+                    <span className="dash-user-status">Online</span>
+                  </div>
+                </div>
+
+                <div className="dash-user-actions">
+                  <button
+                    type="button"
+                    className={`dash-icon-btn ${muted ? "is-toggled" : ""}`}
+                    aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+                    aria-pressed={muted}
+                    title={muted ? "Unmute" : "Mute"}
+                    onClick={() => setMuted((prev) => !prev)}
+                  >
+                    {muted ? <MicOff size={13.5} strokeWidth={1.9} /> : <Mic size={13.5} strokeWidth={1.9} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`dash-icon-btn ${deafened ? "is-toggled" : ""}`}
+                    aria-label={deafened ? "Undeafen audio" : "Deafen audio"}
+                    aria-pressed={deafened}
+                    title={deafened ? "Undeafen" : "Deafen"}
+                    onClick={() => setDeafened((prev) => !prev)}
+                  >
+                    {deafened ? (
+                      <HeadphoneOff size={13.5} strokeWidth={1.9} />
                     ) : (
-                      selfMessages.length > 0 && (
-                        <span className="dash-dm-count">{selfMessages.length}</span>
-                      )
+                      <Headphones size={13.5} strokeWidth={1.9} />
                     )}
                   </button>
-                ) : (
-                  <p className="dash-dm-no-match">No matching conversations</p>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="dash-user-card-wrap" ref={popoverRef}>
-            {settingsOpen && (
-              <div className="dash-settings-popover" role="dialog" aria-label="Account actions">
-                <button
-                  type="button"
-                  className="dash-popover-btn"
-                  disabled={loggingOut}
-                  onClick={() => void handleConfirmLogout()}
-                >
-                  <LogOut size={15} strokeWidth={2} />
-                  <span>{loggingOut ? "Logging out..." : "Log Out"}</span>
-                </button>
-                <div className="dash-popover-divider" />
-                <button
-                  type="button"
-                  className="dash-popover-btn dash-popover-btn--danger"
-                  disabled={loggingOut}
-                  onClick={() => {
-                    setSettingsOpen(false);
-                    setMobileSidebarOpen(false);
-                    setDeleteModalOpen(true);
-                  }}
-                >
-                  <Trash2 size={15} strokeWidth={2} />
-                  <span>Delete Account</span>
-                </button>
-              </div>
-            )}
-
-            <div className="dash-user-card">
-              <div className="dash-user-identity">
-                <div
-                  className="dash-avatar dash-avatar--sm dash-avatar--on-card"
-                  role="img"
-                  aria-label={`${displayName} avatar`}
-                >
-                  <span>{initial}</span>
-                  <span className="dash-online-dot" aria-hidden="true" />
-                </div>
-                <div className="dash-user-text">
-                  <span className="dash-user-name">{displayName}</span>
-                  <span className="dash-user-status">Online</span>
+                  <button
+                    type="button"
+                    className={`dash-icon-btn ${settingsOpen ? "is-open" : ""}`}
+                    aria-label="User settings"
+                    aria-expanded={settingsOpen}
+                    title="User Settings"
+                    onClick={() => setSettingsOpen((prev) => !prev)}
+                  >
+                    <Settings size={13.5} strokeWidth={1.9} />
+                  </button>
                 </div>
               </div>
-
-              <div className="dash-user-actions">
-                <button
-                  type="button"
-                  className={`dash-icon-btn ${muted ? "is-toggled" : ""}`}
-                  aria-label={muted ? "Unmute microphone" : "Mute microphone"}
-                  aria-pressed={muted}
-                  title={muted ? "Unmute" : "Mute"}
-                  onClick={() => setMuted((prev) => !prev)}
-                >
-                  {muted ? (
-                    <MicOff size={13.5} strokeWidth={1.9} />
-                  ) : (
-                    <Mic size={13.5} strokeWidth={1.9} />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className={`dash-icon-btn ${deafened ? "is-toggled" : ""}`}
-                  aria-label={deafened ? "Undeafen audio" : "Deafen audio"}
-                  aria-pressed={deafened}
-                  title={deafened ? "Undeafen" : "Deafen"}
-                  onClick={() => setDeafened((prev) => !prev)}
-                >
-                  {deafened ? (
-                    <HeadphoneOff size={13.5} strokeWidth={1.9} />
-                  ) : (
-                    <Headphones size={13.5} strokeWidth={1.9} />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className={`dash-icon-btn ${settingsOpen ? "is-open" : ""}`}
-                  aria-label="User settings"
-                  aria-expanded={settingsOpen}
-                  title="User Settings"
-                  onClick={() => setSettingsOpen((prev) => !prev)}
-                >
-                  <Settings size={13.5} strokeWidth={1.9} />
-                </button>
-              </div>
             </div>
-          </div>
-        </aside>
+          </aside>
         </div>
 
-        {/* 3 & 4. Main Workspace + Smooth Toggleable Right Context Drawer */}
+        {/* 3 & 4. Main Workspace + Right Context Drawer */}
         <div className="dash-stage-wrap">
           <main className="dash-main">
             {activeView === "friends" ? (
               <>
-                <div className="dash-main-header">
+                <div className="dash-main-header dash-friends-header">
                   <div className="dash-main-header-left">
                     <div className="dash-title-group">
                       <Users size={16} strokeWidth={1.9} aria-hidden="true" />
                       <h1 className="dash-headline-md">Friends</h1>
                     </div>
 
-                    <div role="tablist" aria-label="Friend filters" className="dash-segmented">
+                    <div role="tablist" aria-label="Friend filters" className="dash-segmented dash-friends-tabs">
                       <button
                         role="tab"
                         type="button"
                         aria-selected={friendsTab === "online"}
                         className={`dash-seg-tab ${friendsTab === "online" ? "is-active" : ""}`}
-                        onClick={() => navigate("friends", "online")}
+                        onClick={() => navigate({ view: "friends", tab: "online" })}
                       >
                         Online
                       </button>
@@ -811,9 +1471,30 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                         type="button"
                         aria-selected={friendsTab === "all"}
                         className={`dash-seg-tab ${friendsTab === "all" ? "is-active" : ""}`}
-                        onClick={() => navigate("friends", "all")}
+                        onClick={() => navigate({ view: "friends", tab: "all" })}
                       >
                         All
+                      </button>
+                      <button
+                        role="tab"
+                        type="button"
+                        aria-selected={friendsTab === "pending"}
+                        className={`dash-seg-tab ${friendsTab === "pending" ? "is-active" : ""}`}
+                        onClick={() => navigate({ view: "friends", tab: "pending" })}
+                      >
+                        Pending
+                      </button>
+                      <button
+                        role="tab"
+                        type="button"
+                        aria-selected={friendsTab === "requests"}
+                        className={`dash-seg-tab dash-seg-tab--badge ${friendsTab === "requests" ? "is-active" : ""}`}
+                        onClick={() => navigate({ view: "friends", tab: "requests" })}
+                      >
+                        <span>Requests</span>
+                        {incomingRequests.length > 0 && (
+                          <span className="dash-tab-badge">{incomingRequests.length}</span>
+                        )}
                       </button>
                     </div>
                   </div>
@@ -821,18 +1502,8 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   <div className="dash-main-header-right">
                     <button
                       type="button"
-                      className="dash-circle-action dash-tooltip-btn"
-                      data-tooltip="New group DM"
-                      aria-label="New group DM"
-                      onClick={() => navigate("friends", "add")}
-                    >
-                      <MessageSquarePlus size={14} strokeWidth={1.9} />
-                    </button>
-
-                    <button
-                      type="button"
                       className={`dash-primary-pill ${friendsTab === "add" ? "is-active-tab" : ""}`}
-                      onClick={() => navigate("friends", "add")}
+                      onClick={() => navigate({ view: "friends", tab: "add" })}
                     >
                       <UserPlus size={13.5} strokeWidth={2.1} aria-hidden="true" />
                       <span>Add Friend</span>
@@ -844,17 +1515,12 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   <section role="tabpanel" className="dash-friends-panel">
                     <div className="dash-search-status-row">
                       <div className="dash-input-box dash-friends-search">
-                        <Search
-                          size={14}
-                          strokeWidth={1.9}
-                          className="dash-input-icon"
-                          aria-hidden="true"
-                        />
+                        <Search size={14} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
                         <input
                           id="friends-search"
                           type="search"
                           aria-label="Search friends"
-                          placeholder="Search"
+                          placeholder="Search friends"
                           value={friendsSearch}
                           onChange={(e) => setFriendsSearch(e.target.value)}
                         />
@@ -869,88 +1535,237 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                           </button>
                         )}
                       </div>
-
-                      <span className="dash-count-pill">ONLINE — 0</span>
+                      <span className="dash-count-pill">ONLINE — {onlineFriends.length}</span>
                     </div>
 
-                    <div className="dash-empty-center">
-                      <article className="dash-empty-card">
-                        <div className="dash-empty-icon-well">
-                          <UserSearch size={18} strokeWidth={1.8} aria-hidden="true" />
-                        </div>
-                        <div className="dash-empty-copy">
-                          <h2>No one is online right now.</h2>
-                          <p>
-                            When your friends come online, they&apos;ll appear here for quick chat
-                            or voice.
-                          </p>
-                        </div>
-                      </article>
-                    </div>
+                    {filterFriendsList(onlineFriends).length > 0 ? (
+                      <div className="dash-friends-list">
+                        {filterFriendsList(onlineFriends).map((c) => renderFriendRow(c, "friend"))}
+                      </div>
+                    ) : (
+                      <div className="dash-empty-center">
+                        <article className="dash-empty-card">
+                          <div className="dash-empty-icon-well">
+                            <UserSearch size={18} strokeWidth={1.8} aria-hidden="true" />
+                          </div>
+                          <div className="dash-empty-copy">
+                            <h2>No one is online right now.</h2>
+                            <p>Message any registered user first by username or check All Friends.</p>
+                          </div>
+                          <button
+                            type="button"
+                            className="dash-primary-pill dash-primary-pill--sm"
+                            onClick={() => navigate({ view: "friends", tab: "add" })}
+                          >
+                            <MessageSquarePlus size={13} strokeWidth={2} />
+                            <span>Start a DM</span>
+                          </button>
+                        </article>
+                      </div>
+                    )}
                   </section>
                 )}
 
                 {friendsTab === "all" && (
                   <section role="tabpanel" className="dash-friends-panel">
-                    <div className="dash-all-header">
-                      <span className="dash-label-caps dash-tabular">ALL FRIENDS — 0</span>
+                    <div className="dash-search-status-row">
+                      <div className="dash-input-box dash-friends-search">
+                        <Search size={14} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+                        <input
+                          type="search"
+                          aria-label="Search all friends"
+                          placeholder="Search all friends"
+                          value={friendsSearch}
+                          onChange={(e) => setFriendsSearch(e.target.value)}
+                        />
+                        {friendsSearch && (
+                          <button
+                            type="button"
+                            className="dash-input-clear"
+                            onClick={() => setFriendsSearch("")}
+                          >
+                            <X size={13} strokeWidth={2} />
+                          </button>
+                        )}
+                      </div>
+                      <span className="dash-count-pill dash-tabular">ALL — {acceptedFriends.length}</span>
                     </div>
 
-                    <div className="dash-empty-center">
-                      <article className="dash-empty-card">
-                        <div className="dash-empty-icon-well">
-                          <UserPlus size={18} strokeWidth={1.8} aria-hidden="true" />
-                        </div>
-                        <div className="dash-empty-copy">
-                          <h2>Your friend list is empty.</h2>
-                          <p>Add someone by their username to start a direct conversation.</p>
-                        </div>
-                      </article>
+                    {filterFriendsList(acceptedFriends).length > 0 ? (
+                      <div className="dash-friends-list">
+                        {filterFriendsList(acceptedFriends).map((c) => renderFriendRow(c, "friend"))}
+                      </div>
+                    ) : (
+                      <div className="dash-empty-center">
+                        <article className="dash-empty-card">
+                          <div className="dash-empty-icon-well">
+                            <UserPlus size={18} strokeWidth={1.8} aria-hidden="true" />
+                          </div>
+                          <div className="dash-empty-copy">
+                            <h2>Your friend list is empty.</h2>
+                            <p>Look up someone by their Nexus username to start an E2EE conversation.</p>
+                          </div>
+                        </article>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {friendsTab === "pending" && (
+                  <section role="tabpanel" className="dash-friends-panel">
+                    <div className="dash-all-header">
+                      <span className="dash-label-caps dash-tabular">
+                        OUTGOING PENDING — {outgoingPending.length}
+                      </span>
                     </div>
+
+                    {outgoingPending.length > 0 ? (
+                      <div className="dash-friends-list">
+                        {outgoingPending.map((c) => renderFriendRow(c, "pending"))}
+                      </div>
+                    ) : (
+                      <div className="dash-empty-center">
+                        <article className="dash-empty-card">
+                          <div className="dash-empty-icon-well">
+                            <Users size={18} strokeWidth={1.8} aria-hidden="true" />
+                          </div>
+                          <div className="dash-empty-copy">
+                            <h2>No pending outgoing requests.</h2>
+                            <p>When you message or add someone new, it appears here until they accept.</p>
+                          </div>
+                        </article>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {friendsTab === "requests" && (
+                  <section role="tabpanel" className="dash-friends-panel">
+                    <div className="dash-all-header">
+                      <span className="dash-label-caps dash-tabular">
+                        INCOMING REQUESTS — {incomingRequests.length}
+                      </span>
+                    </div>
+
+                    {incomingRequests.length > 0 ? (
+                      <div className="dash-friends-list">
+                        {incomingRequests.map((c) => renderFriendRow(c, "request"))}
+                      </div>
+                    ) : (
+                      <div className="dash-empty-center">
+                        <article className="dash-empty-card">
+                          <div className="dash-empty-icon-well">
+                            <Inbox size={18} strokeWidth={1.8} aria-hidden="true" />
+                          </div>
+                          <div className="dash-empty-copy">
+                            <h2>No incoming requests.</h2>
+                            <p>Message requests from other Nexus users will appear here for review.</p>
+                          </div>
+                        </article>
+                      </div>
+                    )}
                   </section>
                 )}
 
                 {friendsTab === "add" && (
                   <section role="tabpanel" className="dash-friends-panel dash-add-panel">
                     <div className="dash-add-heading">
-                      <h2>Add Friend</h2>
-                      <p>You can add friends with their Nexus username.</p>
+                      <h2>Find &amp; Message Someone</h2>
+                      <p>Search any registered Nexus username to start an end-to-end encrypted chat right away.</p>
                     </div>
 
-                    <form className="dash-add-form" onSubmit={handleAddFriendSubmit}>
+                    <form className="dash-add-form" onSubmit={(e) => void handleAddFriendLookup(e)}>
                       <input
+                        ref={addFriendInputRef}
                         type="text"
-                        aria-label="Enter a username"
-                        placeholder="You can add friends with their username."
+                        aria-label="Enter a Nexus username"
+                        placeholder="Enter username (e.g. alex_99)"
                         value={addFriendInput}
                         onChange={(e) => {
                           setAddFriendInput(e.target.value);
+                          if (lookupError) setLookupError(null);
                           if (addFriendNotice) setAddFriendNotice(null);
                         }}
                       />
                       <button
                         type="submit"
                         className="dash-primary-pill"
-                        disabled={!addFriendInput.trim()}
+                        disabled={!addFriendInput.trim() || lookupBusy}
                       >
-                        Send Request
+                        {lookupBusy ? <Loader2 size={13} className="is-spinning" /> : "Look up"}
                       </button>
                     </form>
+
+                    {lookupError && (
+                      <div className="dash-composer-error" role="alert">
+                        {lookupError}
+                      </div>
+                    )}
+
+                    {lookupResult && (
+                      <article className="dash-lookup-card">
+                        <div className="dash-lookup-card-left">
+                          <div className="dash-avatar dash-avatar--lg dash-avatar--on-card">
+                            <span>{lookupResult.username.charAt(0).toUpperCase()}</span>
+                          </div>
+                          <div className="dash-lookup-card-meta">
+                            <h3>@{lookupResult.username}</h3>
+                            <span className="dash-lookup-key-status">
+                              {lookupResult.identityPubKey ? (
+                                <>
+                                  <ShieldCheck size={12} strokeWidth={2.2} />
+                                  <span>E2EE ready</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Lock size={12} strokeWidth={2} />
+                                  <span>Awaiting device key</span>
+                                </>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="dash-lookup-card-actions">
+                          <button
+                            type="button"
+                            className="dash-primary-pill dash-primary-pill--sm"
+                            onClick={() => void startDmWithProfile(lookupResult)}
+                          >
+                            <MessageSquarePlus size={13} strokeWidth={2} />
+                            <span>Message</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="dash-pill-secondary dash-pill-secondary--sm"
+                            disabled={lookupBusy}
+                            onClick={() => void handleSendFriendRequestClick(lookupResult)}
+                          >
+                            <UserPlus size={13} strokeWidth={2} />
+                            <span>Send Request</span>
+                          </button>
+                        </div>
+                      </article>
+                    )}
 
                     {addFriendNotice && (
                       <div className="dash-inline-notice" role="status">
                         {addFriendNotice}
                       </div>
                     )}
+
+                    <div className="dash-privacy-footnote">
+                      <Lock size={11} strokeWidth={2} />
+                      <span>Exact username lookup only — emails are never exposed or searchable.</span>
+                    </div>
                   </section>
                 )}
               </>
-            ) : (
+            ) : activeView === "me" ? (
               <SelfDmView
                 uid={profile.uid}
                 displayName={displayName}
                 initial={initial}
-                messages={selfMessages}
+                messages={mergedSelfMessages}
                 vaultStatus={vaultStatus}
                 vaultKey={vaultKey}
                 vaultError={vaultError}
@@ -966,6 +1781,7 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                 skipDeleteConfirm={skipDeleteConfirm}
                 onConfirmSkipDelete={handleConfirmSkipDelete}
                 onSendMessage={handleSendSelfMessage}
+                onRetryMessage={handleRetrySelfMessage}
                 onEditMessage={handleEditSelfMessage}
                 onSaveNote={handleSaveNote}
                 onDeleteMessage={handleDeleteSelfMessage}
@@ -973,6 +1789,51 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                 focusMessageId={focusMessageId}
                 onFocusHandled={() => setFocusMessageId(null)}
               />
+            ) : activeConversation && vaultKey ? (
+              <FriendDmView
+                myUid={profile.uid}
+                myDisplayName={displayName}
+                conversation={activeConversation}
+                vaultKey={vaultKey}
+                infoPanelOpen={dmInfoOpen}
+                onToggleInfoPanel={() => setDmInfoOpen((prev) => !prev)}
+                onConversationClosed={() => navigate({ view: "friends", tab: "requests" })}
+                skipDeleteConfirm={skipDeleteConfirm}
+                onConfirmSkipDelete={handleConfirmSkipDelete}
+                onMessagesSnapshot={(msgs, fp, hasKey) => {
+                  setActiveDmMessages(msgs);
+                  setActiveDmFingerprint(fp);
+                  setActiveDmPeerHasKey(hasKey);
+                }}
+                focusMessageId={focusMessageId}
+                onFocusHandled={() => setFocusMessageId(null)}
+              />
+            ) : (
+              <div className="dash-vault-gate">
+                <div className="dash-vault-loading">
+                  {vaultStatus === "unlocked" ? (
+                    <>
+                      <Loader2 size={16} className="is-spinning" />
+                      <span>Loading conversation...</span>
+                    </>
+                  ) : (
+                    <article className="dash-vault-card">
+                      <div className="dash-empty-icon-well">
+                        <Lock size={18} strokeWidth={1.9} />
+                      </div>
+                      <h2>Unlock vault to open this chat</h2>
+                      <p>Open Saved Space (Me) once to unlock your trusted device key.</p>
+                      <button
+                        type="button"
+                        className="dash-primary-pill"
+                        onClick={() => navigate({ view: "me", tab: friendsTab })}
+                      >
+                        Go to Unlock
+                      </button>
+                    </article>
+                  )}
+                </div>
+              </div>
             )}
           </main>
 
@@ -980,11 +1841,11 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
             className={`dash-context-drawer ${
               activeView === "friends"
                 ? "is-friends-context is-open"
-                : savedSpaceOpen
+                : rightPanelOpen
                   ? "is-open"
                   : ""
             }`}
-            aria-hidden={activeView === "me" && !savedSpaceOpen}
+            aria-hidden={activeView !== "friends" && !rightPanelOpen}
           >
             <div className="dash-context-drawer-inner">
               {activeView === "friends" ? (
@@ -994,23 +1855,47 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                     <span className="dash-quiet-dot" aria-hidden="true" />
                   </div>
 
-                  <article className="dash-quiet-card">
-                    <div className="dash-quiet-icon-well">
-                      <Activity size={16} strokeWidth={1.8} aria-hidden="true" />
+                  {onlineFriends.length > 0 ? (
+                    <div className="dash-pinned-list">
+                      {onlineFriends.map((c) => {
+                        const uname = c.peerProfile?.username || "User";
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            className="dash-active-now-row"
+                            onClick={() =>
+                              navigate({ view: "dm", tab: friendsTab, conversationId: c.id })
+                            }
+                          >
+                            <div className="dash-avatar dash-avatar--sm dash-avatar--on-card">
+                              <span>{uname.charAt(0).toUpperCase()}</span>
+                              <span className="dash-online-dot" aria-hidden="true" />
+                            </div>
+                            <div className="dash-friend-row-copy">
+                              <span className="dash-friend-row-name">@{uname}</span>
+                              <span className="dash-friend-row-sub">Online · Tap to chat</span>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
-                    <h3>It&apos;s quiet for now...</h3>
-                    <p>
-                      When a friend starts an activity—like playing a game or hanging out on
-                      voice—we&apos;ll show it here!
-                    </p>
-                  </article>
+                  ) : (
+                    <article className="dash-quiet-card">
+                      <div className="dash-quiet-icon-well">
+                        <Activity size={16} strokeWidth={1.8} aria-hidden="true" />
+                      </div>
+                      <h3>It&apos;s quiet for now...</h3>
+                      <p>When a friend comes online, they&apos;ll appear here for instant E2EE chat.</p>
+                    </article>
+                  )}
                 </aside>
-              ) : (
+              ) : activeView === "me" ? (
                 <SelfDmInfoPanel
                   displayName={displayName}
                   username={profile.username}
                   initial={initial}
-                  messages={selfMessages}
+                  messages={mergedSelfMessages}
                   hasRecoveryKey={Boolean(vaultRecovery)}
                   recoveryKeyId={vaultRecovery?.keyId}
                   onOpenRecoveryModal={() => {
@@ -1019,29 +1904,77 @@ export function Dashboard({ profile, onLogout, onAccountDeleted }: DashboardProp
                   }}
                   onJumpToMessage={(id) => {
                     setFocusMessageId(id);
-                    if (window.matchMedia("(max-width: 820px)").matches) {
-                      setSavedSpaceOpen(false);
-                    }
+                    if (isMobileViewport()) setSavedSpaceOpen(false);
                   }}
                   onTogglePin={(id) => void handleTogglePin(id)}
                   onRemoveNote={(id) => void handleSaveNote(id, undefined)}
                 />
+              ) : (
+                activeConversation &&
+                vaultKey && (
+                  <FriendDmInfoPanel
+                    conversation={activeConversation}
+                    messages={activeDmMessages}
+                    safetyFingerprint={activeDmFingerprint}
+                    peerHasKey={activeDmPeerHasKey}
+                    onToggleMute={() => {
+                      const next = !activeConversation.muted;
+                      toggleMuteConversation(activeConversation.id);
+                      void setConversationMuted(profile.uid, activeConversation.id, next);
+                    }}
+                    onToggleBlock={() => {
+                      if (activeConversation.status === "blocked") {
+                        void unblockUser(profile.uid, activeConversation.id);
+                      } else {
+                        void blockUser(profile.uid, activeConversation.id);
+                      }
+                    }}
+                    onRemoveFriend={() => {
+                      void removeFriend(profile.uid, activeConversation.id).then(() => {
+                        emitUiHint("Friend removed", "Removed from your friends list.");
+                        navigate({ view: "friends", tab: "all" });
+                      });
+                    }}
+                    onJumpToMessage={(id) => {
+                      setFocusMessageId(id);
+                      if (isMobileViewport()) setDmInfoOpen(false);
+                    }}
+                    onTogglePin={(msg) => {
+                      void togglePinDmMessage(
+                        profile.uid,
+                        activeConversation.id,
+                        msg.id,
+                        !msg.pinned
+                      );
+                    }}
+                    onRemoveNote={(msgId) => {
+                      void setDmMessageNote(
+                        profile.uid,
+                        vaultKey,
+                        activeConversation.id,
+                        msgId,
+                        ""
+                      );
+                    }}
+                  />
+                )
               )}
             </div>
           </div>
         </div>
       </div>
 
-      {(mobileSidebarOpen || (activeView === "me" && savedSpaceOpen)) && (
+      {(mobileSidebarOpen ||
+        (activeView === "me" && savedSpaceOpen) ||
+        (activeView === "dm" && dmInfoOpen)) && (
         <button
           type="button"
           className="dash-mobile-backdrop"
           aria-label="Close panel"
           onClick={() => {
             setMobileSidebarOpen(false);
-            if (activeView === "me" && savedSpaceOpen) {
-              setSavedSpaceOpen(false);
-            }
+            if (activeView === "me" && savedSpaceOpen) setSavedSpaceOpen(false);
+            if (activeView === "dm" && dmInfoOpen) setDmInfoOpen(false);
           }}
         />
       )}

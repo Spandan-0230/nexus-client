@@ -28,9 +28,69 @@ const OTP_VERIFY_RATE_MAX_REQUESTS = 15;
 const STATUS_RATE_MAX_REQUESTS = 40;
 const RECOVER_LINK_RATE_MAX_REQUESTS = 15;
 const VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS = 5;
+const LOOKUP_RATE_MAX_REQUESTS = 60;
 
 const OTP_COLLECTION = "email_otps";
 const PENDING_DELETIONS_COLLECTION = "pending_deletions";
+const PUBLIC_PROFILES_COLLECTION = "public_profiles";
+const PRESENCE_COLLECTION = "presence";
+const CONVERSATIONS_COLLECTION = "conversations";
+const UID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+const DEFAULT_ALLOWED_ORIGINS = new Set<string>([
+  "https://nexus-client-eta.vercel.app",
+  "https://studio-9065238273-1cb46.firebaseapp.com",
+  "https://studio-9065238273-1cb46.web.app",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+  "tauri://localhost",
+  "http://localhost:1420",
+  "http://127.0.0.1:1420",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+]);
+
+function getAllowedOrigins(): Set<string> {
+  const extra = process.env.CORS_ALLOWED_ORIGINS;
+  if (!extra) return DEFAULT_ALLOWED_ORIGINS;
+  const set = new Set<string>(DEFAULT_ALLOWED_ORIGINS);
+  for (const item of extra.split(",")) {
+    const trimmed = item.trim();
+    if (trimmed) set.add(trimmed);
+  }
+  return set;
+}
+
+const ALLOWED_CORS_ORIGINS = getAllowedOrigins();
+
+interface IdentityPublicKeyJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+}
+
+function sanitizeIdentityPubKey(raw: unknown): IdentityPublicKeyJwk | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.kty !== "EC" || obj.crv !== "P-256") return null;
+  if (typeof obj.x !== "string" || obj.x.length < 32 || obj.x.length > 128) return null;
+  if (typeof obj.y !== "string" || obj.y.length < 32 || obj.y.length > 128) return null;
+  return { kty: "EC", crv: "P-256", x: obj.x, y: obj.y };
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function logServerError(context: string, err: unknown): void {
+  const code = extractFirebaseErrorCode(err);
+  const name = err instanceof Error ? err.name : typeof err;
+  console.error(`[nexus-server] ${context}`, { name, code: code || undefined });
+}
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 45 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
@@ -389,13 +449,16 @@ function renderVaultRecoveryKeyEmailHtml(
   );
 }
 
-async function verifyBearerIdToken(req: express.Request): Promise<admin.auth.DecodedIdToken | null> {
+async function verifyBearerIdToken(
+  req: express.Request,
+  checkRevoked = true
+): Promise<admin.auth.DecodedIdToken | null> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) return null;
   const token = header.slice("Bearer ".length).trim();
   if (!token) return null;
   try {
-    return await admin.auth().verifyIdToken(token, true);
+    return await admin.auth().verifyIdToken(token, checkRevoked);
   } catch {
     return null;
   }
@@ -410,6 +473,7 @@ async function verifyFirebasePassword(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(10000),
       body: JSON.stringify({
         email,
         password,
@@ -484,7 +548,38 @@ async function purgeAccountPermanently(
 
   const deletes: Promise<unknown>[] = [
     pendingRef.delete().catch(() => undefined),
+    db.collection(PUBLIC_PROFILES_COLLECTION).doc(uid).delete().catch(() => undefined),
+    db.collection(PRESENCE_COLLECTION).doc(uid).delete().catch(() => undefined),
   ];
+
+  // Clean dangling state in conversations (typing/unread/pending requests) while keeping peer history intact
+  const scrubConversations = db
+    .collection(CONVERSATIONS_COLLECTION)
+    .where("participants", "array-contains", uid)
+    .get()
+    .then(async (convSnap) => {
+      if (convSnap.empty) return;
+      const FieldValue = admin.firestore.FieldValue;
+      await Promise.all(
+        convSnap.docs.map((convDoc) => {
+          const data = convDoc.data() ?? {};
+          const patch: Record<string, unknown> = {
+            [`typing.${uid}`]: FieldValue.delete(),
+            [`unreadCounts.${uid}`]: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+          if (data.status === "pending") {
+            patch.status = "declined";
+          }
+          if (data.blockedBy === uid) {
+            patch.blockedBy = null;
+          }
+          return convDoc.ref.update(patch).catch(() => undefined);
+        })
+      );
+    })
+    .catch(() => undefined);
+  deletes.push(scrubConversations);
 
   if (emailLower) {
     for (const purpose of ["register", "delete", "recover"] as OtpPurpose[]) {
@@ -781,9 +876,27 @@ async function consumeScopedOtpCheck(opts: {
 initFirebaseAdmin();
 
 const app = express();
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
-app.use(cors({ methods: ["GET", "POST", "OPTIONS"] }));
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || ALLOWED_CORS_ORIGINS.has(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    maxAge: 86400,
+  })
+);
 app.use(express.json({ limit: "16kb" }));
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "nexus-auth-server" });
@@ -881,8 +994,8 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
       message: `Verification code sent to ${email}.`,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to send verification code.";
-    res.status(500).json({ error: message });
+    logServerError("email-otp/send", err);
+    res.status(500).json({ error: "Failed to send verification code. Please try again." });
   }
 });
 
@@ -983,6 +1096,7 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
     createdUid = userRecord.uid;
 
     const userRef = db.collection("users").doc(userRecord.uid);
+    const pubProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).doc(userRecord.uid);
     const serverNow = admin.firestore.FieldValue.serverTimestamp();
     const otpRefToDelete = check.otpRef;
 
@@ -1009,6 +1123,13 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
         providers: ["password"],
         setupComplete: true,
         createdAt: serverNow,
+        updatedAt: serverNow,
+      });
+
+      tx.set(pubProfileRef, {
+        uid: userRecord.uid,
+        username,
+        usernameLower,
         updatedAt: serverNow,
       });
 
@@ -1062,21 +1183,130 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
       return;
     }
 
-    const message = err instanceof Error ? err.message : "Failed to verify email and create account.";
-    res.status(500).json({ error: message });
+    logServerError("email-otp/verify", err);
+    res.status(500).json({ error: "Failed to verify email and create account. Please try again." });
+  }
+});
+
+/* ================= Privacy-Safe Exact Username Lookup ================= */
+
+app.get("/api/users/lookup", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("users-lookup-ip", clientIp, LOOKUP_RATE_MAX_REQUESTS)) {
+    res.status(429).json({ error: "Too many lookup requests. Please slow down." });
+    return;
+  }
+
+  // Read-only lookup of non-PII public profile; cryptographically verify JWT without extra Auth RPC
+  const decoded = await verifyBearerIdToken(req, false);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  if (isRateLimited("users-lookup-uid", decoded.uid, LOOKUP_RATE_MAX_REQUESTS)) {
+    res.status(429).json({ error: "Too many lookup requests. Please slow down." });
+    return;
+  }
+
+  const rawQuery = typeof req.query.username === "string" ? req.query.username.trim() : "";
+  const normalized = rawQuery.replace(/^@/, "").toLowerCase();
+  if (!USERNAME_REGEX.test(normalized)) {
+    res.status(400).json({
+      error: "Username must be 3–20 characters using letters, numbers, or underscores.",
+    });
+    return;
+  }
+
+  const db = admin.firestore();
+  try {
+    const unameSnap = await db.collection("usernames").doc(normalized).get();
+    if (!unameSnap.exists) {
+      res.status(404).json({ error: "User not found." });
+      return;
+    }
+
+    const targetUid = String(unameSnap.data()?.uid ?? "").trim();
+    if (!UID_REGEX.test(targetUid)) {
+      res.status(404).json({ error: "User not found." });
+      return;
+    }
+
+    const [pubSnap, pendingState] = await Promise.all([
+      db.collection(PUBLIC_PROFILES_COLLECTION).doc(targetUid).get(),
+      getActivePendingDeletion(targetUid),
+    ]);
+
+    if (pendingState.state !== "none") {
+      res.status(404).json({ error: "User not found." });
+      return;
+    }
+
+    if (pubSnap.exists) {
+      const pubData = pubSnap.data() ?? {};
+      res.json({
+        ok: true,
+        user: {
+          uid: targetUid,
+          username: String(pubData.username || normalized),
+          usernameLower: String(pubData.usernameLower || normalized).toLowerCase(),
+          identityPubKey: sanitizeIdentityPubKey(pubData.identityPubKey),
+        },
+      });
+      return;
+    }
+
+    // Legacy backfill path: read ONLY username from users/{uid} (NEVER expose email or providers)
+    const userSnap = await db.collection("users").doc(targetUid).get();
+    if (!userSnap.exists) {
+      res.status(404).json({ error: "User not found." });
+      return;
+    }
+
+    const username = String(userSnap.data()?.username || normalized);
+    const usernameLower = String(userSnap.data()?.usernameLower || normalized).toLowerCase();
+
+    void db
+      .collection(PUBLIC_PROFILES_COLLECTION)
+      .doc(targetUid)
+      .set(
+        {
+          uid: targetUid,
+          username,
+          usernameLower,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      )
+      .catch(() => undefined);
+
+    res.json({
+      ok: true,
+      user: {
+        uid: targetUid,
+        username,
+        usernameLower,
+        identityPubKey: null,
+      },
+    });
+  } catch (err) {
+    logServerError("users/lookup", err);
+    res.status(500).json({ error: "Could not look up user right now." });
   }
 });
 
 /* ================= Account Status & 7-Day Soft Deletion ================= */
 
-app.post("/api/auth/account/status", async (req, res) => {
+async function handleAccountStatus(req: express.Request, res: express.Response): Promise<void> {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
   if (isRateLimited("acct-status", clientIp, STATUS_RATE_MAX_REQUESTS)) {
     res.status(429).json({ error: "Too many status requests." });
     return;
   }
 
-  const decoded = await verifyBearerIdToken(req);
+  // Cryptographic JWT verification without redundant remote Auth RPC;
+  // Firestore pending_deletions/{uid} is read directly right below for immediate deletion status.
+  const decoded = await verifyBearerIdToken(req, false);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
     return;
@@ -1101,10 +1331,13 @@ app.post("/api/auth/account/status", async (req, res) => {
       requestedAt: state.data.requestedAt,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to check account status.";
-    res.status(500).json({ error: message });
+    logServerError("account/status", err);
+    res.status(500).json({ error: "Failed to check account status." });
   }
-});
+}
+
+app.get("/api/auth/account/status", handleAccountStatus);
+app.post("/api/auth/account/status", handleAccountStatus);
 
 app.post("/api/auth/account/delete/send-otp", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
@@ -1174,8 +1407,8 @@ app.post("/api/auth/account/delete/send-otp", async (req, res) => {
       message: `Deletion verification code sent to ${email}.`,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to send deletion verification code.";
-    res.status(500).json({ error: message });
+    logServerError("account/delete/send-otp", err);
+    res.status(500).json({ error: "Failed to send deletion verification code." });
   }
 });
 
@@ -1284,8 +1517,8 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
     if (lockRef) {
       await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
     }
-    const message = err instanceof Error ? err.message : "Failed to schedule account deletion.";
-    res.status(500).json({ error: message });
+    logServerError("account/delete/confirm", err);
+    res.status(500).json({ error: "Failed to schedule account deletion." });
   }
 });
 
@@ -1358,8 +1591,8 @@ app.post("/api/auth/account/recover/send-otp", async (req, res) => {
       message: `Recovery verification code sent to ${email}.`,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to send recovery code.";
-    res.status(500).json({ error: message });
+    logServerError("account/recover/send-otp", err);
+    res.status(500).json({ error: "Failed to send recovery code." });
   }
 });
 
@@ -1452,8 +1685,8 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
     if (lockRef) {
       await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
     }
-    const message = err instanceof Error ? err.message : "Failed to recover account.";
-    res.status(500).json({ error: message });
+    logServerError("account/recover/confirm", err);
+    res.status(500).json({ error: "Failed to recover account." });
   }
 });
 
@@ -1468,7 +1701,7 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
 
   const uid = typeof req.body?.uid === "string" ? req.body.uid.trim() : "";
   const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
-  if (!uid || !token || token.length < 20) {
+  if (!UID_REGEX.test(uid) || token.length < 20 || token.length > 128) {
     res.status(400).json({ error: "Invalid recovery link." });
     return;
   }
@@ -1537,14 +1770,15 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
       message: `Account @${username} has been recovered and the 7-day deletion timer is cancelled.`,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Could not recover account.";
-    res.status(500).json({ error: message });
+    logServerError("account/recover-link", err);
+    res.status(500).json({ error: "Could not recover account." });
   }
 });
 
 app.post("/api/auth/account/purge-expired", async (req, res) => {
   const cronSecret = process.env.CRON_SECRET?.trim();
-  if (!cronSecret || req.headers.authorization !== `Bearer ${cronSecret}`) {
+  const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+  if (!cronSecret || !safeEqualText(authHeader, `Bearer ${cronSecret}`)) {
     res.status(401).json({ error: "Unauthorized." });
     return;
   }
@@ -1571,8 +1805,8 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
 
     res.json({ ok: true, purged });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to purge expired accounts.";
-    res.status(500).json({ error: message });
+    logServerError("account/purge-expired", err);
+    res.status(500).json({ error: "Failed to purge expired accounts." });
   }
 });
 
@@ -1625,8 +1859,8 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
       message: `Recovery key emailed to ${email}. It was not stored on our servers.`,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to email recovery key.";
-    res.status(500).json({ error: message });
+    logServerError("vault/send-recovery-key", err);
+    res.status(500).json({ error: "Failed to email recovery key." });
   }
 });
 
@@ -1682,8 +1916,8 @@ app.post("/api/auth/password-reset", async (req, res) => {
       return;
     }
 
-    const message = err instanceof Error ? err.message : "Failed to send password reset email.";
-    res.status(500).json({ error: message });
+    logServerError("password-reset", err);
+    res.status(500).json({ error: "Failed to send password reset email." });
   }
 });
 

@@ -7,12 +7,12 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
   AlertCircle,
   ArrowUp,
   Check,
+  Clock,
   Copy,
   CornerUpLeft,
   Eye,
@@ -32,6 +32,7 @@ import {
   PinOff,
   RefreshCw,
   Reply,
+  RotateCcw,
   Search,
   ShieldCheck,
   StickyNote,
@@ -39,14 +40,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  canEditMessage,
   classifyAttachment,
   formatFileSize,
+  getEditRemainingMs,
   type ReplyRef,
   type SelfMessage,
   type VaultStatus,
 } from "../services/chatSync";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import { AttachmentPreview } from "./AttachmentPreview";
+import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
+import { emitUiHint } from "./NotificationToast";
 import { RichMessageBody } from "./RichMessageBody";
 
 export type { SelfMessage };
@@ -83,6 +88,7 @@ interface SelfDmViewProps {
     replyTo: ReplyRef | undefined,
     onProgress: (label: string, pct: number) => void
   ) => Promise<void>;
+  onRetryMessage?: (msg: SelfMessage) => Promise<void>;
   onEditMessage: (id: string, text: string) => Promise<void>;
   onSaveNote: (id: string, note: string | undefined) => Promise<void>;
   onDeleteMessage: (msg: SelfMessage) => Promise<void>;
@@ -104,18 +110,23 @@ interface SelfDmInfoPanelProps {
   onRemoveNote: (id: string) => void;
 }
 
-interface ContextMenuState {
+interface MenuState {
   msg: SelfMessage;
   x: number;
   y: number;
+  asSheet: boolean;
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
-function formatDateDivider(iso?: string): string | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
+function formatDateDivider(iso?: string, createdAtMs?: number): string | null {
+  const date =
+    typeof createdAtMs === "number"
+      ? new Date(createdAtMs)
+      : iso
+        ? new Date(iso)
+        : null;
+  if (!date || Number.isNaN(date.getTime())) return null;
 
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -132,11 +143,34 @@ function formatDateDivider(iso?: string): string | null {
   });
 }
 
-function getDateKey(iso?: string): string | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
+function getDateKey(iso?: string, createdAtMs?: number): string | null {
+  const date =
+    typeof createdAtMs === "number"
+      ? new Date(createdAtMs)
+      : iso
+        ? new Date(iso)
+        : null;
+  if (!date || Number.isNaN(date.getTime())) return null;
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+function formatEditedTime(editedAt?: number | string): string {
+  if (editedAt === undefined || editedAt === null) return "";
+  const date = new Date(editedAt);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatRemainingEditTime(remainingMs: number): string {
+  const totalSecs = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSecs / 60);
+  if (mins >= 1) return `${mins}m left`;
+  return `${totalSecs}s left`;
 }
 
 function buildReplySnippet(msg: SelfMessage): string {
@@ -156,6 +190,10 @@ function getCopyableText(msg: SelfMessage): string {
     return msg.attachments.map((a) => a.name).join("\n");
   }
   return "";
+}
+
+function isCompactViewport(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
 }
 
 export function SelfDmView({
@@ -178,6 +216,7 @@ export function SelfDmView({
   skipDeleteConfirm,
   onConfirmSkipDelete,
   onSendMessage,
+  onRetryMessage,
   onEditMessage,
   onSaveNote,
   onDeleteMessage,
@@ -199,15 +238,19 @@ export function SelfDmView({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
   const [noteEditingId, setNoteEditingId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [menuState, setMenuState] = useState<MenuState | null>(null);
 
   const [pendingDelete, setPendingDelete] = useState<SelfMessage | null>(null);
   const [dontShowAgain, setDontShowAgain] = useState(false);
+
+  // Live clock tick so 15-minute edit window disables accurately in real time
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Sync passphrase vault gate form state
   const [unlockMode, setUnlockMode] = useState<"unlock" | "recover" | "reset">("unlock");
@@ -231,6 +274,11 @@ export function SelfDmView({
   const pendingFilesRef = useRef<PendingFile[]>([]);
 
   pendingFilesRef.current = pendingFiles;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 20_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const pinnedCount = useMemo(
     () => messages.filter((msg) => msg.pinned).length,
@@ -301,15 +349,15 @@ export function SelfDmView({
   }, [pendingDelete]);
 
   useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
+    if (!menuState) return;
+    const close = () => setMenuState(null);
     const handleDown = (e: globalThis.MouseEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
+      if (!menuState.asSheet && contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setMenuState(null);
       }
     };
     const handleEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key === "Escape") setMenuState(null);
     };
     window.addEventListener("mousedown", handleDown);
     window.addEventListener("keydown", handleEsc);
@@ -319,7 +367,7 @@ export function SelfDmView({
       window.removeEventListener("keydown", handleEsc);
       window.removeEventListener("resize", close);
     };
-  }, [contextMenu]);
+  }, [menuState]);
 
   const scrollToMessage = (id: string) => {
     setFilterMode("all");
@@ -437,22 +485,37 @@ export function SelfDmView({
     const filesToSend = pendingFiles.map((p) => p.file);
     const replyToSend = replyTarget ?? undefined;
 
+    // Clear input immediately for snappy optimistic messaging when sending text-only
+    const wasTextOnly = filesToSend.length === 0;
+    const prevDraft = draft;
+    const prevReply = replyTarget;
+    if (wasTextOnly) {
+      setDraft("");
+      setReplyTarget(null);
+    }
+
     try {
       await onSendMessage(trimmed, filesToSend, replyToSend, (label, pct) => {
         setUploadState({ label, pct });
       });
-      setDraft("");
-      setReplyTarget(null);
-      for (const pf of pendingFiles) {
-        if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+      if (!wasTextOnly) {
+        setDraft("");
+        setReplyTarget(null);
+        for (const pf of pendingFiles) {
+          if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+        }
+        setPendingFiles([]);
       }
-      setPendingFiles([]);
       if (isFiltered) {
         setFilterMode("all");
         setSearchQuery("");
         setSearchOpen(false);
       }
     } catch (err) {
+      if (wasTextOnly) {
+        setDraft(prevDraft);
+        setReplyTarget(prevReply);
+      }
       setComposerError(err instanceof Error ? err.message : "Failed to send encrypted message.");
     } finally {
       setSending(false);
@@ -490,16 +553,29 @@ export function SelfDmView({
   };
 
   const startEditing = (msg: SelfMessage) => {
+    if (!canEditMessage(msg, Date.now())) {
+      emitUiHint("Edit unavailable", "Messages can only be edited within 15 minutes of sending.", "warning");
+      return;
+    }
     setEditingId(msg.id);
     setEditDraft(msg.text);
+    setEditError(null);
   };
 
-  const saveEdit = async (id: string) => {
+  const saveEdit = async (msg: SelfMessage) => {
     const trimmed = editDraft.trim();
-    setEditingId(null);
-    setEditDraft("");
-    if (trimmed) {
-      await onEditMessage(id, trimmed);
+    if (!trimmed) return;
+    if (!canEditMessage(msg, Date.now())) {
+      setEditError("Edit window expired (15 minutes). Copy your text to send a new message.");
+      return;
+    }
+    try {
+      await onEditMessage(msg.id, trimmed);
+      setEditingId(null);
+      setEditDraft("");
+      setEditError(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : "Could not save edit.");
     }
   };
 
@@ -534,13 +610,13 @@ export function SelfDmView({
     }
   };
 
-  const handleContextMenu = (e: ReactMouseEvent<HTMLElement>, msg: SelfMessage) => {
-    e.preventDefault();
-    const menuWidth = 188;
-    const menuHeight = 250;
-    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10);
-    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10);
-    setContextMenu({ msg, x: Math.max(8, x), y: Math.max(8, y) });
+  const openMenu = (coords: MessageMenuCoords, msg: SelfMessage) => {
+    const asSheet = coords.source === "longpress" || isCompactViewport();
+    const menuWidth = 196;
+    const menuHeight = 264;
+    const x = Math.min(coords.x, window.innerWidth - menuWidth - 10);
+    const y = Math.min(coords.y, window.innerHeight - menuHeight - 10);
+    setMenuState({ msg, x: Math.max(8, x), y: Math.max(8, y), asSheet });
   };
 
   const handleVaultSubmit = async (e: FormEvent) => {
@@ -633,6 +709,104 @@ export function SelfDmView({
     setFilterMode("all");
   };
 
+  const menuCanEdit = menuState ? canEditMessage(menuState.msg, nowMs) : false;
+
+  const renderMenuItems = (msg: SelfMessage, isSheet: boolean) => {
+    const itemCls = isSheet ? "dash-sheet-item" : "dash-ctx-item";
+    const dangerCls = isSheet ? "dash-sheet-item dash-sheet-item--danger" : "dash-ctx-item dash-ctx-item--danger";
+
+    return (
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          className={itemCls}
+          onClick={() => {
+            handleReplyAction(msg);
+            setMenuState(null);
+          }}
+        >
+          <Reply size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>Reply</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={`${itemCls} ${!menuCanEdit ? "is-disabled" : ""}`}
+          disabled={!menuCanEdit}
+          title={menuCanEdit ? "Edit message" : "Edit window expired (15m)"}
+          onClick={() => {
+            startEditing(msg);
+            setMenuState(null);
+          }}
+        >
+          <Pencil size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>
+            {menuCanEdit ? "Edit" : "Edit expired (15m)"}
+          </span>
+          {menuCanEdit && (
+            <span className="dash-menu-meta">
+              {formatRemainingEditTime(getEditRemainingMs(msg, nowMs))}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={itemCls}
+          onClick={() => {
+            startNoteEditing(msg);
+            setMenuState(null);
+          }}
+        >
+          <StickyNote size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>{msg.note ? "Edit note" : "Add note"}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={itemCls}
+          onClick={() => {
+            void onTogglePin(msg.id);
+            setMenuState(null);
+          }}
+        >
+          {msg.pinned ? (
+            <PinOff size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          ) : (
+            <Pin size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          )}
+          <span>{msg.pinned ? "Unpin" : "Pin"}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={itemCls}
+          onClick={() => {
+            void handleCopy(msg);
+            setMenuState(null);
+          }}
+        >
+          <Copy size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>Copy</span>
+        </button>
+        <div className="dash-popover-divider" />
+        <button
+          type="button"
+          role="menuitem"
+          className={dangerCls}
+          onClick={() => {
+            handleRequestDelete(msg);
+            setMenuState(null);
+          }}
+        >
+          <Trash2 size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>Delete</span>
+        </button>
+      </>
+    );
+  };
+
   return (
     <div
       className="dash-dm-view"
@@ -660,8 +834,16 @@ export function SelfDmView({
               <span>{initial}</span>
               <span className="dash-online-dot" aria-hidden="true" />
             </div>
-            <h1 className="dash-headline-md">{displayName}</h1>
-            <span className="dash-me-badge">Me</span>
+            <div className="dash-dm-header-titles">
+              <div className="dash-dm-header-row">
+                <h1 className="dash-headline-md">{displayName}</h1>
+                <span className="dash-me-badge">Me</span>
+              </div>
+              <span className="dash-dm-header-sub">
+                <Lock size={10} strokeWidth={2.2} aria-hidden="true" />
+                <span>Saved space · End-to-end encrypted</span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -763,12 +945,12 @@ export function SelfDmView({
         </div>
       )}
 
-      {/* Main Content: Vault Gate OR Live Encrypted Timeline */}
+      {/* Main Content: Smooth Trusted-Device Vault Gate OR Live Encrypted Timeline */}
       {vaultStatus === "checking" ? (
         <div className="dash-vault-gate">
           <div className="dash-vault-loading">
             <Loader2 size={18} strokeWidth={2} className="is-spinning" />
-            <span>Opening encrypted vault...</span>
+            <span>Unlocking trusted device...</span>
           </div>
         </div>
       ) : vaultStatus === "error" ? (
@@ -799,23 +981,23 @@ export function SelfDmView({
             </div>
             <h2>
               {vaultStatus === "needs_setup"
-                ? "Create your Sync Passphrase"
+                ? "Secure this device once"
                 : unlockMode === "recover"
-                  ? "Recover with Recovery Key"
+                  ? "Unlock with Recovery Key"
                   : unlockMode === "reset"
                     ? "Reset Encrypted Vault"
-                    : "Unlock Encrypted Sync"}
+                    : "New device verification"}
             </h2>
             <p>
               {vaultStatus === "needs_setup"
-                ? "Encrypts all messages, notes, and files across Desktop and Android. Neither Nexus nor Firebase can read your data. You'll get an Emergency Recovery Key right after."
+                ? "Set a Sync Passphrase once to encrypt your chats, notes, and files end-to-end. This device stays unlocked silently on restart, and you can email yourself a Recovery Key right after."
                 : unlockMode === "recover"
                   ? hasRecoveryKey
-                    ? "Paste your Emergency Recovery Key (saved or emailed) to unlock your vault and set a new Sync Passphrase with zero data loss."
-                    : "No Recovery Key was configured for this vault yet. You can unlock with your original passphrase or reset the vault below."
+                    ? "Paste your Emergency Recovery Key (NX-XXXX-...) to unlock this device and set a new Sync Passphrase with zero data loss."
+                    : "No Recovery Key was saved for this vault yet. Unlock with your original passphrase or reset the vault below."
                   : unlockMode === "reset"
                     ? "Permanently deletes all encrypted messages, notes, and media chunks on Firestore and starts fresh. This cannot be undone."
-                    : "Enter your Sync Passphrase once on this device to decrypt and sync your messages, notes, and media."}
+                    : "Enter your Sync Passphrase once on this device. Once unlocked, Nexus remembers this device automatically so you won't be asked again."}
             </p>
 
             <div className="dash-vault-fields">
@@ -931,7 +1113,7 @@ export function SelfDmView({
                     <Loader2 size={13} className="is-spinning" />
                     <span>
                       {vaultStatus === "needs_setup"
-                        ? "Deriving key..."
+                        ? "Setting up device..."
                         : unlockMode === "recover"
                           ? "Recovering..."
                           : unlockMode === "reset"
@@ -940,30 +1122,53 @@ export function SelfDmView({
                     </span>
                   </>
                 ) : vaultStatus === "needs_setup" ? (
-                  "Enable Zero-Knowledge Sync"
+                  "Enable Encrypted Sync"
                 ) : unlockMode === "recover" ? (
-                  "Recover & Set New Passphrase"
+                  "Unlock & Set New Passphrase"
                 ) : unlockMode === "reset" ? (
                   "Erase & Start Fresh"
                 ) : (
-                  "Unlock Chats"
+                  "Unlock & Trust This Device"
                 )}
               </button>
             )}
 
+            {vaultStatus === "needs_unlock" && unlockMode === "unlock" && hasRecoveryKey && (
+              <button
+                type="button"
+                className="dash-rec-email-btn dash-vault-alt-btn"
+                onClick={() => {
+                  setUnlockMode("recover");
+                  setVaultFormError(null);
+                }}
+              >
+                <KeyRound size={13} strokeWidth={2} />
+                <span>Unlock with Recovery Key (NX-XXXX-...)</span>
+              </button>
+            )}
+
+            <div className="dash-vault-reassure">
+              <Lock size={10.5} strokeWidth={2.2} aria-hidden="true" />
+              <span>Zero-knowledge · Only your devices hold the key</span>
+            </div>
+
             {vaultStatus === "needs_unlock" && (
               <div className="dash-vault-links">
                 {unlockMode === "unlock" ? (
-                  <button
-                    type="button"
-                    className="dash-vault-link"
-                    onClick={() => {
-                      setUnlockMode("recover");
-                      setVaultFormError(null);
-                    }}
-                  >
-                    Forgot passphrase?
-                  </button>
+                  !hasRecoveryKey ? (
+                    <button
+                      type="button"
+                      className="dash-vault-link"
+                      onClick={() => {
+                        setUnlockMode("recover");
+                        setVaultFormError(null);
+                      }}
+                    >
+                      Forgot passphrase?
+                    </button>
+                  ) : (
+                    <span />
+                  )
                 ) : (
                   <button
                     type="button"
@@ -973,7 +1178,7 @@ export function SelfDmView({
                       setVaultFormError(null);
                     }}
                   >
-                    Back to unlock
+                    Back to passphrase unlock
                   </button>
                 )}
 
@@ -1026,9 +1231,9 @@ export function SelfDmView({
                       </h2>
                       <p>
                         {filterMode === "pinned" && !searchQuery.trim()
-                          ? "Hover or right-click any message to pin it."
+                          ? "Hover, right-click, or long-press any message to pin it."
                           : filterMode === "notes" && !searchQuery.trim()
-                            ? "Hover or right-click any message and choose Add note."
+                            ? "Attach personal encrypted notes to any message."
                             : "Try a different search term or clear active filters."}
                       </p>
                     </div>
@@ -1047,14 +1252,26 @@ export function SelfDmView({
               <div className="dash-dm-list">
                 {filteredMessages.map((msg, idx) => {
                   const prev = idx > 0 ? filteredMessages[idx - 1] : null;
-                  const currentDateKey = getDateKey(msg.createdAt);
-                  const prevDateKey = prev ? getDateKey(prev.createdAt) : null;
+                  const currentDateKey = getDateKey(msg.createdAt, msg.createdAtMs);
+                  const prevDateKey = prev ? getDateKey(prev.createdAt, prev.createdAtMs) : null;
                   const showDateDivider =
                     currentDateKey !== null && currentDateKey !== prevDateKey;
-                  const dateLabel = showDateDivider ? formatDateDivider(msg.createdAt) : null;
+                  const dateLabel = showDateDivider
+                    ? formatDateDivider(msg.createdAt, msg.createdAtMs)
+                    : null;
 
-                  const currentMs = msg.createdAt ? new Date(msg.createdAt).getTime() : NaN;
-                  const prevMs = prev?.createdAt ? new Date(prev.createdAt).getTime() : NaN;
+                  const currentMs =
+                    typeof msg.createdAtMs === "number"
+                      ? msg.createdAtMs
+                      : msg.createdAt
+                        ? new Date(msg.createdAt).getTime()
+                        : NaN;
+                  const prevMs =
+                    typeof prev?.createdAtMs === "number"
+                      ? prev.createdAtMs
+                      : prev?.createdAt
+                        ? new Date(prev.createdAt).getTime()
+                        : NaN;
                   const isGrouped =
                     !showDateDivider &&
                     prev !== null &&
@@ -1069,6 +1286,10 @@ export function SelfDmView({
 
                   const isEditing = editingId === msg.id;
                   const isEditingNote = noteEditingId === msg.id;
+                  const editable = canEditMessage(msg, nowMs);
+                  const remainingMs = editable ? getEditRemainingMs(msg, nowMs) : 0;
+                  const editedTooltip = msg.editedAt ? `Edited ${formatEditedTime(msg.editedAt)}` : undefined;
+                  const status = msg.deliveryStatus ?? "synced";
 
                   return (
                     <div key={msg.id} className="dash-dm-entry-wrap">
@@ -1078,10 +1299,23 @@ export function SelfDmView({
                         </div>
                       )}
 
-                      <article
+                      <MessageGestureItem
                         id={`dm-msg-${msg.id}`}
-                        className={`dash-dm-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""}`}
-                        onContextMenu={(e) => handleContextMenu(e, msg)}
+                        isOwn={true}
+                        canEdit={editable}
+                        disabled={isEditing || isEditingNote}
+                        ariaLabel={`${displayName}: ${msg.text || "Attachment"}`}
+                        className={`dash-dm-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""} ${status === "sending" ? "is-sending" : ""} ${status === "error" ? "is-error" : ""}`}
+                        onReply={() => handleReplyAction(msg)}
+                        onEdit={() => startEditing(msg)}
+                        onEditExpired={() =>
+                          emitUiHint(
+                            "Edit window expired",
+                            "Messages can only be edited within 15 minutes of sending.",
+                            "warning"
+                          )
+                        }
+                        onOpenMenu={(coords) => openMenu(coords, msg)}
                       >
                         {msg.replyTo && (
                           <button
@@ -1111,6 +1345,36 @@ export function SelfDmView({
                               <div className="dash-dm-meta-line">
                                 <span className="dash-dm-author">{displayName}</span>
                                 <span className="dash-dm-time">{msg.timestamp}</span>
+                                {msg.editedAt && (
+                                  <span className="dash-dm-edited-meta" title={editedTooltip}>
+                                    (edited)
+                                  </span>
+                                )}
+                                <span
+                                  className={`dash-msg-status dash-msg-status--${status}`}
+                                  title={
+                                    status === "sending"
+                                      ? "Encrypting & syncing..."
+                                      : status === "error"
+                                        ? "Failed to sync"
+                                        : "Synced & encrypted"
+                                  }
+                                  aria-label={
+                                    status === "sending"
+                                      ? "Sending"
+                                      : status === "error"
+                                        ? "Send failed"
+                                        : "Synced"
+                                  }
+                                >
+                                  {status === "sending" ? (
+                                    <Clock size={10.5} strokeWidth={2.1} />
+                                  ) : status === "error" ? (
+                                    <AlertCircle size={11} strokeWidth={2.2} />
+                                  ) : (
+                                    <Check size={11} strokeWidth={2.3} />
+                                  )}
+                                </span>
                                 {msg.pinned && (
                                   <span className="dash-dm-pinned-tag">
                                     <Pin size={10} strokeWidth={2.2} />
@@ -1127,20 +1391,31 @@ export function SelfDmView({
                                   rows={3}
                                   autoFocus
                                   value={editDraft}
-                                  onChange={(e) => setEditDraft(e.target.value)}
+                                  onChange={(e) => {
+                                    setEditDraft(e.target.value);
+                                    if (editError) setEditError(null);
+                                  }}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter" && !e.shiftKey) {
                                       e.preventDefault();
-                                      void saveEdit(msg.id);
+                                      void saveEdit(msg);
                                     } else if (e.key === "Escape") {
                                       setEditingId(null);
                                       setEditDraft("");
+                                      setEditError(null);
                                     }
                                   }}
                                 />
+                                {editError && (
+                                  <span className="dash-dm-edit-error" role="alert">
+                                    {editError}
+                                  </span>
+                                )}
                                 <div className="dash-dm-edit-actions">
                                   <span className="dash-dm-edit-hint">
-                                    Esc to cancel · Enter to save
+                                    {editable
+                                      ? `${formatRemainingEditTime(remainingMs)} · Esc cancel · Enter save`
+                                      : "Edit window expired (15m)"}
                                   </span>
                                   <div className="dash-dm-edit-btns">
                                     <button
@@ -1149,6 +1424,7 @@ export function SelfDmView({
                                       onClick={() => {
                                         setEditingId(null);
                                         setEditDraft("");
+                                        setEditError(null);
                                       }}
                                     >
                                       Cancel
@@ -1157,7 +1433,7 @@ export function SelfDmView({
                                       type="button"
                                       className="dash-primary-pill dash-primary-pill--sm"
                                       disabled={!editDraft.trim()}
-                                      onClick={() => void saveEdit(msg.id)}
+                                      onClick={() => void saveEdit(msg)}
                                     >
                                       Save
                                     </button>
@@ -1168,9 +1444,36 @@ export function SelfDmView({
                               msg.text && (
                                 <div className="dash-dm-text-wrap">
                                   <RichMessageBody text={msg.text} />
-                                  {msg.editedAt && <span className="dash-dm-edited">(edited)</span>}
+                                  {isGrouped && msg.editedAt && (
+                                    <span className="dash-dm-edited" title={editedTooltip}>
+                                      (edited)
+                                    </span>
+                                  )}
+                                  {isGrouped && status !== "synced" && (
+                                    <span
+                                      className={`dash-msg-status dash-msg-status--${status} dash-msg-status--inline`}
+                                      title={status === "sending" ? "Syncing..." : "Failed to sync"}
+                                    >
+                                      {status === "sending" ? (
+                                        <Clock size={10} strokeWidth={2.1} />
+                                      ) : (
+                                        <AlertCircle size={10.5} strokeWidth={2.2} />
+                                      )}
+                                    </span>
+                                  )}
                                 </div>
                               )
+                            )}
+
+                            {status === "error" && onRetryMessage && (
+                              <button
+                                type="button"
+                                className="dash-msg-retry-btn"
+                                onClick={() => void onRetryMessage(msg)}
+                              >
+                                <RotateCcw size={11} strokeWidth={2.2} />
+                                <span>Retry send</span>
+                              </button>
                             )}
 
                             {/* Encrypted Media / File Attachments */}
@@ -1266,7 +1569,7 @@ export function SelfDmView({
                           </div>
                         </div>
 
-                        {/* Floating Hover Action Toolbar with Instant Styled Tooltips */}
+                        {/* Floating Hover Action Toolbar (Desktop) */}
                         {!isEditing && (
                           <div className="dash-dm-toolbar" role="toolbar" aria-label="Message actions">
                             <button
@@ -1315,9 +1618,10 @@ export function SelfDmView({
                             </button>
                             <button
                               type="button"
-                              className="dash-toolbar-btn dash-tooltip-btn"
-                              data-tooltip="Edit"
-                              aria-label="Edit message"
+                              className={`dash-toolbar-btn dash-tooltip-btn ${!editable ? "is-disabled" : ""}`}
+                              data-tooltip={editable ? "Edit" : "Edit expired (15m)"}
+                              aria-label={editable ? "Edit message" : "Edit window expired"}
+                              disabled={!editable}
                               onClick={() => startEditing(msg)}
                             >
                               <Pencil size={13} strokeWidth={2} />
@@ -1333,7 +1637,7 @@ export function SelfDmView({
                             </button>
                           </div>
                         )}
-                      </article>
+                      </MessageGestureItem>
                     </div>
                   );
                 })}
@@ -1442,7 +1746,7 @@ export function SelfDmView({
                 ref={composerRef}
                 rows={1}
                 className="dash-dm-composer-input"
-                placeholder={`Message @${displayName} (Me) · Supports Markdown, code, & files`}
+                placeholder={`Message @${displayName} (Me) · Markdown, code, & files`}
                 aria-label={`Message ${displayName} (Me)`}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
@@ -1465,99 +1769,45 @@ export function SelfDmView({
             </form>
             <div className="dash-e2ee-note">
               <Lock size={11} strokeWidth={2.1} aria-hidden="true" />
-              <span>End-to-end encrypted · Synced</span>
+              <span>End-to-end encrypted · Drag right to reply · Double-click to edit (15m)</span>
             </div>
           </div>
         </>
       )}
 
-      {/* Right-Click Context Menu (matches hover toolbar actions) */}
-      {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          className="dash-context-menu"
-          role="menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item"
-            onClick={() => {
-              handleReplyAction(contextMenu.msg);
-              setContextMenu(null);
-            }}
+      {/* Desktop Right-Click Context Menu / Mobile Obsidian Bottom Action Sheet */}
+      {menuState &&
+        (menuState.asSheet ? (
+          <div
+            className="dash-action-sheet-backdrop"
+            role="presentation"
+            onClick={() => setMenuState(null)}
           >
-            <Reply size={13.5} strokeWidth={2} />
-            <span>Reply</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item"
-            onClick={() => {
-              startNoteEditing(contextMenu.msg);
-              setContextMenu(null);
-            }}
+            <div
+              className="dash-action-sheet"
+              role="menu"
+              aria-label="Message actions"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="dash-sheet-handle" aria-hidden="true" />
+              <div className="dash-sheet-preview">
+                {menuState.msg.text || menuState.msg.attachments?.map((a) => a.name).join(", ") || "Message"}
+              </div>
+              <div className="dash-sheet-actions">
+                {renderMenuItems(menuState.msg, true)}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={contextMenuRef}
+            className="dash-context-menu"
+            role="menu"
+            style={{ left: menuState.x, top: menuState.y }}
           >
-            <StickyNote size={13.5} strokeWidth={2} />
-            <span>{contextMenu.msg.note ? "Edit note" : "Add note"}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item"
-            onClick={() => {
-              void onTogglePin(contextMenu.msg.id);
-              setContextMenu(null);
-            }}
-          >
-            {contextMenu.msg.pinned ? (
-              <PinOff size={13.5} strokeWidth={2} />
-            ) : (
-              <Pin size={13.5} strokeWidth={2} />
-            )}
-            <span>{contextMenu.msg.pinned ? "Unpin" : "Pin"}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item"
-            onClick={() => {
-              void handleCopy(contextMenu.msg);
-              setContextMenu(null);
-            }}
-          >
-            <Copy size={13.5} strokeWidth={2} />
-            <span>Copy</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item"
-            onClick={() => {
-              startEditing(contextMenu.msg);
-              setContextMenu(null);
-            }}
-          >
-            <Pencil size={13.5} strokeWidth={2} />
-            <span>Edit</span>
-          </button>
-          <div className="dash-popover-divider" />
-          <button
-            type="button"
-            role="menuitem"
-            className="dash-ctx-item dash-ctx-item--danger"
-            onClick={() => {
-              handleRequestDelete(contextMenu.msg);
-              setContextMenu(null);
-            }}
-          >
-            <Trash2 size={13.5} strokeWidth={2} />
-            <span>Delete</span>
-          </button>
-        </div>
-      )}
+            {renderMenuItems(menuState.msg, false)}
+          </div>
+        ))}
 
       {/* Delete Message Confirmation Modal */}
       {pendingDelete && (
@@ -1712,7 +1962,7 @@ export function SelfDmInfoPanel({
                 <Pin size={15} strokeWidth={1.8} />
               </div>
               <h3>No pinned messages</h3>
-              <p>Hover or right-click any message to pin it here for quick access.</p>
+              <p>Hover, right-click, or long-press any message to pin it here for quick access.</p>
             </article>
           ) : (
             <div className="dash-pinned-list">
@@ -1794,8 +2044,8 @@ export function SelfDmInfoPanel({
       </button>
 
       <div className="dash-local-note">
-        <Lock size={12} strokeWidth={2} aria-hidden="true" />
-        <span>Zero-knowledge E2EE · Synced</span>
+        <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
+        <span>Trusted device · Auto-unlock active</span>
       </div>
     </aside>
   );

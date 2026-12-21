@@ -386,12 +386,32 @@ fn create_qr_session() -> QrSessionResponse {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn configure_desktop_webview(app: &tauri::App) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.with_webview(|webview| unsafe {
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    let _ = settings.SetIsStatusBarEnabled(false);
+                    let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+                }
+            }
+        });
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(OAuthSessionState {
             session_seq: Arc::new(AtomicU64::new(0)),
+        })
+        .setup(|_app| {
+            #[cfg(target_os = "windows")]
+            configure_desktop_webview(_app);
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_oauth_browser_auth,

@@ -23,6 +23,7 @@ import {
   getDoc,
   runTransaction,
   serverTimestamp,
+  setDoc,
 } from "firebase/firestore";
 import { auth, db, firebaseConfig, githubProvider, googleProvider } from "../lib/firebase";
 
@@ -316,18 +317,243 @@ export async function isUsernameAvailable(username: string): Promise<boolean> {
   return Boolean(auth.currentUser && ownerUid === auth.currentUser.uid);
 }
 
-async function fetchUserProfile(uid: string): Promise<NexusUserProfile | null> {
-  const snap = await getDoc(doc(db, "users", uid));
-  if (!snap.exists()) return null;
-  const data = snap.data();
-  return {
-    uid: String(data.uid ?? uid),
-    email: String(data.email ?? ""),
-    username: String(data.username ?? ""),
-    usernameLower: String(data.usernameLower ?? ""),
-    providers: Array.isArray(data.providers) ? data.providers.map(String) : [],
-    setupComplete: Boolean(data.setupComplete),
+export interface PublicProfileIdentityKey {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+}
+
+const PUBLIC_PROFILES_COLLECTION = "public_profiles";
+const DELETION_STATUS_CACHE_TTL_MS = 30_000;
+const DELETION_CHECK_LOGIN_WAIT_MS = 1_200;
+const DELETION_CHECK_TIMEOUT_MS = 8_000;
+const AUTH_API_TIMEOUT_MS = 15_000;
+
+type PendingDeletionResult = Extract<
+  AuthFlowResult,
+  { status: "pending_deletion" | "purged" }
+>;
+
+type LogoutHook = (uid?: string) => void | Promise<void>;
+
+let currentPersistenceMode: "local" | "session" | null = null;
+let inFlightPersistence: { mode: "local" | "session"; promise: Promise<void> } | null = null;
+let activeAuthFlowDepth = 0;
+let hadAuthenticatedUser = false;
+let activeAuthStateListener: ((state: AuthFlowResult | null) => void) | null = null;
+let lastDeletionCheckOk: { uid: string; at: number } | null = null;
+let lastSyncedPublicProfileKey: string | null = null;
+let lastSyncedIdentityPubKey: string | null = null;
+const inFlightDeletionChecks = new Map<string, Promise<PendingDeletionResult | null>>();
+const inFlightProfileFetches = new Map<string, Promise<NexusUserProfile | null>>();
+const logoutHooks = new Set<LogoutHook>();
+
+function logAuthTiming(step: string, startMs: number): void {
+  const elapsed = Math.round(performance.now() - startMs);
+  console.info(`[NexusAuth] ${step} (${elapsed}ms)`);
+}
+
+function ensurePersistence(mode: "local" | "session"): Promise<void> {
+  if (currentPersistenceMode === mode) {
+    return Promise.resolve();
+  }
+  if (inFlightPersistence && inFlightPersistence.mode === mode) {
+    return inFlightPersistence.promise;
+  }
+  const target = mode === "local" ? browserLocalPersistence : browserSessionPersistence;
+  const promise = setPersistence(auth, target)
+    .then(() => {
+      currentPersistenceMode = mode;
+    })
+    .catch((err) => {
+      if (currentPersistenceMode === mode) {
+        currentPersistenceMode = null;
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (inFlightPersistence?.promise === promise) {
+        inFlightPersistence = null;
+      }
+    });
+  inFlightPersistence = { mode, promise };
+  return promise;
+}
+
+export function registerLogoutHook(hook: LogoutHook): () => void {
+  logoutHooks.add(hook);
+  return () => {
+    logoutHooks.delete(hook);
   };
+}
+
+async function runLogoutHooks(uid?: string): Promise<void> {
+  lastSyncedPublicProfileKey = null;
+  lastSyncedIdentityPubKey = null;
+  lastDeletionCheckOk = null;
+  inFlightDeletionChecks.clear();
+  inFlightProfileFetches.clear();
+  if (logoutHooks.size === 0) return;
+  const hooks = Array.from(logoutHooks);
+  await Promise.allSettled(
+    hooks.map(async (hook) => {
+      try {
+        await hook(uid);
+      } catch {
+        // Never block logout or deletion redirect on cleanup hook failure
+      }
+    })
+  );
+}
+
+function isValidIdentityKeyJwk(value: unknown): value is PublicProfileIdentityKey {
+  if (!value || typeof value !== "object") return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    obj.kty === "EC" &&
+    obj.crv === "P-256" &&
+    typeof obj.x === "string" &&
+    obj.x.length >= 32 &&
+    obj.x.length <= 128 &&
+    typeof obj.y === "string" &&
+    obj.y.length >= 32 &&
+    obj.y.length <= 128
+  );
+}
+
+/**
+ * Publishes strictly non-PII discovery fields to public_profiles/{uid}.
+ * NEVER writes email or auth providers.
+ */
+export async function publishPublicProfile(
+  uid: string,
+  username: string,
+  usernameLower?: string,
+  identityPublicKeyJwk?: PublicProfileIdentityKey | null
+): Promise<void> {
+  const current = auth.currentUser;
+  if (!current || current.uid !== uid) return;
+
+  const trimmedUsername = username.trim();
+  if (!USERNAME_REGEX.test(trimmedUsername)) return;
+  const normalizedLower = (usernameLower || trimmedUsername).trim().toLowerCase();
+  if (normalizedLower !== trimmedUsername.toLowerCase()) return;
+
+  const validKey = isValidIdentityKeyJwk(identityPublicKeyJwk)
+    ? {
+        kty: "EC" as const,
+        crv: "P-256" as const,
+        x: identityPublicKeyJwk.x,
+        y: identityPublicKeyJwk.y,
+      }
+    : undefined;
+
+  const baseKey = `${uid}:${trimmedUsername}:${normalizedLower}`;
+  const keySig = validKey ? `${validKey.x.slice(0, 12)}.${validKey.y.slice(0, 12)}` : null;
+  if (keySig) {
+    if (lastSyncedPublicProfileKey === baseKey && lastSyncedIdentityPubKey === keySig) return;
+  } else if (lastSyncedPublicProfileKey === baseKey) {
+    return;
+  }
+
+  const payload: Record<string, unknown> = {
+    uid,
+    username: trimmedUsername,
+    usernameLower: normalizedLower,
+    updatedAt: serverTimestamp(),
+  };
+  if (validKey) {
+    payload.identityPubKey = validKey;
+  }
+
+  await setDoc(doc(db, PUBLIC_PROFILES_COLLECTION, uid), payload, { merge: true });
+  lastSyncedPublicProfileKey = baseKey;
+  if (keySig) {
+    lastSyncedIdentityPubKey = keySig;
+  }
+}
+
+function queuePublicProfileSync(profile: NexusUserProfile): void {
+  void publishPublicProfile(profile.uid, profile.username, profile.usernameLower).catch(
+    () => undefined
+  );
+}
+
+async function forceSignOutForDeletion(
+  uid: string,
+  deletionState: PendingDeletionResult
+): Promise<void> {
+  pendingOAuthLink = null;
+  writeCachedProfile(null);
+  hadAuthenticatedUser = false;
+  await runLogoutHooks(uid);
+  await signOut(auth).catch(() => undefined);
+  activeAuthStateListener?.(deletionState);
+}
+
+function enforcePendingDeletionInBackground(
+  user: User,
+  deletionPromise: Promise<PendingDeletionResult | null>
+): void {
+  void deletionPromise.then(async (deletionState) => {
+    if (!deletionState) return;
+    if (auth.currentUser?.uid !== user.uid) return;
+    await forceSignOutForDeletion(user.uid, deletionState);
+  });
+}
+
+function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ timedOut: true });
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve({ timedOut: false, value });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function fetchUserProfile(uid: string): Promise<NexusUserProfile | null> {
+  const existing = inFlightProfileFetches.get(uid);
+  if (existing) return existing;
+
+  const task = (async (): Promise<NexusUserProfile | null> => {
+    const snap = await getDoc(doc(db, "users", uid));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      uid: String(data.uid ?? uid),
+      email: String(data.email ?? ""),
+      username: String(data.username ?? ""),
+      usernameLower: String(data.usernameLower ?? ""),
+      providers: Array.isArray(data.providers) ? data.providers.map(String) : [],
+      setupComplete: Boolean(data.setupComplete),
+    };
+  })().finally(() => {
+    inFlightProfileFetches.delete(uid);
+  });
+
+  inFlightProfileFetches.set(uid, task);
+  return task;
 }
 
 function getLinkedProviders(user: User): string[] {
@@ -359,6 +585,7 @@ async function claimUsernameAndSaveProfile(
   await runTransaction(db, async (tx) => {
     const unameRef = doc(db, "usernames", usernameLower);
     const userRef = doc(db, "users", user.uid);
+    const pubProfileRef = doc(db, PUBLIC_PROFILES_COLLECTION, user.uid);
 
     const [unameSnap, userSnap] = await Promise.all([
       tx.get(unameRef),
@@ -393,6 +620,7 @@ async function claimUsernameAndSaveProfile(
       });
     }
 
+    const nowTs = serverTimestamp();
     tx.set(userRef, {
       uid: user.uid,
       email,
@@ -400,12 +628,25 @@ async function claimUsernameAndSaveProfile(
       usernameLower,
       providers,
       setupComplete: true,
-      createdAt: existingCreatedAt ?? serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: existingCreatedAt ?? nowTs,
+      updatedAt: nowTs,
     });
+
+    // Atomically publish non-PII discovery profile (merge preserves any existing identityPubKey)
+    tx.set(
+      pubProfileRef,
+      {
+        uid: user.uid,
+        username,
+        usernameLower,
+        updatedAt: nowTs,
+      },
+      { merge: true }
+    );
   });
 
-  await updateProfile(user, { displayName: username });
+  lastSyncedPublicProfileKey = `${user.uid}:${username}:${usernameLower}`;
+  await updateProfile(user, { displayName: username }).catch(() => undefined);
 
   return {
     uid: user.uid,
@@ -480,39 +721,75 @@ export async function loginWithEmail(
   if (emailErr) throw new Error(emailErr);
   if (!password) throw new Error("Enter your password to continue.");
 
+  activeAuthFlowDepth += 1;
   try {
-    await setPersistence(
-      auth,
-      rememberMe ? browserLocalPersistence : browserSessionPersistence
-    );
+    await ensurePersistence(rememberMe ? "local" : "session");
     const cred = await retryOnNetworkError(() =>
       signInWithEmailAndPassword(auth, email, password)
     );
+    const user = cred.user;
+    hadAuthenticatedUser = true;
 
-    const deletionState = await checkPendingDeletionStatus(cred.user);
-    if (deletionState) {
-      pendingOAuthLink = null;
-      await signOut(auth).catch(() => undefined);
-      return deletionState;
+    const cached = !pendingOAuthLink ? readCachedProfile(user.uid) : null;
+    const deletionPromise = checkPendingDeletionStatus(user, {
+      force: true,
+      timeoutMs: DELETION_CHECK_TIMEOUT_MS,
+    });
+    const profilePromise = fetchUserProfile(user.uid);
+
+    if (cached) {
+      // Known active user on this device: enter instantly and enforce deletion status in background
+      enforcePendingDeletionInBackground(user, deletionPromise);
+      void profilePromise
+        .then((fresh) => {
+          if (auth.currentUser?.uid !== user.uid) return;
+          if (fresh && fresh.setupComplete && fresh.username) {
+            writeCachedProfile(fresh);
+            queuePublicProfileSync(fresh);
+          }
+        })
+        .catch(() => undefined);
+      queuePublicProfileSync(cached);
+      return {
+        status: "authenticated",
+        profile: cached,
+        message: `Signed in as @${cached.username}.`,
+      };
     }
 
-    const initialProfile = await fetchUserProfile(cred.user.uid);
+    const initialProfile = await profilePromise;
+    const deletionRace = await raceWithTimeout(deletionPromise, DELETION_CHECK_LOGIN_WAIT_MS);
+    if (!deletionRace.timedOut && deletionRace.value) {
+      pendingOAuthLink = null;
+      writeCachedProfile(null);
+      hadAuthenticatedUser = false;
+      await runLogoutHooks(user.uid);
+      await signOut(auth).catch(() => undefined);
+      return deletionRace.value;
+    }
+    if (deletionRace.timedOut) {
+      enforcePendingDeletionInBackground(user, deletionPromise);
+    }
+
     const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
-      cred.user,
+      user,
       initialProfile
     );
 
     if (!profile || !profile.setupComplete || !profile.username) {
+      writeCachedProfile(null);
       return {
         status: "needs_setup",
-        userEmail: cred.user.email ?? email,
-        suggestedName: (cred.user.displayName ?? email.split("@")[0] ?? "")
+        userEmail: user.email ?? email,
+        suggestedName: (user.displayName ?? email.split("@")[0] ?? "")
           .replace(/[^a-zA-Z0-9_]/g, "")
           .slice(0, 20),
         providerLabel: linkedLabel ?? undefined,
       };
     }
 
+    writeCachedProfile(profile);
+    queuePublicProfileSync(profile);
     return {
       status: "authenticated",
       profile,
@@ -522,13 +799,16 @@ export async function loginWithEmail(
     };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
+  } finally {
+    activeAuthFlowDepth = Math.max(0, activeAuthFlowDepth - 1);
   }
 }
 
 async function postAuthApi<T extends Record<string, unknown>>(
   endpoint: string,
   body: Record<string, unknown>,
-  bearerToken?: string
+  bearerToken?: string,
+  timeoutMs = AUTH_API_TIMEOUT_MS
 ): Promise<T> {
   if (!AUTH_API_URL) {
     throw new AuthApiError(
@@ -543,19 +823,31 @@ async function postAuthApi<T extends Record<string, unknown>>(
     headers.Authorization = `Bearer ${bearerToken}`;
   }
 
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
   let response: Response;
   try {
     response = await fetch(`${AUTH_API_URL}${endpoint}`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new AuthApiError(
+        "Nexus verification server timed out. Please try again.",
+        0,
+        "timeout"
+      );
+    }
     throw new AuthApiError(
       "Could not reach the Nexus verification server. Check your internet connection and try again.",
       0,
       "network-error"
     );
+  } finally {
+    window.clearTimeout(timeoutId);
   }
 
   const payload = (await response.json().catch(() => ({}))) as T & {
@@ -585,50 +877,73 @@ async function postAuthApi<T extends Record<string, unknown>>(
   );
 }
 
-async function checkPendingDeletionStatus(
-  user: User
-): Promise<Extract<AuthFlowResult, { status: "pending_deletion" | "purged" }> | null> {
-  if (!AUTH_API_URL) return null;
-  try {
-    const idToken = await user.getIdToken();
-    const payload = await postAuthApi<{
-      ok: boolean;
-      status: "active" | "pending_deletion" | "purged";
-      email?: string;
-      username?: string;
-      purgeAt?: number;
-      requestedAt?: number;
-    }>("/api/auth/account/status", {}, idToken);
+function checkPendingDeletionStatus(
+  user: User,
+  opts?: { force?: boolean; timeoutMs?: number }
+): Promise<PendingDeletionResult | null> {
+  if (!AUTH_API_URL) return Promise.resolve(null);
 
-    if (payload.status === "pending_deletion" && payload.purgeAt) {
-      return {
-        status: "pending_deletion",
-        info: {
-          email: payload.email || user.email || "",
-          username: payload.username || user.displayName || "",
-          purgeAt: payload.purgeAt,
-          requestedAt: payload.requestedAt || Date.now(),
-        },
-      };
-    }
+  if (
+    !opts?.force &&
+    lastDeletionCheckOk &&
+    lastDeletionCheckOk.uid === user.uid &&
+    Date.now() - lastDeletionCheckOk.at < DELETION_STATUS_CACHE_TTL_MS
+  ) {
+    return Promise.resolve(null);
+  }
 
-    if (payload.status === "purged") {
-      return {
-        status: "purged",
-        message: "This account was permanently deleted after the 7-day grace period.",
-      };
-    }
+  const existing = inFlightDeletionChecks.get(user.uid);
+  if (existing) return existing;
 
-    return null;
-  } catch (err) {
-    if (
-      err instanceof AuthApiError &&
-      (err.code === "network-error" || err.code === "endpoint-not-deployed")
-    ) {
+  const task = (async (): Promise<PendingDeletionResult | null> => {
+    try {
+      const idToken = await user.getIdToken();
+      const payload = await postAuthApi<{
+        ok: boolean;
+        status: "active" | "pending_deletion" | "purged";
+        email?: string;
+        username?: string;
+        purgeAt?: number;
+        requestedAt?: number;
+      }>(
+        "/api/auth/account/status",
+        {},
+        idToken,
+        opts?.timeoutMs ?? DELETION_CHECK_TIMEOUT_MS
+      );
+
+      if (payload.status === "pending_deletion" && payload.purgeAt) {
+        lastDeletionCheckOk = null;
+        return {
+          status: "pending_deletion",
+          info: {
+            email: payload.email || user.email || "",
+            username: payload.username || user.displayName || "",
+            purgeAt: payload.purgeAt,
+            requestedAt: payload.requestedAt || Date.now(),
+          },
+        };
+      }
+
+      if (payload.status === "purged") {
+        lastDeletionCheckOk = null;
+        return {
+          status: "purged",
+          message: "This account was permanently deleted after the 7-day grace period.",
+        };
+      }
+
+      lastDeletionCheckOk = { uid: user.uid, at: Date.now() };
+      return null;
+    } catch {
       return null;
     }
-    return null;
-  }
+  })().finally(() => {
+    inFlightDeletionChecks.delete(user.uid);
+  });
+
+  inFlightDeletionChecks.set(user.uid, task);
+  return task;
 }
 
 export async function requestAccountDeletionOtp(
@@ -684,6 +999,9 @@ export async function confirmAccountDeletion(
   }>("/api/auth/account/delete/confirm", { password, otp }, idToken);
 
   pendingOAuthLink = null;
+  writeCachedProfile(null);
+  hadAuthenticatedUser = false;
+  await runLogoutHooks(user.uid);
   await signOut(auth).catch(() => undefined);
 
   return {
@@ -741,16 +1059,17 @@ export async function confirmAccountRecovery(
     message?: string;
   }>("/api/auth/account/recover/confirm", { email, password, otp });
 
+  activeAuthFlowDepth += 1;
   try {
-    await setPersistence(
-      auth,
-      rememberMe ? browserLocalPersistence : browserSessionPersistence
-    );
+    await ensurePersistence(rememberMe ? "local" : "session");
     const cred = await retryOnNetworkError(() =>
       signInWithEmailAndPassword(auth, email, password)
     );
+    hadAuthenticatedUser = true;
+    lastDeletionCheckOk = { uid: cred.user.uid, at: Date.now() };
     const profile = await fetchUserProfile(cred.user.uid);
     if (!profile || !profile.setupComplete || !profile.username) {
+      writeCachedProfile(null);
       return {
         status: "needs_setup",
         userEmail: cred.user.email ?? email,
@@ -760,6 +1079,8 @@ export async function confirmAccountRecovery(
       };
     }
 
+    writeCachedProfile(profile);
+    queuePublicProfileSync(profile);
     return {
       status: "authenticated",
       profile,
@@ -767,6 +1088,8 @@ export async function confirmAccountRecovery(
     };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
+  } finally {
+    activeAuthFlowDepth = Math.max(0, activeAuthFlowDepth - 1);
   }
 }
 
@@ -857,14 +1180,18 @@ export async function verifyEmailOtpAndCreateAccount(
     password,
   });
 
+  activeAuthFlowDepth += 1;
   try {
-    await setPersistence(
-      auth,
-      rememberMe ? browserLocalPersistence : browserSessionPersistence
-    );
+    await ensurePersistence(rememberMe ? "local" : "session");
     await retryOnNetworkError(() => signInWithEmailAndPassword(auth, email, password));
+    hadAuthenticatedUser = true;
+    lastDeletionCheckOk = { uid: payload.profile.uid, at: Date.now() };
+    lastSyncedPublicProfileKey = `${payload.profile.uid}:${payload.profile.username}:${payload.profile.usernameLower}`;
+    writeCachedProfile(payload.profile);
   } catch (err) {
     throw new Error(mapFirebaseError(err));
+  } finally {
+    activeAuthFlowDepth = Math.max(0, activeAuthFlowDepth - 1);
   }
 
   return {
@@ -878,8 +1205,12 @@ async function signInWithOAuthProvider(
   providerName: "google" | "github"
 ): Promise<AuthFlowResult> {
   const label = providerName === "github" ? "GitHub" : "Google";
+  const flowStart = performance.now();
+  // Fire persistence setup in parallel with picker/browser launch so it adds 0ms to click latency
+  const persistenceTask = ensurePersistence("local");
+  activeAuthFlowDepth += 1;
+
   try {
-    await setPersistence(auth, browserLocalPersistence);
     let user: User | null = null;
     let desktopCredential: AuthCredential | null = null;
 
@@ -890,6 +1221,7 @@ async function signInWithOAuthProvider(
       // On Android, prefer native Google Credential Manager account picker (no browser)
       if (providerName === "google" && androidBridge?.signInWithGoogle) {
         const nativeRes = await tryNativeAndroidGoogleSignIn();
+        logAuthTiming("google:native-credential", flowStart);
         if (nativeRes.ok && nativeRes.idToken) {
           desktopCredential = GoogleAuthProvider.credential(nativeRes.idToken);
           usedNativeGoogle = true;
@@ -931,6 +1263,7 @@ async function signInWithOAuthProvider(
         } finally {
           unlisten?.();
         }
+        logAuthTiming(`${providerName}:oauth-browser-tokens`, flowStart);
 
         desktopCredential = buildOAuthCredential(
           providerName,
@@ -962,11 +1295,14 @@ async function signInWithOAuthProvider(
         throw new Error(`${label} sign-in did not return an OAuth credential.`);
       }
 
+      await persistenceTask;
+
       try {
         const cred = await retryOnNetworkError(() =>
           signInWithCredential(auth, desktopCredential!)
         );
         user = cred.user;
+        logAuthTiming(`${providerName}:firebase-credential`, flowStart);
       } catch (credErr) {
         const code =
           typeof credErr === "object" && credErr !== null && "code" in credErr
@@ -990,12 +1326,14 @@ async function signInWithOAuthProvider(
         throw credErr;
       }
     } else {
+      await persistenceTask;
       try {
         const cred = await signInWithPopup(
           auth,
           providerName === "github" ? githubProvider : googleProvider
         );
         user = cred.user;
+        logAuthTiming(`${providerName}:firebase-popup`, flowStart);
       } catch (popupErr) {
         const code =
           typeof popupErr === "object" && popupErr !== null && "code" in popupErr
@@ -1029,24 +1367,71 @@ async function signInWithOAuthProvider(
     if (!user) {
       throw new Error(`${label} authentication did not complete.`);
     }
+    hadAuthenticatedUser = true;
 
-    const deletionState = await checkPendingDeletionStatus(user);
-    if (deletionState) {
-      pendingOAuthLink = null;
-      await signOut(auth).catch(() => undefined);
-      return deletionState;
+    const hasPasswordLinked = user.providerData.some(
+      (provider) => provider.providerId === "password"
+    );
+    const cached = !pendingOAuthLink && hasPasswordLinked ? readCachedProfile(user.uid) : null;
+
+    // Launch deletion status check and profile fetch concurrently (never sequentially!)
+    const deletionPromise = checkPendingDeletionStatus(user, {
+      force: true,
+      timeoutMs: DELETION_CHECK_TIMEOUT_MS,
+    });
+    const profilePromise = fetchUserProfile(user.uid);
+
+    if (cached) {
+      // Returning active user on this device: unlock UI immediately, enforce deletion check in background
+      enforcePendingDeletionInBackground(user, deletionPromise);
+      void profilePromise
+        .then((fresh) => {
+          if (auth.currentUser?.uid !== user.uid) return;
+          if (fresh && fresh.setupComplete && fresh.username) {
+            writeCachedProfile(fresh);
+            queuePublicProfileSync(fresh);
+          }
+        })
+        .catch(() => undefined);
+      queuePublicProfileSync(cached);
+      logAuthTiming(`${providerName}:ready-cached`, flowStart);
+      return {
+        status: "authenticated",
+        profile: cached,
+        message: `Signed in as @${cached.username}.`,
+      };
     }
 
-    const initialProfile = await fetchUserProfile(user.uid);
+    const initialProfile = await profilePromise;
+    logAuthTiming(`${providerName}:profile-fetched`, flowStart);
+
+    // Wait briefly so warm Vercel catches pending deletion synchronously before Dashboard mounts;
+    // on cold start (>1.2s), proceed and keep enforcing deletion status in the background.
+    const deletionRace = await raceWithTimeout(deletionPromise, DELETION_CHECK_LOGIN_WAIT_MS);
+    if (!deletionRace.timedOut && deletionRace.value) {
+      pendingOAuthLink = null;
+      writeCachedProfile(null);
+      hadAuthenticatedUser = false;
+      await runLogoutHooks(user.uid);
+      await signOut(auth).catch(() => undefined);
+      return deletionRace.value;
+    }
+    if (deletionRace.timedOut) {
+      enforcePendingDeletionInBackground(user, deletionPromise);
+    }
+
     const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
       user,
       initialProfile
     );
-    const hasPasswordLinked = user.providerData.some(
+    const updatedHasPassword = user.providerData.some(
       (provider) => provider.providerId === "password"
     );
 
-    if (profile && profile.setupComplete && profile.username && hasPasswordLinked) {
+    if (profile && profile.setupComplete && profile.username && updatedHasPassword) {
+      writeCachedProfile(profile);
+      queuePublicProfileSync(profile);
+      logAuthTiming(`${providerName}:ready`, flowStart);
       return {
         status: "authenticated",
         profile,
@@ -1056,6 +1441,7 @@ async function signInWithOAuthProvider(
       };
     }
 
+    writeCachedProfile(null);
     const baseSuggestion = (profile?.username || user.displayName || user.email?.split("@")[0] || "")
       .replace(/[^a-zA-Z0-9_]/g, "")
       .slice(0, 20);
@@ -1068,6 +1454,8 @@ async function signInWithOAuthProvider(
     };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
+  } finally {
+    activeAuthFlowDepth = Math.max(0, activeAuthFlowDepth - 1);
   }
 }
 
@@ -1138,6 +1526,7 @@ export async function completeOAuthSetup(
     }
 
     const profile = await claimUsernameAndSaveProfile(user, username, "password");
+    writeCachedProfile(profile);
     return {
       status: "authenticated",
       profile,
@@ -1233,21 +1622,37 @@ function writeCachedProfile(profile: NexusUserProfile | null): void {
 }
 
 export async function logoutCurrentUser(): Promise<void> {
+  const uid = auth.currentUser?.uid;
   pendingOAuthLink = null;
   writeCachedProfile(null);
+  hadAuthenticatedUser = false;
+  await runLogoutHooks(uid);
   await signOut(auth);
 }
 
 export function subscribeToAuthState(
   onUpdate: (state: AuthFlowResult | null) => void
 ): () => void {
-  return onAuthStateChanged(auth, async (user) => {
+  activeAuthStateListener = onUpdate;
+
+  const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    // Interactive auth flows drive state transitions themselves; avoid double status/profile fetches
+    if (activeAuthFlowDepth > 0) {
+      return;
+    }
+
     if (!user) {
+      const wasSignedIn = hadAuthenticatedUser;
+      hadAuthenticatedUser = false;
       writeCachedProfile(null);
+      if (wasSignedIn) {
+        await runLogoutHooks();
+      }
       onUpdate(null);
       return;
     }
 
+    hadAuthenticatedUser = true;
     const hasPassword = user.providerData.some((p) => p.providerId === "password");
     const cached = hasPassword ? readCachedProfile(user.uid) : null;
 
@@ -1261,21 +1666,56 @@ export function subscribeToAuthState(
     }
 
     try {
+      const deletionPromise = checkPendingDeletionStatus(user, {
+        timeoutMs: DELETION_CHECK_TIMEOUT_MS,
+      });
+      const profilePromise = fetchUserProfile(user.uid);
+
+      if (cached) {
+        enforcePendingDeletionInBackground(user, deletionPromise);
+        const profile = await profilePromise;
+        if (auth.currentUser?.uid !== user.uid || activeAuthFlowDepth > 0) return;
+        if (profile && profile.setupComplete && profile.username && hasPassword) {
+          writeCachedProfile(profile);
+          queuePublicProfileSync(profile);
+          const changed =
+            profile.username !== cached.username ||
+            profile.email !== cached.email ||
+            profile.usernameLower !== cached.usernameLower;
+          if (changed) {
+            onUpdate({
+              status: "authenticated",
+              profile,
+              message: `Signed in as @${profile.username}.`,
+            });
+          }
+        } else {
+          writeCachedProfile(null);
+          onUpdate({
+            status: "needs_setup",
+            userEmail: user.email ?? "",
+            suggestedName: (profile?.username || user.displayName || user.email?.split("@")[0] || "")
+              .replace(/[^a-zA-Z0-9_]/g, "")
+              .slice(0, 20),
+          });
+        }
+        return;
+      }
+
       const [deletionState, profile] = await Promise.all([
-        checkPendingDeletionStatus(user),
-        fetchUserProfile(user.uid),
+        deletionPromise,
+        profilePromise,
       ]);
+      if (auth.currentUser?.uid !== user.uid || activeAuthFlowDepth > 0) return;
 
       if (deletionState) {
-        pendingOAuthLink = null;
-        writeCachedProfile(null);
-        await signOut(auth).catch(() => undefined);
-        onUpdate(deletionState);
+        await forceSignOutForDeletion(user.uid, deletionState);
         return;
       }
 
       if (profile && profile.setupComplete && profile.username && hasPassword) {
         writeCachedProfile(profile);
+        queuePublicProfileSync(profile);
         onUpdate({
           status: "authenticated",
           profile,
@@ -1297,4 +1737,11 @@ export function subscribeToAuthState(
       }
     }
   });
+
+  return () => {
+    if (activeAuthStateListener === onUpdate) {
+      activeAuthStateListener = null;
+    }
+    unsubscribe();
+  };
 }

@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { LoginCard } from "./components/LoginCard";
+import { NotificationToast } from "./components/NotificationToast";
 import { WindowTitleBar } from "./components/WindowTitleBar";
+import { auth } from "./lib/firebase";
 import {
   logoutCurrentUser,
   readInitialCachedProfile,
@@ -46,6 +48,11 @@ export default function App() {
     }
     setBlackout(true);
     transitionTimerRef.current = window.setTimeout(() => {
+      // Guard against a background pending-deletion check signing out during the blackout
+      if (nextProfile && auth.currentUser?.uid !== nextProfile.uid) {
+        setBlackout(false);
+        return;
+      }
       setProfile(nextProfile);
       setPendingSetup(null);
       setPendingDeletion(null);
@@ -54,6 +61,42 @@ export default function App() {
         setBlackout(false);
       }, 40);
     }, 180);
+  }, []);
+
+  // Desktop native-app polish: remove WebView2 browser context menu & reload/print accelerators
+  useEffect(() => {
+    const handleContextMenu = (e: globalThis.MouseEvent) => {
+      const target = e.target;
+      if (
+        target instanceof Element &&
+        target.closest("input, textarea, [contenteditable='true']")
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const isReload = e.key === "F5" || (mod && key === "r");
+      const isBrowserUtil = mod && (key === "p" || key === "s" || key === "u");
+      const isAltNav = e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight");
+      const isDevTools =
+        import.meta.env.PROD &&
+        (e.key === "F12" || (mod && e.shiftKey && key === "i"));
+
+      if (isReload || isBrowserUtil || isAltNav || isDevTools) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("contextmenu", handleContextMenu);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("contextmenu", handleContextMenu);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   useEffect(() => {
@@ -181,6 +224,7 @@ export default function App() {
         </>
       )}
 
+      <NotificationToast />
       <div className={`black-fade-curtain ${blackout ? "is-active" : ""}`} aria-hidden="true" />
     </div>
   );

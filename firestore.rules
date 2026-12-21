@@ -22,7 +22,7 @@ service cloud.firestore {
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/vault
-    // Document ID: {docId} ('meta', 'keywrap', or 'recovery')
+    // Document ID: {docId} ('meta', 'keywrap', 'recovery', or 'identity')
     //   docId == 'meta':
     //     - v: int (required, must equal 1, immutable — updates disabled)
     //     - kdf: string (required, must equal 'PBKDF2-SHA256', immutable — updates disabled)
@@ -48,6 +48,33 @@ service cloud.firestore {
     //     - keyId: string (required, 4..32 chars)
     //     - createdAt: timestamp (required)
     //     - updatedAt: timestamp (required)
+    //   docId == 'identity' (vault-key-encrypted ECDH P-256 identity keypair):
+    //     - v: int (required, must equal 1, immutable — updates disabled)
+    //     - alg: string (required, must equal 'AES-GCM-256', immutable — updates disabled)
+    //     - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //     - ct: string (required, 32..8192 chars, immutable — updates disabled)
+    //     - publicKey: map { kty: 'EC', crv: 'P-256', x: 32..128, y: 32..128 } (required, immutable)
+    //     - createdAt: timestamp (required, immutable — updates disabled)
+    //     - updatedAt: timestamp (required, immutable — updates disabled)
+    //
+    // Subcollection: users/{uid}/dm_prefs
+    // Document ID: {convId} (3..257 chars)
+    // Fields:
+    //   - muted: bool (required)
+    //   - pinned: bool (required)
+    //   - hidden: bool (required)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: users/{uid}/dm_notes
+    // Document ID: {noteKey} (1..400 chars)
+    // Fields:
+    //   - v: int (required, must equal 1)
+    //   - alg: string (required, must equal 'AES-GCM-256')
+    //   - iv: string (required, 12..32 chars)
+    //   - ct: string (required, 16..16384 chars)
+    //   - convId: string (required, 3..257 chars)
+    //   - msgId: string (required, 1..128 chars)
+    //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/self_messages
     // Document ID: {msgId} (1..128 chars)
@@ -82,6 +109,59 @@ service cloud.firestore {
     // Fields:
     //   - uid: string (required, immutable — updates disabled, must equal request.auth.uid)
     //   - createdAt: timestamp (required, immutable — updates disabled)
+    //
+    // Collection: public_profiles (strictly non-PII discovery & ECDH public key)
+    // Document ID: {uid} (must match authenticated Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable on update, must equal {uid} and request.auth.uid)
+    //   - username: string (required, matches ^[a-zA-Z0-9_]{3,20}$)
+    //   - usernameLower: string (required, matches ^[a-z0-9_]{3,20}$ and equals username.lower())
+    //   - identityPubKey: map (optional, { kty: 'EC', crv: 'P-256', x: 32..128, y: 32..128 })
+    //   - updatedAt: timestamp (required)
+    //
+    // Collection: presence
+    // Document ID: {uid}
+    // Fields:
+    //   - uid: string (required, immutable on update, must equal {uid} and request.auth.uid)
+    //   - online: bool (required)
+    //   - lastSeenAt: timestamp (required)
+    //
+    // Collection: conversations
+    // Document ID: {convId} (sorted '${minUid}_${maxUid}')
+    // Fields:
+    //   - id: string (required, immutable, must equal {convId})
+    //   - participants: list<string> (required, immutable, size 2, sorted, matches {convId})
+    //   - initiatorUid: string (required, immutable, must equal request.auth.uid on create)
+    //   - recipientUid: string (required, immutable, other participant)
+    //   - status: string (required, 'pending' | 'accepted' | 'declined' | 'blocked')
+    //   - blockedBy: string | null (required, blocker UID when status == 'blocked', else null)
+    //   - lastMessageAt: int (required, >= 0)
+    //   - lastMessageId: string | null (required, 1..128 chars when non-null)
+    //   - lastMessageSenderUid: string | null (required, participant UID when non-null)
+    //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
+    //   - lastReadAt: map<uid, int >= 0> (required, keys subset of participants)
+    //   - unreadCounts: map<uid, int >= 0> (required, keys subset of participants)
+    //   - typing: map<uid, int >= 0> (required, keys subset of participants)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: conversations/{convId}/messages
+    // Document ID: {msgId} (1..128 chars)
+    // Fields:
+    //   - v: int (required, must equal 1, immutable on update)
+    //   - alg: string (required, must equal 'AES-GCM-256', immutable on update)
+    //   - iv: string (required, 12..32 chars)
+    //   - ct: string (required, 16..200000 chars)
+    //   - authorUid: string (required, immutable on update, must equal request.auth.uid on create)
+    //   - pinned: bool (required, false on create)
+    //   - editedAt: int | null (required, null on create, >= 0 when edited)
+    //   - clientUpdatedAt: int (required, >= 0)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Server-only collections (default-denied):
+    //   - email_otps
+    //   - pending_deletions
     //
     // ===============================================================
 
@@ -153,6 +233,60 @@ service cloud.firestore {
     // Verify atomic username ownership after the write/batch completes
     function hasUsernameOwnership(usernameLower) {
       return getAfter(/databases/$(database)/documents/usernames/$(usernameLower)).data.uid == request.auth.uid;
+    }
+
+    // Check deterministic sorted pair conversation ID (${minUid}_${maxUid})
+    function isParticipantInConvId(convId) {
+      let parts = convId.split('_');
+      return convId.size() >= 3 &&
+             convId.size() <= 257 &&
+             parts.size() == 2 &&
+             parts[0].size() >= 1 &&
+             parts[0].size() <= 128 &&
+             parts[1].size() >= 1 &&
+             parts[1].size() <= 128 &&
+             parts[0] < parts[1] &&
+             request.auth.uid in parts;
+    }
+
+    // Check that authenticated user is a participant in an existing conversation
+    function isConvParticipant(convId) {
+      let convPath = /databases/$(database)/documents/conversations/$(convId);
+      return isAuthenticated() &&
+             exists(convPath) &&
+             request.auth.uid in get(convPath).data.participants;
+    }
+
+    // Check participant membership AND conversation is open for new messages
+    function isConvOpenForMessages(convId) {
+      let convPath = /databases/$(database)/documents/conversations/$(convId);
+      return isAuthenticated() &&
+             exists(convPath) &&
+             request.auth.uid in get(convPath).data.participants &&
+             get(convPath).data.status in ['pending', 'accepted'];
+    }
+
+    // Verify referenced latest message exists after write/batch and belongs to caller
+    function hasAuthoredMessageAfter(convId, msgId) {
+      let msgPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(msgId);
+      return msgId is string &&
+             msgId.size() >= 1 &&
+             msgId.size() <= 128 &&
+             msgId != '.' &&
+             msgId != '..' &&
+             !msgId.matches('.*/.*') &&
+             getAfter(msgPath).data.authorUid == request.auth.uid;
+    }
+
+    // Validate bounded participant-keyed non-negative integer maps (lastReadAt, unreadCounts, typing).
+    // Allows size < 2 on update so surviving participants keep working after server purges a deleted peer's keys.
+    function isValidParticipantIntMap(m, participants, exactTwo) {
+      return m is map &&
+             m.keys().hasOnly(participants) &&
+             m.size() <= 2 &&
+             (!exactTwo || (m.size() == 2 && m.keys().hasAll(participants))) &&
+             (!(participants[0] in m) || (m[participants[0]] is int && m[participants[0]] >= 0)) &&
+             (!(participants[1] in m) || (m[participants[1]] is int && m[participants[1]] >= 0));
     }
 
     // ===============================================================
@@ -340,6 +474,332 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidP256PublicKey(key) {
+      let keyFields = ['kty', 'crv', 'x', 'y'];
+      return key is map &&
+             key.keys().hasOnly(keyFields) &&
+             key.keys().hasAll(keyFields) &&
+             key.kty is string &&
+             key.kty == 'EC' &&
+             key.crv is string &&
+             key.crv == 'P-256' &&
+             key.x is string &&
+             key.x.matches('^[A-Za-z0-9_-]{32,128}$') &&
+             key.y is string &&
+             key.y.matches('^[A-Za-z0-9_-]{32,128}$');
+    }
+
+    function isValidPublicProfile(data, userId) {
+      let allowedFields = [
+        'uid',
+        'username',
+        'usernameLower',
+        'identityPubKey',
+        'updatedAt'
+      ];
+      let requiredFields = [
+        'uid',
+        'username',
+        'usernameLower',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
+             data.uid is string &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.username is string &&
+             data.username.matches('^[a-zA-Z0-9_]{3,20}$') &&
+             data.usernameLower is string &&
+             data.usernameLower.matches('^[a-z0-9_]{3,20}$') &&
+             data.usernameLower == data.username.lower() &&
+             (!('identityPubKey' in data) || isValidP256PublicKey(data.identityPubKey)) &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPresence(data, userId) {
+      let allowedFields = ['uid', 'online', 'lastSeenAt'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.uid is string &&
+             data.uid == userId &&
+             data.uid == request.auth.uid &&
+             data.online is bool &&
+             data.lastSeenAt is timestamp;
+    }
+
+    function isValidVaultIdentity(data) {
+      let allowedFields = [
+        'v',
+        'alg',
+        'iv',
+        'ct',
+        'publicKey',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.alg is string &&
+             data.alg == 'AES-GCM-256' &&
+             data.iv is string &&
+             data.iv.size() >= 12 &&
+             data.iv.size() <= 32 &&
+             data.ct is string &&
+             data.ct.size() >= 32 &&
+             data.ct.size() <= 8192 &&
+             isValidP256PublicKey(data.publicKey) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPreviewEnvelope(env) {
+      let envFields = ['v', 'alg', 'iv', 'ct'];
+      return env is map &&
+             env.keys().hasOnly(envFields) &&
+             env.keys().hasAll(envFields) &&
+             env.v is int &&
+             env.v == 1 &&
+             env.alg is string &&
+             env.alg == 'AES-GCM-256' &&
+             env.iv is string &&
+             env.iv.size() >= 12 &&
+             env.iv.size() <= 32 &&
+             env.ct is string &&
+             env.ct.size() >= 16 &&
+             env.ct.size() <= 2048;
+    }
+
+    function isValidDmPrefs(data) {
+      let allowedFields = ['muted', 'pinned', 'hidden', 'updatedAt'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.muted is bool &&
+             data.pinned is bool &&
+             data.hidden is bool &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidDmNote(data) {
+      let allowedFields = [
+        'v',
+        'alg',
+        'iv',
+        'ct',
+        'convId',
+        'msgId',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.alg is string &&
+             data.alg == 'AES-GCM-256' &&
+             data.iv is string &&
+             data.iv.size() >= 12 &&
+             data.iv.size() <= 32 &&
+             data.ct is string &&
+             data.ct.size() >= 16 &&
+             data.ct.size() <= 16384 &&
+             data.convId is string &&
+             data.convId.size() >= 3 &&
+             data.convId.size() <= 257 &&
+             data.msgId is string &&
+             data.msgId.size() >= 1 &&
+             data.msgId.size() <= 128 &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, convId, isCreate) {
+      let allowedFields = [
+        'id',
+        'participants',
+        'initiatorUid',
+        'recipientUid',
+        'status',
+        'blockedBy',
+        'lastMessageAt',
+        'lastMessageId',
+        'lastMessageSenderUid',
+        'lastMessagePreview',
+        'lastReadAt',
+        'unreadCounts',
+        'typing',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.id is string &&
+             data.id == convId &&
+             data.participants is list &&
+             data.participants.size() == 2 &&
+             data.participants[0] is string &&
+             data.participants[1] is string &&
+             data.participants[0].size() >= 1 &&
+             data.participants[0].size() <= 128 &&
+             data.participants[1].size() >= 1 &&
+             data.participants[1].size() <= 128 &&
+             data.participants[0] < data.participants[1] &&
+             convId == data.participants[0] + '_' + data.participants[1] &&
+             request.auth.uid in data.participants &&
+             data.initiatorUid is string &&
+             data.initiatorUid in data.participants &&
+             data.recipientUid is string &&
+             data.recipientUid in data.participants &&
+             data.recipientUid != data.initiatorUid &&
+             data.status is string &&
+             data.status in ['pending', 'accepted', 'declined', 'blocked'] &&
+             ((data.status == 'blocked' &&
+               data.blockedBy is string &&
+               data.blockedBy in data.participants) ||
+              (data.status != 'blocked' && data.blockedBy == null)) &&
+             data.lastMessageAt is int &&
+             data.lastMessageAt >= 0 &&
+             (data.lastMessageId == null ||
+              (data.lastMessageId is string &&
+               data.lastMessageId.size() >= 1 &&
+               data.lastMessageId.size() <= 128 &&
+               data.lastMessageId != '.' &&
+               data.lastMessageId != '..' &&
+               !data.lastMessageId.matches('.*/.*'))) &&
+             (data.lastMessageSenderUid == null ||
+              (data.lastMessageSenderUid is string &&
+               data.lastMessageSenderUid in data.participants)) &&
+             (data.lastMessagePreview == null ||
+              isValidPreviewEnvelope(data.lastMessagePreview)) &&
+             isValidParticipantIntMap(data.lastReadAt, data.participants, isCreate) &&
+             isValidParticipantIntMap(data.unreadCounts, data.participants, isCreate) &&
+             isValidParticipantIntMap(data.typing, data.participants, isCreate) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidConversationCreateState(data) {
+      return data.initiatorUid == request.auth.uid &&
+             data.recipientUid != request.auth.uid &&
+             // Initiator may open a pending request or pre-block; never force 'accepted' or 'declined'
+             data.status in ['pending', 'blocked'] &&
+             (data.status == 'blocked'
+               ? data.blockedBy == request.auth.uid
+               : data.blockedBy == null) &&
+             (data.lastMessageSenderUid == null ||
+              data.lastMessageSenderUid == request.auth.uid) &&
+             data.lastReadAt[data.recipientUid] == 0 &&
+             data.unreadCounts[data.initiatorUid] == 0 &&
+             data.unreadCounts[data.recipientUid] == 0 &&
+             data.typing[data.recipientUid] == 0;
+    }
+
+    function isValidConversationStatusTransition() {
+      let oldStatus = resource.data.status;
+      let newStatus = request.resource.data.status;
+      let oldBlockedBy = resource.data.blockedBy;
+      let newBlockedBy = request.resource.data.blockedBy;
+      return (newStatus == oldStatus && newBlockedBy == oldBlockedBy) ||
+             (oldStatus != 'blocked' &&
+              newStatus == 'blocked' &&
+              newBlockedBy == request.auth.uid) ||
+             (oldStatus == 'blocked' &&
+              newStatus != 'blocked' &&
+              request.auth.uid == oldBlockedBy &&
+              newBlockedBy == null &&
+              newStatus in ['pending', 'accepted', 'declined']) ||
+             (oldStatus == 'pending' &&
+              newStatus in ['accepted', 'declined'] &&
+              request.auth.uid == resource.data.recipientUid &&
+              newBlockedBy == null) ||
+             (oldStatus == 'accepted' &&
+              newStatus == 'declined' &&
+              newBlockedBy == null) ||
+             (oldStatus == 'declined' &&
+              newStatus == 'pending' &&
+              newBlockedBy == null);
+    }
+
+    function isValidConversationMessageMetaUpdate(convId) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
+      return !changed || (
+        resource.data.status in ['pending', 'accepted'] &&
+        request.resource.data.status in ['pending', 'accepted'] &&
+        request.resource.data.lastMessageId is string &&
+        request.resource.data.lastMessageSenderUid == request.auth.uid &&
+        (request.resource.data.lastMessageId != resource.data.lastMessageId
+          ? hasAuthoredMessageAfter(convId, request.resource.data.lastMessageId)
+          : (resource.data.lastMessageSenderUid == request.auth.uid &&
+             request.resource.data.lastMessageAt == resource.data.lastMessageAt))
+      );
+    }
+
+    function isValidConversationUnreadUpdate() {
+      let oldCounts = resource.data.unreadCounts;
+      let newCounts = request.resource.data.unreadCounts;
+      let diffKeys = newCounts.diff(oldCounts).affectedKeys();
+      let peerUid = resource.data.participants[0] == request.auth.uid
+        ? resource.data.participants[1]
+        : resource.data.participants[0];
+      let oldPeerCount = peerUid in oldCounts ? oldCounts[peerUid] : 0;
+      let myOk = !(request.auth.uid in diffKeys) ||
+                 (request.auth.uid in newCounts &&
+                  newCounts[request.auth.uid] == 0);
+      let peerOk = !(peerUid in diffKeys) || (
+                     request.resource.data.lastMessageSenderUid == request.auth.uid &&
+                     request.resource.data.lastMessageId is string &&
+                     request.resource.data.lastMessageId != resource.data.lastMessageId &&
+                     peerUid in newCounts &&
+                     newCounts[peerUid] == oldPeerCount + 1
+                   );
+      return diffKeys.hasOnly([request.auth.uid, peerUid]) && myOk && peerOk;
+    }
+
+    function isValidConversationMapUpdates() {
+      let readDiff = request.resource.data.lastReadAt.diff(resource.data.lastReadAt).affectedKeys();
+      let typingDiff = request.resource.data.typing.diff(resource.data.typing).affectedKeys();
+      return readDiff.hasOnly([request.auth.uid]) &&
+             typingDiff.hasOnly([request.auth.uid]) &&
+             isValidConversationUnreadUpdate();
+    }
+
+    function isValidDmMessage(data) {
+      let allowedFields = [
+        'v',
+        'alg',
+        'iv',
+        'ct',
+        'authorUid',
+        'pinned',
+        'editedAt',
+        'clientUpdatedAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.v is int &&
+             data.v == 1 &&
+             data.alg is string &&
+             data.alg == 'AES-GCM-256' &&
+             data.iv is string &&
+             data.iv.size() >= 12 &&
+             data.iv.size() <= 32 &&
+             data.ct is string &&
+             data.ct.size() >= 16 &&
+             data.ct.size() <= 200000 &&
+             data.authorUid is string &&
+             data.authorUid.size() >= 1 &&
+             data.authorUid.size() <= 128 &&
+             data.pinned is bool &&
+             (data.editedAt == null || (data.editedAt is int && data.editedAt >= 0)) &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
     function isValidSelfMediaChunk(data) {
       let allowedFields = [
         'index',
@@ -389,14 +849,16 @@ service cloud.firestore {
     //   - 'meta': immutable verifier (allow update: false; delete allowed for explicit reset)
     //   - 'keywrap': passphrase-wrapped master vault key (allows passphrase change/reset without re-encryption)
     //   - 'recovery': recovery-key-wrapped master vault key (allows vault recovery & passphrase reset)
+    //   - 'identity': vault-key-encrypted ECDH P-256 identity keypair (immutable on update; delete allowed for reset)
     match /users/{uid}/vault/{docId} {
-      allow get: if isOwner(uid) && (docId == 'meta' || docId == 'keywrap' || docId == 'recovery');
+      allow get: if isOwner(uid) && docId in ['meta', 'keywrap', 'recovery', 'identity'];
       allow list: if false;
 
       allow create: if isOwner(uid) && (
                       (docId == 'meta' && isValidVaultMeta(request.resource.data)) ||
                       (docId == 'keywrap' && isValidVaultKeywrap(request.resource.data)) ||
-                      (docId == 'recovery' && isValidVaultRecovery(request.resource.data))
+                      (docId == 'recovery' && isValidVaultRecovery(request.resource.data)) ||
+                      (docId == 'identity' && isValidVaultIdentity(request.resource.data))
                     );
 
       allow update: if isOwner(uid) && (
@@ -404,7 +866,27 @@ service cloud.firestore {
                       (docId == 'recovery' && isValidVaultRecovery(request.resource.data))
                     );
 
-      allow delete: if isOwner(uid) && (docId == 'meta' || docId == 'keywrap' || docId == 'recovery');
+      allow delete: if isOwner(uid) && docId in ['meta', 'keywrap', 'recovery', 'identity'];
+    }
+
+    // Owner-only per-conversation DM preferences (muted/pinned/hidden)
+    match /users/{uid}/dm_prefs/{convId} {
+      allow get, list, delete: if isOwner(uid);
+
+      allow create, update: if isOwner(uid) &&
+                              convId.size() >= 3 &&
+                              convId.size() <= 257 &&
+                              isValidDmPrefs(request.resource.data);
+    }
+
+    // Owner-only vault-encrypted personal notes attached to Friend DM messages
+    match /users/{uid}/dm_notes/{noteKey} {
+      allow get, list, delete: if isOwner(uid);
+
+      allow create, update: if isOwner(uid) &&
+                              noteKey.size() >= 1 &&
+                              noteKey.size() <= 400 &&
+                              isValidDmNote(request.resource.data);
     }
 
     // Owner-only E2EE synced self-DM messages
@@ -474,6 +956,101 @@ service cloud.firestore {
 
       allow update: if false;
       allow delete: if isDocOwner();
+    }
+
+    // Non-PII public discovery profiles (username + optional ECDH P-256 public key).
+    // Strictly zero email, zero auth providers; `list` disabled to prevent enumeration.
+    match /public_profiles/{uid} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      allow create: if isOwner(uid) &&
+                      uidUnchanged() &&
+                      isValidPublicProfile(request.resource.data, uid) &&
+                      hasUsernameOwnership(request.resource.data.usernameLower);
+
+      allow update: if isOwner(uid) &&
+                      uidNotModified() &&
+                      areImmutableFieldsUnchanged(['uid']) &&
+                      request.resource.data.uid == resource.data.uid &&
+                      isValidPublicProfile(request.resource.data, uid) &&
+                      hasUsernameOwnership(request.resource.data.usernameLower);
+
+      allow delete: if isOwner(uid);
+    }
+
+    // Ephemeral online presence status (`list` disabled to prevent scraping)
+    match /presence/{uid} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      allow create, update: if isOwner(uid) &&
+                              isValidPresence(request.resource.data, uid);
+
+      allow delete: if isOwner(uid);
+    }
+
+    // 1:1 E2EE Friend DM conversation threads (deterministic ID: '${minUid}_${maxUid}')
+    // Deletion reserved for Admin SDK account purge.
+    match /conversations/{convId} {
+      allow get: if isAuthenticated() &&
+                   (resource == null
+                     ? isParticipantInConvId(convId)
+                     : request.auth.uid in resource.data.participants);
+
+      allow list: if isAuthenticated() &&
+                    request.auth.uid in resource.data.participants;
+
+      allow create: if isAuthenticated() &&
+                      isParticipantInConvId(convId) &&
+                      isValidConversation(request.resource.data, convId, true) &&
+                      isValidConversationCreateState(request.resource.data);
+
+      allow update: if isAuthenticated() &&
+                      request.auth.uid in resource.data.participants &&
+                      areImmutableFieldsUnchanged(['id', 'participants', 'initiatorUid', 'recipientUid', 'createdAt']) &&
+                      request.resource.data.createdAt == resource.data.createdAt &&
+                      isValidConversation(request.resource.data, convId, false) &&
+                      isValidConversationStatusTransition() &&
+                      isValidConversationMessageMetaUpdate(convId) &&
+                      isValidConversationMapUpdates();
+
+      allow delete: if false;
+
+      // E2EE messages within a conversation (ciphertext only; 15-minute author edit window)
+      match /messages/{msgId} {
+        allow get, list: if isConvParticipant(convId);
+
+        allow create: if isConvOpenForMessages(convId) &&
+                        msgId.size() >= 1 &&
+                        msgId.size() <= 128 &&
+                        msgId != '.' &&
+                        msgId != '..' &&
+                        request.resource.data.authorUid == request.auth.uid &&
+                        request.resource.data.pinned == false &&
+                        request.resource.data.editedAt == null &&
+                        isValidDmMessage(request.resource.data);
+
+        allow update: if isConvParticipant(convId) &&
+                        msgId.size() >= 1 &&
+                        msgId.size() <= 128 &&
+                        areImmutableFieldsUnchanged(['v', 'alg', 'authorUid', 'createdAt']) &&
+                        request.resource.data.authorUid == resource.data.authorUid &&
+                        request.resource.data.createdAt == resource.data.createdAt &&
+                        isValidDmMessage(request.resource.data) &&
+                        (
+                          // Case A: Pin / unpin only (either participant)
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+                          // Case B: Content edit within 15 minutes (author only)
+                          (resource.data.authorUid == request.auth.uid &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['iv', 'ct', 'editedAt', 'clientUpdatedAt', 'updatedAt']) &&
+                           request.resource.data.editedAt is int &&
+                           request.time <= resource.data.createdAt + duration.value(15, 'm'))
+                        );
+
+        allow delete: if isConvParticipant(convId) &&
+                        resource.data.authorUid == request.auth.uid;
+      }
     }
 
     // Default deny all other collections, subcollections, and documents
