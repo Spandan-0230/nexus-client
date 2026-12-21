@@ -61,7 +61,7 @@ import {
 } from "../services/dmService";
 import {
   setActiveConversationId,
-  setConversationMutedLocal,
+  toggleMuteConversation,
 } from "../services/notificationService";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
 import { emitUiHint } from "./NotificationToast";
@@ -83,7 +83,6 @@ interface FriendDmViewProps {
 }
 
 interface FriendDmInfoPanelProps {
-  myUid: string;
   conversation: ConversationSummary;
   messages: DmMessage[];
   safetyFingerprint: string | null;
@@ -223,21 +222,6 @@ export function FriendDmView({
   const copyTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const prevCountRef = useRef(0);
-  const lastMarkedKeyRef = useRef<string | null>(null);
-  const lastMarkedAtRef = useRef<number>(0);
-  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
-  const onMessagesSnapshotRef = useRef(onMessagesSnapshot);
-  onMessagesSnapshotRef.current = onMessagesSnapshot;
-  const conversationMetaRef = useRef({
-    unreadCount: conversation.unreadCount,
-    myLastReadAt: conversation.myLastReadAt,
-    lastMessageAt: conversation.lastMessageAt,
-  });
-  conversationMetaRef.current = {
-    unreadCount: conversation.unreadCount,
-    myLastReadAt: conversation.myLastReadAt,
-    lastMessageAt: conversation.lastMessageAt,
-  };
 
   const peerUsername = conversation.peerProfile?.username || "User";
   const peerInitial = peerUsername.charAt(0).toUpperCase();
@@ -258,19 +242,8 @@ export function FriendDmView({
 
   // Register active conversation so notificationService suppresses duplicate toasts
   useEffect(() => {
-    lastMarkedKeyRef.current = null;
-    lastMarkedAtRef.current = 0;
     setActiveConversationId(conversation.id);
-    const meta = conversationMetaRef.current;
-    if (!document.hidden && (meta.unreadCount > 0 || meta.lastMessageAt > meta.myLastReadAt)) {
-      const readAt = meta.lastMessageAt > 0 ? meta.lastMessageAt : undefined;
-      if (readAt && readAt > lastMarkedAtRef.current) {
-        lastMarkedAtRef.current = readAt;
-      }
-      void markConversationRead(myUid, conversation.id, readAt).catch((err) => {
-        console.warn("[NexusDM] Could not mark conversation read on open:", err);
-      });
-    }
+    void markConversationRead(myUid, conversation.id);
     return () => {
       setActiveConversationId(null);
       setTypingState(myUid, conversation.id, false);
@@ -295,34 +268,19 @@ export function FriendDmView({
         setPeerTyping(meta.peerTyping);
         setPeerLastReadAt(meta.peerLastReadAt);
         setDecryptFailures(meta.decryptFailures);
-        if (meta.peerHasKey && meta.safetyFingerprint) {
-          setStreamError(null);
-        }
         setLoading(false);
 
         // Remove optimistic placeholders that have landed in Firestore
         const confirmedIds = new Set(msgs.map((m) => m.id));
         setOptimisticMsgs((prev) => prev.filter((o) => o.deliveryStatus === "error" || !confirmedIds.has(o.id)));
 
-        onMessagesSnapshotRef.current?.(msgs, meta.safetyFingerprint, meta.peerHasKey);
+        onMessagesSnapshot?.(msgs, meta.safetyFingerprint, meta.peerHasKey);
 
-        // Mark latest incoming message as read once when window is visible
+        // Mark latest incoming message as read when window is visible
         if (!document.hidden && msgs.length > 0) {
           const last = msgs[msgs.length - 1];
           if (last.authorUid !== myUid) {
-            const markKey = `${conversation.id}:${last.id}`;
-            const convMeta = conversationMetaRef.current;
-            const readThreshold = Math.max(convMeta.myLastReadAt, lastMarkedAtRef.current);
-            const needsMark =
-              lastMarkedKeyRef.current !== markKey &&
-              (convMeta.unreadCount > 0 || last.createdAtMs > readThreshold);
-            if (needsMark) {
-              lastMarkedKeyRef.current = markKey;
-              lastMarkedAtRef.current = Math.max(lastMarkedAtRef.current, last.createdAtMs);
-              void markConversationRead(myUid, conversation.id, last.createdAtMs).catch((err) => {
-                console.warn("[NexusDM] Could not mark incoming message read:", err);
-              });
-            }
+            void markConversationRead(myUid, conversation.id, last.createdAtMs);
           }
         }
       },
@@ -414,23 +372,16 @@ export function FriendDmView({
   const scrollToMessage = useCallback((id: string) => {
     setFilterMode("all");
     setSearchQuery("");
-    setPendingScrollId(id);
+    window.requestAnimationFrame(() => {
+      const node = document.getElementById(`fdm-msg-${id}`);
+      if (node) {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(id);
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      }
+    });
   }, []);
-
-  useEffect(() => {
-    if (!pendingScrollId) return;
-    if (filterMode !== "all" || searchQuery !== "") return;
-    const node = document.getElementById(`fdm-msg-${pendingScrollId}`);
-    if (node) {
-      node.scrollIntoView({ behavior: "smooth", block: "center" });
-      setHighlightedId(pendingScrollId);
-      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
-      setPendingScrollId(null);
-    } else if (!loading && !mergedMessages.some((m) => m.id === pendingScrollId)) {
-      setPendingScrollId(null);
-    }
-  }, [pendingScrollId, filterMode, searchQuery, mergedMessages.length, loading, mergedMessages]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -446,19 +397,10 @@ export function FriendDmView({
     }
   };
 
-  const dispatchSend = async (
-    text: string,
-    replyTo?: ReplyRef,
-    retryId?: string,
-    restoreOnPreOptimisticError?: { text: string; replyTarget: ReplyRef | null }
-  ) => {
+  const dispatchSend = async (text: string, replyTo?: ReplyRef, retryId?: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_DM_TEXT_LENGTH) {
-      if (restoreOnPreOptimisticError) {
-        setDraft((prev) => (prev ? prev : restoreOnPreOptimisticError.text));
-        setReplyTarget((prev) => prev ?? restoreOnPreOptimisticError.replyTarget);
-      }
       setComposerError(`Message exceeds ${MAX_DM_TEXT_LENGTH} characters.`);
       return;
     }
@@ -467,32 +409,25 @@ export function FriendDmView({
     setSending(true);
     setComposerError(null);
     setTypingState(myUid, conversation.id, false);
-    let optimisticAdded = Boolean(retryId);
 
     try {
       await sendDmMessage(myUid, vaultKey, conversation.peerUid, trimmed, {
         replyTo,
         clientMessageId,
-        isRetry: Boolean(retryId),
         onOptimistic: (optMsg) => {
-          optimisticAdded = true;
           setOptimisticMsgs((prev) => {
             const without = prev.filter((m) => m.id !== optMsg.id);
             return [...without, { ...optMsg, deliveryStatus: "sending" }];
           });
         },
       });
+      setOptimisticMsgs((prev) => prev.filter((m) => m.id !== clientMessageId));
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "Could not send encrypted message.";
       setComposerError(errMsg);
-      if (!optimisticAdded && restoreOnPreOptimisticError) {
-        setDraft((prev) => (prev ? prev : restoreOnPreOptimisticError.text));
-        setReplyTarget((prev) => prev ?? restoreOnPreOptimisticError.replyTarget);
-      } else {
-        setOptimisticMsgs((prev) =>
-          prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
-        );
-      }
+      setOptimisticMsgs((prev) =>
+        prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
+      );
     } finally {
       setSending(false);
     }
@@ -502,7 +437,7 @@ export function FriendDmView({
     e.preventDefault();
     if (!canSend || !draft.trim() || sending) return;
     const textToSend = draft;
-    const replyToSend = replyTarget;
+    const replyToSend = replyTarget ?? undefined;
     setDraft("");
     setReplyTarget(null);
     if (isFiltered) {
@@ -510,10 +445,7 @@ export function FriendDmView({
       setSearchQuery("");
       setSearchOpen(false);
     }
-    void dispatchSend(textToSend, replyToSend ?? undefined, undefined, {
-      text: textToSend,
-      replyTarget: replyToSend,
-    });
+    void dispatchSend(textToSend, replyToSend);
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -521,13 +453,10 @@ export function FriendDmView({
       e.preventDefault();
       if (!canSend || !draft.trim() || sending) return;
       const textToSend = draft;
-      const replyToSend = replyTarget;
+      const replyToSend = replyTarget ?? undefined;
       setDraft("");
       setReplyTarget(null);
-      void dispatchSend(textToSend, replyToSend ?? undefined, undefined, {
-        text: textToSend,
-        replyTarget: replyToSend,
-      });
+      void dispatchSend(textToSend, replyToSend);
     }
   };
 
@@ -595,9 +524,7 @@ export function FriendDmView({
   const handleRequestDelete = (msg: DmMessage) => {
     if (msg.authorUid !== myUid) return;
     if (skipDeleteConfirm) {
-      void deleteDmMessage(myUid, conversation.id, msg).catch((err) => {
-        emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
-      });
+      void deleteDmMessage(myUid, conversation.id, msg);
       return;
     }
     setDontShowAgain(false);
@@ -618,22 +545,16 @@ export function FriendDmView({
   };
 
   const handleToggleMute = async () => {
-    const prevMuted = conversation.muted;
-    const next = !prevMuted;
-    setConversationMutedLocal(conversation.id, next);
+    const next = !conversation.muted;
+    toggleMuteConversation(conversation.id);
     try {
       await setConversationMuted(myUid, conversation.id, next);
       emitUiHint(
         next ? "Conversation muted" : "Notifications enabled",
         next ? `Muted alerts from @${peerUsername}.` : `Unmuted alerts from @${peerUsername}.`
       );
-    } catch (err) {
-      setConversationMutedLocal(conversation.id, prevMuted);
-      emitUiHint(
-        "Action failed",
-        err instanceof Error ? err.message : "Could not update mute setting.",
-        "warning"
-      );
+    } catch {
+      // Local mute already updated
     }
   };
 
@@ -667,10 +588,7 @@ export function FriendDmView({
     try {
       if (blockedByMe) {
         await unblockUser(myUid, conversation.id);
-        emitUiHint(
-          "User unblocked",
-          `Block removed. Send a new request to resume messaging with @${peerUsername}.`
-        );
+        emitUiHint("User unblocked", `@${peerUsername} can message you again.`);
       } else {
         await blockUser(myUid, conversation.id);
         emitUiHint("User blocked", `Blocked @${peerUsername}.`);
@@ -752,9 +670,7 @@ export function FriendDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
-            void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
-              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-            });
+            void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned);
             setMenuState(null);
           }}
         >
@@ -995,7 +911,7 @@ export function FriendDmView({
             </strong>
             <span>
               {blockedByMe
-                ? "Unblock removes the block; send a new request to resume messaging."
+                ? "Unblock to resume encrypted messaging."
                 : "This conversation is currently blocked."}
             </span>
           </div>
@@ -1012,15 +928,7 @@ export function FriendDmView({
         </div>
       )}
 
-      {isDeclined && (
-        <div className="dash-fdm-banner dash-fdm-banner--subtle" role="status">
-          <div className="dash-fdm-banner-copy">
-            <span>This message request was declined.</span>
-          </div>
-        </div>
-      )}
-
-      {!peerHasKey && !isBlocked && !isDeclined && (
+      {!peerHasKey && !isBlocked && (
         <div className="dash-fdm-banner dash-fdm-banner--subtle" role="status">
           <div className="dash-fdm-banner-copy">
             <strong>Waiting for @{peerUsername}&apos;s encryption key</strong>
@@ -1267,9 +1175,7 @@ export function FriendDmView({
                                   onClick={() => {
                                     setNoteEditingId(null);
                                     setNoteDraft("");
-                                    void setDmMessageNote(myUid, vaultKey, conversation.id, msg.id, "").catch((err) => {
-                                      emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
-                                    });
+                                    void setDmMessageNote(myUid, vaultKey, conversation.id, msg.id, "");
                                   }}
                                 >
                                   Remove
@@ -1392,11 +1298,7 @@ export function FriendDmView({
                           className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
                           data-tooltip={msg.pinned ? "Unpin" : "Pin"}
                           aria-label="Pin message"
-                          onClick={() =>
-                            void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
-                              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-                            })
-                          }
+                          onClick={() => void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned)}
                         >
                           {msg.pinned ? <PinOff size={13} strokeWidth={2} /> : <Pin size={13} strokeWidth={2} />}
                         </button>
@@ -1480,11 +1382,9 @@ export function FriendDmView({
             placeholder={
               isBlocked
                 ? "Conversation blocked"
-                : isDeclined
-                  ? "Request declined"
-                  : !peerHasKey
-                    ? `Waiting for @${peerUsername}'s encryption key...`
-                    : `Message @${peerUsername}`
+                : !peerHasKey
+                  ? `Waiting for @${peerUsername}'s encryption key...`
+                  : `Message @${peerUsername}`
             }
             aria-label={`Message ${peerUsername}`}
             value={draft}
@@ -1597,7 +1497,6 @@ export function FriendDmView({
 }
 
 export function FriendDmInfoPanel({
-  myUid,
   conversation,
   messages,
   safetyFingerprint,
@@ -1615,8 +1514,6 @@ export function FriendDmInfoPanel({
   const peerUsername = conversation.peerProfile?.username || "User";
   const peerInitial = peerUsername.charAt(0).toUpperCase();
   const isBlocked = conversation.status === "blocked";
-  const blockedByMe = isBlocked && conversation.blockedBy === myUid;
-  const blockedByPeer = isBlocked && !blockedByMe;
 
   const pinnedMessages = useMemo(
     () => messages.filter((m) => m.pinned).slice().reverse(),
@@ -1663,11 +1560,10 @@ export function FriendDmInfoPanel({
           <button
             type="button"
             className="dash-fdm-action-pill dash-fdm-action-pill--danger"
-            disabled={blockedByPeer}
             onClick={onToggleBlock}
           >
             <Ban size={13} strokeWidth={2} />
-            <span>{blockedByMe ? "Unblock" : blockedByPeer ? "Blocked by peer" : "Block"}</span>
+            <span>{isBlocked ? "Unblock" : "Block"}</span>
           </button>
         </div>
       </article>

@@ -85,8 +85,8 @@ import {
   hasNotificationPermission,
   requestNotificationPermission,
   showTestSystemNotification,
-  setConversationMutedLocal,
   subscribeNotificationPreferences,
+  toggleMuteConversation,
   updateNotificationPreferences,
   type NotificationPreferences,
 } from "../services/notificationService";
@@ -175,18 +175,12 @@ export function Dashboard({
   onAccountDeleted,
   onProfileUpdated,
 }: DashboardProps) {
-  const [navState, setNavState] = useState<{ history: NavEntry[]; index: number }>({
-    history: [{ view: "friends", tab: "online" }],
-    index: 0,
-  });
-  const navHistory = navState.history;
-  const historyIndex = navState.index;
+  const [navHistory, setNavHistory] = useState<NavEntry[]>([{ view: "friends", tab: "online" }]);
+  const [historyIndex, setHistoryIndex] = useState(0);
   const currentNav = navHistory[historyIndex] ?? { view: "friends", tab: "online" };
   const activeView = currentNav.view;
   const friendsTab = currentNav.tab;
   const activeConversationId = currentNav.view === "dm" ? currentNav.conversationId : null;
-  const currentNavRef = useRef(currentNav);
-  currentNavRef.current = currentNav;
 
   const [convoQuery, setConvoQuery] = useState("");
   const [friendsSearch, setFriendsSearch] = useState("");
@@ -253,6 +247,7 @@ export function Dashboard({
   const [activeDmMessages, setActiveDmMessages] = useState<DmMessage[]>([]);
   const [activeDmFingerprint, setActiveDmFingerprint] = useState<string | null>(null);
   const [activeDmPeerHasKey, setActiveDmPeerHasKey] = useState<boolean>(true);
+  const [pendingConvJump, setPendingConvJump] = useState<string | null>(null);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const addFriendInputRef = useRef<HTMLInputElement | null>(null);
@@ -313,57 +308,10 @@ export function Dashboard({
     setSkipDeleteConfirm(readBoolPref(skipDeletePrefKey, false));
   }, [skipDeletePrefKey]);
 
-  // Inspect vault state (auto-unlocks silently on trusted devices!)
-  useEffect(() => {
-    let active = true;
-    setVaultStatus("checking");
-    setVaultError(null);
-    setVaultKey(null);
-    setVaultMeta(null);
-
-    void inspectSyncVault(profile.uid)
-      .then((result) => {
-        if (!active) return;
-        if (result.status === "needs_setup") {
-          setVaultKeyWrap(null);
-          setVaultRecovery(null);
-          setVaultStatus("needs_setup");
-        } else if (result.status === "needs_unlock") {
-          setVaultMeta(result.meta);
-          setVaultKeyWrap(result.keyWrap);
-          setVaultRecovery(result.recovery);
-          setVaultStatus("needs_unlock");
-        } else if (result.status === "unlocked") {
-          setVaultMeta(result.meta);
-          setVaultKeyWrap(result.keyWrap);
-          setVaultRecovery(result.recovery);
-          setVaultKey(result.key);
-          setVaultStatus("unlocked");
-          void migrateLegacyLocalMessages(profile.uid, result.key);
-        } else {
-          setVaultError(result.message);
-          setVaultStatus("error");
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        setVaultError(err instanceof Error ? err.message : "Could not inspect encrypted vault.");
-        setVaultStatus("error");
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [profile.uid, vaultAttempt]);
-
-  // Publish E2EE identity public key separately so profile/username updates never reset the vault
-  useEffect(() => {
-    if (vaultStatus !== "unlocked" || !vaultKey) return;
-    let active = true;
-    void (async () => {
+  const publishIdentitySafe = useCallback(
+    async (key: CryptoKey) => {
       try {
-        const { publicJwk } = await ensureVaultIdentityKeyPair(profile.uid, vaultKey);
-        if (!active) return;
+        const { publicJwk } = await ensureVaultIdentityKeyPair(profile.uid, key);
         if (profile.username && profile.usernameLower) {
           await publishIdentityPublicKey(
             profile.uid,
@@ -372,21 +320,50 @@ export function Dashboard({
             publicJwk
           );
         }
-      } catch (err) {
-        console.warn("[NexusDM] Could not publish E2EE identity key:", err);
+      } catch {
+        // Non-fatal: will retry on next unlock/session
       }
-    })();
+    },
+    [profile.uid, profile.username, profile.usernameLower]
+  );
+
+  // Inspect vault state (auto-unlocks silently on trusted devices!)
+  useEffect(() => {
+    let active = true;
+    setVaultStatus("checking");
+    setVaultError(null);
+    setVaultKey(null);
+    setVaultMeta(null);
+
+    void inspectSyncVault(profile.uid).then((result) => {
+      if (!active) return;
+      if (result.status === "needs_setup") {
+        setVaultKeyWrap(null);
+        setVaultRecovery(null);
+        setVaultStatus("needs_setup");
+      } else if (result.status === "needs_unlock") {
+        setVaultMeta(result.meta);
+        setVaultKeyWrap(result.keyWrap);
+        setVaultRecovery(result.recovery);
+        setVaultStatus("needs_unlock");
+      } else if (result.status === "unlocked") {
+        setVaultMeta(result.meta);
+        setVaultKeyWrap(result.keyWrap);
+        setVaultRecovery(result.recovery);
+        setVaultKey(result.key);
+        setVaultStatus("unlocked");
+        void publishIdentitySafe(result.key);
+        void migrateLegacyLocalMessages(profile.uid, result.key);
+      } else {
+        setVaultError(result.message);
+        setVaultStatus("error");
+      }
+    });
+
     return () => {
       active = false;
     };
-  }, [profile.uid, profile.username, profile.usernameLower, vaultKey, vaultStatus]);
-
-  // Clear active DM snapshot metadata when switching conversations or using Back/Forward
-  useEffect(() => {
-    setActiveDmMessages([]);
-    setActiveDmFingerprint(null);
-    setActiveDmPeerHasKey(true);
-  }, [activeConversationId]);
+  }, [profile.uid, vaultAttempt, publishIdentitySafe]);
 
   // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
   useEffect(() => {
@@ -428,48 +405,41 @@ export function Dashboard({
     return () => unsub();
   }, [profile.uid, vaultStatus, vaultKey]);
 
-  const navigate = useCallback((entry: NavEntry) => {
-    const current = currentNavRef.current;
-    const same =
-      current.view === entry.view &&
-      current.tab === entry.tab &&
-      (current.view !== "dm" ||
-        entry.view !== "dm" ||
-        current.conversationId === entry.conversationId);
-
-    setMobileSidebarOpen(false);
-    if (same) return;
-
-    setNavState((prev) => {
-      const prevCurrent = prev.history[prev.index] ?? { view: "friends", tab: "online" };
-      const prevSame =
-        prevCurrent.view === entry.view &&
-        prevCurrent.tab === entry.tab &&
-        (prevCurrent.view !== "dm" ||
-          entry.view !== "dm" ||
-          prevCurrent.conversationId === entry.conversationId);
-      if (prevSame) return prev;
-      const trimmed = prev.history.slice(0, prev.index + 1);
-      trimmed.push(entry);
-      return { history: trimmed, index: trimmed.length - 1 };
-    });
-
-    if (entry.view === "friends" && entry.tab === "add") {
-      setAddFriendNotice(null);
-      window.setTimeout(() => addFriendInputRef.current?.focus(), 60);
-    }
-    if (entry.view === "dm" && isMobileViewport()) {
-      setDmInfoOpen(false);
-    }
-  }, []);
+  const navigate = useCallback(
+    (entry: NavEntry) => {
+      setHistoryIndex((prevIdx) => {
+        const current = navHistory[prevIdx] ?? { view: "friends", tab: "online" };
+        const same =
+          current.view === entry.view &&
+          current.tab === entry.tab &&
+          (current.view !== "dm" ||
+            entry.view !== "dm" ||
+            current.conversationId === entry.conversationId);
+        if (same) return prevIdx;
+        const trimmed = navHistory.slice(0, prevIdx + 1);
+        trimmed.push(entry);
+        setNavHistory(trimmed);
+        return trimmed.length - 1;
+      });
+      if (entry.view === "friends" && entry.tab === "add") {
+        setAddFriendNotice(null);
+        window.setTimeout(() => addFriendInputRef.current?.focus(), 60);
+      }
+      if (entry.view === "dm") {
+        setActiveDmMessages([]);
+        if (isMobileViewport()) setDmInfoOpen(false);
+      }
+      setMobileSidebarOpen(false);
+    },
+    [navHistory]
+  );
 
   // Notification tap deep-link (both live onNewIntent event & cold-start pending id)
   useEffect(() => {
     const handleOpenConv = (convId: string) => {
       if (!convId) return;
-      const tab = currentNavRef.current.tab;
       if (convId === "me") {
-        navigate({ view: "me", tab });
+        navigate({ view: "me", tab: friendsTab });
       } else if (convId === "friends:requests") {
         navigate({ view: "friends", tab: "requests" });
       } else if (convId === "friends:pending") {
@@ -477,7 +447,8 @@ export function Dashboard({
       } else if (convId === "friends:all") {
         navigate({ view: "friends", tab: "all" });
       } else {
-        navigate({ view: "dm", tab, conversationId: convId });
+        setPendingConvJump(convId);
+        navigate({ view: "dm", tab: friendsTab, conversationId: convId });
       }
     };
 
@@ -493,7 +464,15 @@ export function Dashboard({
 
     window.addEventListener("nexus-open-conversation", listener);
     return () => window.removeEventListener("nexus-open-conversation", listener);
-  }, [navigate]);
+  }, [navigate, friendsTab]);
+
+  useEffect(() => {
+    if (!pendingConvJump) return;
+    if (conversations.some((c) => c.id === pendingConvJump)) {
+      navigate({ view: "dm", tab: friendsTab, conversationId: pendingConvJump });
+      setPendingConvJump(null);
+    }
+  }, [pendingConvJump, conversations, navigate, friendsTab]);
 
   const handleSetupVault = useCallback(
     async (passphrase: string) => {
@@ -509,9 +488,10 @@ export function Dashboard({
       setVaultError(null);
       setFreshRecoveryKey({ recoveryKey, keyId: recovery.keyId });
       setRecoveryModalOpen(true);
+      void publishIdentitySafe(key);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
-    [profile.uid]
+    [profile.uid, publishIdentitySafe]
   );
 
   const handleUnlockVault = useCallback(
@@ -523,9 +503,10 @@ export function Dashboard({
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
+      void publishIdentitySafe(key);
       await migrateLegacyLocalMessages(profile.uid, key);
     },
-    [profile.uid, vaultMeta, vaultKeyWrap]
+    [profile.uid, vaultMeta, vaultKeyWrap, publishIdentitySafe]
   );
 
   const handleRecoverVault = useCallback(
@@ -544,8 +525,9 @@ export function Dashboard({
       setVaultKey(key);
       setVaultStatus("unlocked");
       setVaultError(null);
+      void publishIdentitySafe(key);
     },
-    [profile.uid, vaultMeta, vaultRecovery]
+    [profile.uid, vaultMeta, vaultRecovery, publishIdentitySafe]
   );
 
   const handleResetVault = useCallback(async () => {
@@ -783,11 +765,6 @@ export function Dashboard({
       if (!vaultKey) return;
       const target = messagesRef.current.find((m) => m.id === id);
       if (!target) return;
-      if (target.deliveryStatus === "sending" || target.deliveryStatus === "error") {
-        const msg = "Wait until this message finishes syncing before editing.";
-        emitUiHint("Message not synced yet", msg, "warning");
-        throw new Error(msg);
-      }
       await editSelfMessage(profile.uid, vaultKey, target, text);
     },
     [profile.uid, vaultKey]
@@ -798,10 +775,6 @@ export function Dashboard({
       if (!vaultKey) return;
       const target = messagesRef.current.find((m) => m.id === id);
       if (!target) return;
-      if (target.deliveryStatus === "sending" || target.deliveryStatus === "error") {
-        emitUiHint("Message not synced yet", "Wait until this message finishes syncing before updating its note.", "warning");
-        return;
-      }
       const updated: SelfMessage = { ...target };
       if (note) {
         updated.note = note;
@@ -826,10 +799,6 @@ export function Dashboard({
       if (!vaultKey) return;
       const target = messagesRef.current.find((m) => m.id === id);
       if (!target) return;
-      if (target.deliveryStatus === "sending" || target.deliveryStatus === "error") {
-        emitUiHint("Message not synced yet", "Wait until this message finishes syncing before pinning.", "warning");
-        return;
-      }
       await upsertEncryptedSelfMessage(
         profile.uid,
         vaultKey,
@@ -1092,9 +1061,7 @@ export function Dashboard({
             aria-label="Back"
             title="Back"
             disabled={!canGoBack}
-            onClick={() =>
-              setNavState((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))
-            }
+            onClick={() => canGoBack && setHistoryIndex((i) => i - 1)}
           >
             <ArrowLeft size={14} strokeWidth={1.9} />
           </button>
@@ -1104,11 +1071,7 @@ export function Dashboard({
             aria-label="Forward"
             title="Forward"
             disabled={!canGoForward}
-            onClick={() =>
-              setNavState((prev) =>
-                prev.index < prev.history.length - 1 ? { ...prev, index: prev.index + 1 } : prev
-              )
-            }
+            onClick={() => canGoForward && setHistoryIndex((i) => i + 1)}
           >
             <ArrowRight size={14} strokeWidth={1.9} />
           </button>
@@ -1968,7 +1931,6 @@ export function Dashboard({
               />
             ) : activeConversation && vaultKey ? (
               <FriendDmView
-                key={activeConversation.id}
                 myUid={profile.uid}
                 myDisplayName={displayName}
                 conversation={activeConversation}
@@ -2084,75 +2046,34 @@ export function Dashboard({
                     setFocusMessageId(id);
                     if (isMobileViewport()) setSavedSpaceOpen(false);
                   }}
-                  onTogglePin={(id) =>
-                    void handleTogglePin(id).catch((err) => {
-                      emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-                    })
-                  }
-                  onRemoveNote={(id) =>
-                    void handleSaveNote(id, undefined).catch((err) => {
-                      emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
-                    })
-                  }
+                  onTogglePin={(id) => void handleTogglePin(id)}
+                  onRemoveNote={(id) => void handleSaveNote(id, undefined)}
                 />
               ) : (
                 activeConversation &&
                 vaultKey && (
                   <FriendDmInfoPanel
-                    myUid={profile.uid}
                     conversation={activeConversation}
                     messages={activeDmMessages}
                     safetyFingerprint={activeDmFingerprint}
                     peerHasKey={activeDmPeerHasKey}
                     onToggleMute={() => {
-                      const convId = activeConversation.id;
-                      const prevMuted = activeConversation.muted;
-                      const next = !prevMuted;
-                      setConversationMutedLocal(convId, next);
-                      void setConversationMuted(profile.uid, convId, next).catch((err) => {
-                        setConversationMutedLocal(convId, prevMuted);
-                        emitUiHint(
-                          "Action failed",
-                          err instanceof Error ? err.message : "Could not update mute setting.",
-                          "warning"
-                        );
-                      });
+                      const next = !activeConversation.muted;
+                      toggleMuteConversation(activeConversation.id);
+                      void setConversationMuted(profile.uid, activeConversation.id, next);
                     }}
                     onToggleBlock={() => {
-                      const isBlocked = activeConversation.status === "blocked";
-                      const blockedByMe = isBlocked && activeConversation.blockedBy === profile.uid;
-                      if (isBlocked && !blockedByMe) {
-                        emitUiHint(
-                          "Blocked by peer",
-                          "Only the person who blocked this chat can unblock it.",
-                          "warning"
-                        );
-                        return;
+                      if (activeConversation.status === "blocked") {
+                        void unblockUser(profile.uid, activeConversation.id);
+                      } else {
+                        void blockUser(profile.uid, activeConversation.id);
                       }
-                      const action = blockedByMe
-                        ? unblockUser(profile.uid, activeConversation.id)
-                        : blockUser(profile.uid, activeConversation.id);
-                      void action.catch((err) => {
-                        emitUiHint(
-                          "Action failed",
-                          err instanceof Error ? err.message : "Could not update block status.",
-                          "warning"
-                        );
-                      });
                     }}
                     onRemoveFriend={() => {
-                      void removeFriend(profile.uid, activeConversation.id)
-                        .then(() => {
-                          emitUiHint("Friend removed", "Removed from your friends list.");
-                          navigate({ view: "friends", tab: "all" });
-                        })
-                        .catch((err) => {
-                          emitUiHint(
-                            "Action failed",
-                            err instanceof Error ? err.message : "Could not remove friend.",
-                            "warning"
-                          );
-                        });
+                      void removeFriend(profile.uid, activeConversation.id).then(() => {
+                        emitUiHint("Friend removed", "Removed from your friends list.");
+                        navigate({ view: "friends", tab: "all" });
+                      });
                     }}
                     onJumpToMessage={(id) => {
                       setFocusMessageId(id);
@@ -2164,13 +2085,7 @@ export function Dashboard({
                         activeConversation.id,
                         msg.id,
                         !msg.pinned
-                      ).catch((err) => {
-                        emitUiHint(
-                          "Pin failed",
-                          err instanceof Error ? err.message : "Could not update pin.",
-                          "warning"
-                        );
-                      });
+                      );
                     }}
                     onRemoveNote={(msgId) => {
                       void setDmMessageNote(
@@ -2179,13 +2094,7 @@ export function Dashboard({
                         activeConversation.id,
                         msgId,
                         ""
-                      ).catch((err) => {
-                        emitUiHint(
-                          "Note error",
-                          err instanceof Error ? err.message : "Could not remove note.",
-                          "warning"
-                        );
-                      });
+                      );
                     }}
                   />
                 )

@@ -7,7 +7,6 @@ import {
   onSnapshot,
   orderBy,
   query,
-  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -22,6 +21,7 @@ import {
   bytesToBase64,
   cacheEncryptedMediaBlob,
   cacheIdentityKeyPair,
+  clearCachedVaultKey,
   clearSharedKeyCache,
   clearTrustedDeviceKeys,
   decryptBytes,
@@ -124,15 +124,13 @@ export function getMessageCreatedMs(msg: {
   return null;
 }
 
-const MAX_FUTURE_EDIT_SKEW_MS = 5 * 60_000;
-
 export function canEditMessage(
   msg: { createdAtMs?: number; createdAt?: string | number; id?: string },
   now: number = Date.now()
 ): boolean {
   const createdMs = getMessageCreatedMs(msg);
   if (createdMs === null) return false;
-  if (createdMs > now + MAX_FUTURE_EDIT_SKEW_MS) return false;
+  if (createdMs > now + 60_000) return false;
   return now - createdMs <= EDIT_WINDOW_MS;
 }
 
@@ -142,7 +140,7 @@ export function getEditRemainingMs(
 ): number {
   const createdMs = getMessageCreatedMs(msg);
   if (createdMs === null) return 0;
-  return Math.min(EDIT_WINDOW_MS, Math.max(0, EDIT_WINDOW_MS - (now - createdMs)));
+  return Math.max(0, EDIT_WINDOW_MS - (now - createdMs));
 }
 
 function normalizeSelfMessage(
@@ -328,38 +326,7 @@ const inFlightIdentity = new Map<
   string,
   Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }>
 >();
-const verifiedIdentityByVaultKey = new WeakMap<CryptoKey, Set<string>>();
 let lastActiveVaultUid: string | null = null;
-
-function isIdentityVerifiedForKey(uid: string, vaultKey: CryptoKey): boolean {
-  return verifiedIdentityByVaultKey.get(vaultKey)?.has(uid) ?? false;
-}
-
-function markIdentityVerifiedForKey(uid: string, vaultKey: CryptoKey): void {
-  let uids = verifiedIdentityByVaultKey.get(vaultKey);
-  if (!uids) {
-    uids = new Set<string>();
-    verifiedIdentityByVaultKey.set(vaultKey, uids);
-  }
-  uids.add(uid);
-}
-
-function sameIdentityPublicKey(
-  a: IdentityPublicKeyJwk | null | undefined,
-  b: IdentityPublicKeyJwk | null | undefined
-): boolean {
-  return Boolean(a && b && a.kty === b.kty && a.crv === b.crv && a.x === b.x && a.y === b.y);
-}
-
-function extractVaultIdentityEnvelope(
-  data: Record<string, unknown> | undefined
-): EncryptedEnvelope {
-  const envelope = { v: data?.v, alg: data?.alg, iv: data?.iv, ct: data?.ct };
-  if (!isEncryptedEnvelope(envelope)) {
-    throw new Error("Encrypted identity keypair metadata is invalid.");
-  }
-  return envelope;
-}
 
 // Automatically wipe trusted-device vault keys, cached ECDH keys, and derived
 // conversation keys whenever authBridge logs out or forces sign-out on deletion.
@@ -383,8 +350,7 @@ function parseVaultIdentityPublicKey(
 /**
  * Ensures the user's vault-backed ECDH P-256 identity keypair exists in
  * `users/{uid}/vault/identity` (encrypted under the master vault key) and is cached
- * locally as a non-extractable CryptoKeyPair. Reconciles once per vault key against
- * the server doc so a vault reset on another device never leaves a stale local pair.
+ * locally as a non-extractable CryptoKeyPair.
  */
 export async function ensureVaultIdentityKeyPair(
   uid: string,
@@ -392,87 +358,37 @@ export async function ensureVaultIdentityKeyPair(
 ): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }> {
   lastActiveVaultUid = uid;
   const cached = await loadCachedIdentityKeyPair(uid);
-  if (cached && isIdentityVerifiedForKey(uid, vaultKey)) return cached;
+  if (cached) return cached;
 
   const existingPromise = inFlightIdentity.get(uid);
   if (existingPromise) return existingPromise;
 
   const work = (async () => {
     const idRef = doc(db, "users", uid, "vault", "identity");
-    const decryptAndCacheWinningDoc = async (
-      data: Record<string, unknown> | undefined
-    ): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }> => {
-      const envelope = extractVaultIdentityEnvelope(data);
-      const decrypted = await decryptIdentityBundle(vaultKey, envelope);
-      if (cached && !sameIdentityPublicKey(cached.publicJwk, decrypted.publicJwk)) {
-        clearSharedKeyCache(uid);
-      }
-      await cacheIdentityKeyPair(uid, decrypted.pair, decrypted.publicJwk);
-      markIdentityVerifiedForKey(uid, vaultKey);
-      return decrypted;
-    };
-
-    let snap;
-    try {
-      snap = await getDoc(idRef);
-    } catch (err) {
-      // Allow offline usage when a local identity keypair is already cached.
-      if (cached) return cached;
-      throw err;
-    }
-
+    const snap = await getDoc(idRef);
     if (snap.exists()) {
       const data = snap.data();
-      const remotePubKey = parseVaultIdentityPublicKey(data);
-      if (cached && remotePubKey && sameIdentityPublicKey(cached.publicJwk, remotePubKey)) {
-        markIdentityVerifiedForKey(uid, vaultKey);
-        return cached;
+      const envelope = { v: data.v, alg: data.alg, iv: data.iv, ct: data.ct };
+      if (!isEncryptedEnvelope(envelope)) {
+        throw new Error("Encrypted identity keypair metadata is invalid.");
       }
-      return decryptAndCacheWinningDoc(data);
+      const decrypted = await decryptIdentityBundle(vaultKey, envelope);
+      await cacheIdentityKeyPair(uid, decrypted.pair, decrypted.publicJwk);
+      return decrypted;
     }
 
-    // Generate once outside the transaction, then atomically create only if still absent
-    // so simultaneous first-time setup on Desktop + Android always converges on one keypair.
     const bundle = await generateEncryptedIdentityBundle(vaultKey);
-    try {
-      const existingData = await runTransaction(db, async (tx) => {
-        const txSnap = await tx.get(idRef);
-        if (txSnap.exists()) {
-          return txSnap.data() as Record<string, unknown>;
-        }
-        tx.set(idRef, {
-          v: bundle.envelope.v,
-          alg: bundle.envelope.alg,
-          iv: bundle.envelope.iv,
-          ct: bundle.envelope.ct,
-          publicKey: bundle.publicJwk,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return null;
-      });
-      if (existingData) {
-        return decryptAndCacheWinningDoc(existingData);
-      }
-      if (cached && !sameIdentityPublicKey(cached.publicJwk, bundle.publicJwk)) {
-        clearSharedKeyCache(uid);
-      }
-      await cacheIdentityKeyPair(uid, bundle.pair, bundle.publicJwk);
-      markIdentityVerifiedForKey(uid, vaultKey);
-      return { pair: bundle.pair, publicJwk: bundle.publicJwk };
-    } catch (txErr) {
-      const code =
-        typeof txErr === "object" && txErr !== null && "code" in txErr
-          ? String((txErr as { code?: unknown }).code || "")
-          : "";
-      if (code === "permission-denied" || code === "already-exists" || code === "aborted") {
-        const retrySnap = await getDoc(idRef);
-        if (retrySnap.exists()) {
-          return decryptAndCacheWinningDoc(retrySnap.data());
-        }
-      }
-      throw txErr;
-    }
+    await setDoc(idRef, {
+      v: bundle.envelope.v,
+      alg: bundle.envelope.alg,
+      iv: bundle.envelope.iv,
+      ct: bundle.envelope.ct,
+      publicKey: bundle.publicJwk,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await cacheIdentityKeyPair(uid, bundle.pair, bundle.publicJwk);
+    return { pair: bundle.pair, publicJwk: bundle.publicJwk };
   })().finally(() => {
     inFlightIdentity.delete(uid);
   });
@@ -524,23 +440,6 @@ export async function inspectSyncVault(uid: string): Promise<
     if (cachedKey) {
       const ok = await verifyCachedKeyMatchesVault(cachedKey, meta);
       if (ok) {
-        if (idSnap.exists() && identityPublicKey) {
-          const cachedIdentity = await loadCachedIdentityKeyPair(uid);
-          if (cachedIdentity && sameIdentityPublicKey(cachedIdentity.publicJwk, identityPublicKey)) {
-            markIdentityVerifiedForKey(uid, cachedKey);
-          } else {
-            try {
-              const envelope = extractVaultIdentityEnvelope(idSnap.data());
-              const decrypted = await decryptIdentityBundle(cachedKey, envelope);
-              clearSharedKeyCache(uid);
-              await cacheIdentityKeyPair(uid, decrypted.pair, decrypted.publicJwk);
-              markIdentityVerifiedForKey(uid, cachedKey);
-            } catch {
-              // Keep cachedKey; ensureVaultIdentityKeyPair will retry/surface if needed.
-              clearSharedKeyCache(uid);
-            }
-          }
-        }
         lastActiveVaultUid = uid;
         return {
           status: "unlocked",
@@ -551,7 +450,7 @@ export async function inspectSyncVault(uid: string): Promise<
           identityPublicKey,
         };
       }
-      await clearTrustedDeviceKeys(uid);
+      await clearCachedVaultKey(uid);
     }
     return { status: "needs_unlock", meta, keyWrap, recovery };
   } catch (err) {
@@ -630,7 +529,6 @@ export async function setupNewSyncVault(
 
     await saveCachedVaultKey(uid, masterKey, masterBytes);
     await cacheIdentityKeyPair(uid, identityBundle.pair, identityBundle.publicJwk);
-    markIdentityVerifiedForKey(uid, masterKey);
     lastActiveVaultUid = uid;
     return {
       meta,
@@ -827,11 +725,6 @@ export async function migrateLegacyLocalMessages(
   let migratedCount = 0;
   for (const msg of legacy.items) {
     try {
-      const existing = await getDoc(doc(db, "users", uid, "self_messages", msg.id));
-      if (existing.exists()) {
-        migratedCount += 1;
-        continue;
-      }
       await upsertEncryptedSelfMessage(uid, vaultKey, msg, true);
       migratedCount += 1;
     } catch {
@@ -931,39 +824,15 @@ export async function upsertEncryptedSelfMessage(
   const ref = doc(db, "users", uid, "self_messages", message.id);
 
   if (isCreate) {
-    try {
-      await setDoc(ref, {
-        v: envelope.v,
-        alg: envelope.alg,
-        iv: envelope.iv,
-        ct: envelope.ct,
-        clientUpdatedAt: Date.now(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      const code =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code?: unknown }).code || "")
-          : "";
-      // Retrying a create whose doc already exists hits `allow update` and fails
-      // immutable `createdAt`; preserve the server's `createdAt` via updateDoc instead.
-      if (code === "permission-denied") {
-        const existing = await getDoc(ref).catch(() => null);
-        if (existing?.exists()) {
-          await updateDoc(ref, {
-            v: envelope.v,
-            alg: envelope.alg,
-            iv: envelope.iv,
-            ct: envelope.ct,
-            clientUpdatedAt: Date.now(),
-            updatedAt: serverTimestamp(),
-          });
-          return;
-        }
-      }
-      throw err;
-    }
+    await setDoc(ref, {
+      v: envelope.v,
+      alg: envelope.alg,
+      iv: envelope.iv,
+      ct: envelope.ct,
+      clientUpdatedAt: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } else {
     await updateDoc(ref, {
       v: envelope.v,

@@ -158,53 +158,35 @@ export default function App() {
   const handleLogout = async () => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
-      transitionTimerRef.current = null;
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 160);
+      transitionTimerRef.current = window.setTimeout(resolve, 180);
     });
-    let logoutTimeoutId: number | null = null;
-    try {
-      await Promise.race([
-        logoutCurrentUser(),
-        new Promise<void>((resolve) => {
-          logoutTimeoutId = window.setTimeout(resolve, 5000);
-        }),
-      ]);
-    } catch {
-      // Never block returning to the login screen on logout cleanup errors
-    } finally {
-      if (logoutTimeoutId !== null) {
-        window.clearTimeout(logoutTimeoutId);
-      }
-      setProfile(null);
-      setPendingSetup(null);
-      setPendingDeletion(null);
-      setAuthNotice(null);
-      transitionTimerRef.current = window.setTimeout(() => {
-        setBlackout(false);
-        transitionTimerRef.current = null;
-      }, 40);
-    }
+    await logoutCurrentUser();
+    setProfile(null);
+    setPendingSetup(null);
+    setPendingDeletion(null);
+    setAuthNotice(null);
+    window.setTimeout(() => {
+      setBlackout(false);
+    }, 40);
   };
 
   const handleAccountDeleted = async (message: string) => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
-      transitionTimerRef.current = null;
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 160);
+      transitionTimerRef.current = window.setTimeout(resolve, 180);
     });
     setProfile(null);
     setPendingSetup(null);
     setPendingDeletion(null);
     setAuthNotice({ kind: "info", text: message });
-    transitionTimerRef.current = window.setTimeout(() => {
+    window.setTimeout(() => {
       setBlackout(false);
-      transitionTimerRef.current = null;
     }, 40);
   };
 

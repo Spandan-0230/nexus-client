@@ -574,7 +574,6 @@ async function purgeAccountPermanently(
           }
           if (data.blockedBy === uid) {
             patch.blockedBy = null;
-            patch.status = "declined";
           }
           return convDoc.ref.update(patch).catch(() => undefined);
         })
@@ -1268,7 +1267,7 @@ app.get("/api/users/lookup", async (req, res) => {
     const username = String(userSnap.data()?.username || normalized);
     const usernameLower = String(userSnap.data()?.usernameLower || normalized).toLowerCase();
 
-    await db
+    void db
       .collection(PUBLIC_PROFILES_COLLECTION)
       .doc(targetUid)
       .set(
@@ -1364,40 +1363,6 @@ app.post("/api/push/notify", async (req, res) => {
     }
     if (convData.status === "blocked") {
       res.json({ ok: true, sent: 0, skipped: "blocked" });
-      return;
-    }
-    if (
-      convData.status === "declined" &&
-      (category === "message" || category === "friend_request_received")
-    ) {
-      res.json({ ok: true, sent: 0, skipped: "declined" });
-      return;
-    }
-    if (
-      category === "friend_request_received" &&
-      (convData.status !== "pending" ||
-        convData.initiatorUid !== decoded.uid ||
-        convData.recipientUid !== recipientUid)
-    ) {
-      res.status(403).json({ error: "Forbidden." });
-      return;
-    }
-    if (
-      category === "friend_request_accepted" &&
-      (convData.status !== "accepted" ||
-        convData.recipientUid !== decoded.uid ||
-        convData.initiatorUid !== recipientUid)
-    ) {
-      res.status(403).json({ error: "Forbidden." });
-      return;
-    }
-    if (
-      category === "friend_request_declined" &&
-      (convData.status !== "declined" ||
-        convData.recipientUid !== decoded.uid ||
-        convData.initiatorUid !== recipientUid)
-    ) {
-      res.status(403).json({ error: "Forbidden." });
       return;
     }
 

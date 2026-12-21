@@ -272,7 +272,6 @@ export function SelfDmView({
   const highlightTimerRef = useRef<number | null>(null);
   const prevCountRef = useRef(messages.length);
   const pendingFilesRef = useRef<PendingFile[]>([]);
-  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
 
   pendingFilesRef.current = pendingFiles;
 
@@ -373,23 +372,16 @@ export function SelfDmView({
   const scrollToMessage = (id: string) => {
     setFilterMode("all");
     setSearchQuery("");
-    setPendingScrollId(id);
+    window.requestAnimationFrame(() => {
+      const node = document.getElementById(`dm-msg-${id}`);
+      if (node) {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(id);
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      }
+    });
   };
-
-  useEffect(() => {
-    if (!pendingScrollId) return;
-    if (filterMode !== "all" || searchQuery !== "") return;
-    const node = document.getElementById(`dm-msg-${pendingScrollId}`);
-    if (node) {
-      node.scrollIntoView({ behavior: "smooth", block: "center" });
-      setHighlightedId(pendingScrollId);
-      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
-      setPendingScrollId(null);
-    } else if (vaultStatus === "unlocked" && !messages.some((m) => m.id === pendingScrollId)) {
-      setPendingScrollId(null);
-    }
-  }, [pendingScrollId, filterMode, searchQuery, messages, vaultStatus]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -424,14 +416,7 @@ export function SelfDmView({
     }
 
     if (accepted.length > 0) {
-      setPendingFiles((prev) => {
-        const combined = [...prev, ...accepted];
-        const kept = combined.slice(0, 6);
-        for (const dropped of combined.slice(6)) {
-          if (dropped.previewUrl) URL.revokeObjectURL(dropped.previewUrl);
-        }
-        return kept;
-      });
+      setPendingFiles((prev) => [...prev, ...accepted].slice(0, 6));
     }
   };
 
@@ -564,11 +549,7 @@ export function SelfDmView({
     const trimmed = noteDraft.trim();
     setNoteEditingId(null);
     setNoteDraft("");
-    try {
-      await onSaveNote(id, trimmed || undefined);
-    } catch (err) {
-      emitUiHint("Note error", err instanceof Error ? err.message : "Could not save note.", "warning");
-    }
+    await onSaveNote(id, trimmed || undefined);
   };
 
   const startEditing = (msg: SelfMessage) => {
@@ -600,9 +581,7 @@ export function SelfDmView({
 
   const handleRequestDelete = (msg: SelfMessage) => {
     if (skipDeleteConfirm) {
-      void onDeleteMessage(msg).catch((err) => {
-        emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
-      });
+      void onDeleteMessage(msg);
       return;
     }
     setDontShowAgain(false);
@@ -615,11 +594,7 @@ export function SelfDmView({
     const target = pendingDelete;
     setPendingDelete(null);
     setDontShowAgain(false);
-    try {
-      await onDeleteMessage(target);
-    } catch (err) {
-      emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
-    }
+    await onDeleteMessage(target);
   };
 
   const handleCopy = async (msg: SelfMessage) => {
@@ -792,9 +767,7 @@ export function SelfDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
-            void onTogglePin(msg.id).catch((err) => {
-              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-            });
+            void onTogglePin(msg.id);
             setMenuState(null);
           }}
         >
@@ -1553,9 +1526,7 @@ export function SelfDmView({
                                         onClick={() => {
                                           setNoteEditingId(null);
                                           setNoteDraft("");
-                                          void onSaveNote(msg.id, undefined).catch((err) => {
-                                            emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
-                                          });
+                                          void onSaveNote(msg.id, undefined);
                                         }}
                                       >
                                         Remove
@@ -1624,11 +1595,7 @@ export function SelfDmView({
                               className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
                               data-tooltip={msg.pinned ? "Unpin" : "Pin"}
                               aria-label={msg.pinned ? "Unpin message" : "Pin message"}
-                              onClick={() =>
-                                void onTogglePin(msg.id).catch((err) => {
-                                  emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-                                })
-                              }
+                              onClick={() => void onTogglePin(msg.id)}
                             >
                               {msg.pinned ? (
                                 <PinOff size={13} strokeWidth={2} />

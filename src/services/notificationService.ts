@@ -296,21 +296,14 @@ export function isConversationMuted(conversationId: string): boolean {
   return loadPrefsFromStorage().mutedConversationIds.includes(conversationId);
 }
 
-export function setConversationMutedLocal(conversationId: string, muted: boolean): void {
-  if (!conversationId) return;
+export function toggleMuteConversation(conversationId: string): boolean {
   const current = loadPrefsFromStorage();
   const exists = current.mutedConversationIds.includes(conversationId);
-  if (muted === exists) return;
-  const mutedConversationIds = muted
-    ? [...current.mutedConversationIds, conversationId]
-    : current.mutedConversationIds.filter((id) => id !== conversationId);
+  const mutedConversationIds = exists
+    ? current.mutedConversationIds.filter((id) => id !== conversationId)
+    : [...current.mutedConversationIds, conversationId];
   persistPrefs({ ...current, mutedConversationIds });
-}
-
-export function toggleMuteConversation(conversationId: string): boolean {
-  const nextMuted = !isConversationMuted(conversationId);
-  setConversationMutedLocal(conversationId, nextMuted);
-  return nextMuted;
+  return !exists;
 }
 
 export function setActiveConversationId(conversationId: string | null): void {
@@ -704,12 +697,10 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
   toasts = [toast, ...toasts].slice(0, MAX_VISIBLE_TOASTS);
   emitToasts();
 
-  // On desktop, avoid spamming OS toast + in-app toast + chime simultaneously while
-  // the window is visible and focused; Android keeps its native notification bar alert.
-  const hasAndroidBridge = Boolean(
-    getAndroidBridge()?.showNotificationEx || getAndroidBridge()?.showNotification
-  );
-  if (!input.skipOsAlert && (hidden || hasAndroidBridge)) {
+  // Dispatch OS / Android notification whenever permission is granted and the user isn't
+  // actively staring at that exact open conversation (works both foreground-on-another-screen
+  // and background/minimized!).
+  if (!input.skipOsAlert) {
     const tag = input.id ? `nexus-${input.category}-${input.id}` : `nexus-${input.category}-${convId || actionTarget}`;
     dispatchOsNotification(input.category, input.title, body, actionTarget, sentAtMs, tag);
   }

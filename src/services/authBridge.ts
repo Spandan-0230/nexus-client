@@ -390,9 +390,6 @@ export function registerLogoutHook(hook: LogoutHook): () => void {
   };
 }
 
-const LOGOUT_HOOKS_TIMEOUT_MS = 2_000;
-const LOGOUT_SIGNOUT_TIMEOUT_MS = 2_000;
-
 async function runLogoutHooks(uid?: string): Promise<void> {
   lastSyncedPublicProfileKey = null;
   lastSyncedIdentityPubKey = null;
@@ -401,7 +398,7 @@ async function runLogoutHooks(uid?: string): Promise<void> {
   inFlightProfileFetches.clear();
   if (logoutHooks.size === 0) return;
   const hooks = Array.from(logoutHooks);
-  const allHooks = Promise.allSettled(
+  await Promise.allSettled(
     hooks.map(async (hook) => {
       try {
         await hook(uid);
@@ -410,39 +407,6 @@ async function runLogoutHooks(uid?: string): Promise<void> {
       }
     })
   );
-  // Cap logout hook wait so offline Firestore/IDB operations never freeze logout;
-  // sum of hooks + signOut timeouts stays strictly below App.tsx's 5000ms cap.
-  let timer: number | null = null;
-  try {
-    await Promise.race([
-      allHooks,
-      new Promise<void>((resolve) => {
-        timer = window.setTimeout(resolve, LOGOUT_HOOKS_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    if (timer !== null) {
-      window.clearTimeout(timer);
-    }
-  }
-}
-
-async function boundedSignOut(): Promise<void> {
-  let timer: number | null = null;
-  try {
-    await Promise.race([
-      signOut(auth),
-      new Promise<void>((resolve) => {
-        timer = window.setTimeout(resolve, LOGOUT_SIGNOUT_TIMEOUT_MS);
-      }),
-    ]);
-  } catch {
-    // Always complete local logout transition even if network signOut fails
-  } finally {
-    if (timer !== null) {
-      window.clearTimeout(timer);
-    }
-  }
 }
 
 function isValidIdentityKeyJwk(value: unknown): value is PublicProfileIdentityKey {
@@ -526,7 +490,7 @@ async function forceSignOutForDeletion(
   writeCachedProfile(null);
   hadAuthenticatedUser = false;
   await runLogoutHooks(uid);
-  await boundedSignOut();
+  await signOut(auth).catch(() => undefined);
   activeAuthStateListener?.(deletionState);
 }
 
@@ -1805,7 +1769,7 @@ export async function logoutCurrentUser(): Promise<void> {
   writeCachedProfile(null);
   hadAuthenticatedUser = false;
   await runLogoutHooks(uid);
-  await boundedSignOut();
+  await signOut(auth);
 }
 
 export function subscribeToAuthState(
