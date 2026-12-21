@@ -80,6 +80,8 @@ node android/scripts/run-device.mjs --build --install
 node android/scripts/run-device.mjs --build --release
 ```
 
-## OAuth Return Flow on Android
+## OAuth Flow on Android
 
-Google and GitHub sign-in open Firebase Hosting's `google-auth.html` in the system browser, which redirects back to the local loopback listener (`http://127.0.0.1:<port>/callback`). On Android, the callback page redirects to `nexus://auth/done` (matched by the `<intent-filter>` in `android/config/AndroidManifest.xml`, `launchMode="singleTask"`) so the existing Nexus activity returns to the foreground cleanly.
+- **Google Sign-In (native, zero browser):** `android/config/MainActivity.kt` exposes `window.NexusAndroidAuth.signInWithGoogle` using **Android Credential Manager** (`androidx.credentials` + `googleid`), showing Google's native bottom-sheet account picker right inside Nexus. Requires `com.spandan.nexus` registered in Firebase (`1:802314776330:android:db43d4024e779fcd3914f3`) with your debug/release keystore **SHA-1** fingerprint. Falls back automatically to the Custom Tab flow if Credential Manager is unavailable.
+- **GitHub Sign-In (in-app black Chrome Custom Tab):** GitHub's mobile app does not expose an OAuth API to third-party apps, so `MainActivity.kt` opens Firebase Hosting's `google-auth.html` inside a pure-black **Chrome Custom Tab** (`androidx.browser:browser`) using your existing Chrome session and returns cleanly via `nexus://auth/done` (`launchMode="singleTask"`).
+- `android/scripts/sync.mjs` automatically injects the Credential Manager, Google ID, Coroutines, and Browser dependencies into gitignored `src-tauri/gen/android/app/build.gradle.kts`.

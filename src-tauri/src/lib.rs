@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
+#[cfg(target_os = "android")]
+use tauri::Emitter;
 
 struct OAuthSessionState {
     session_seq: Arc<AtomicU64>,
@@ -149,8 +151,21 @@ const CALLBACK_CANCEL_HTML: &str = r##"<!doctype html>
 </html>
 "##;
 
+#[cfg(target_os = "android")]
+fn open_system_browser(app: &AppHandle, url: &str, use_custom_tab: bool) -> Result<(), String> {
+    if use_custom_tab {
+        if app.emit("nexus-open-auth-url", url).is_ok() {
+            return Ok(());
+        }
+    }
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("Failed to open browser: {e}"))
+}
+
 #[cfg(target_os = "windows")]
-fn open_system_browser(_app: &AppHandle, url: &str) -> Result<(), String> {
+fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Result<(), String> {
     Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn()
@@ -158,16 +173,8 @@ fn open_system_browser(_app: &AppHandle, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "android")]
-fn open_system_browser(app: &AppHandle, url: &str) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser: {e}"))
-}
-
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
-fn open_system_browser(_app: &AppHandle, url: &str) -> Result<(), String> {
+fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -294,6 +301,7 @@ async fn start_oauth_browser_auth(
     provider: String,
     api_key: String,
     auth_domain: String,
+    use_custom_tab: Option<bool>,
 ) -> Result<GoogleBrowserTokens, String> {
     let provider_name = match provider.as_str() {
         "google" | "github" => provider,
@@ -303,6 +311,7 @@ async fn start_oauth_browser_auth(
     let session_seq = Arc::clone(&state.session_seq);
     let my_seq = session_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let app_handle = app.clone();
+    let prefer_custom_tab = use_custom_tab.unwrap_or(false);
 
     let tokens = tauri::async_runtime::spawn_blocking(move || {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -319,7 +328,7 @@ async fn start_oauth_browser_auth(
         let live_url = format!(
             "https://{auth_domain}/google-auth.html?provider={provider_name}&port={port}&apiKey={api_key}"
         );
-        open_system_browser(&app_handle, &live_url)?;
+        open_system_browser(&app_handle, &live_url, prefer_custom_tab)?;
 
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {

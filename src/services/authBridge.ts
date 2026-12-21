@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   browserLocalPersistence,
   browserSessionPersistence,
@@ -89,6 +90,86 @@ export const MAX_PASSWORD_LENGTH = 128;
 
 const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+interface NexusAndroidAuthBridge {
+  isAvailable?: () => boolean;
+  signInWithGoogle?: (webClientId: string, callbackId: string) => void;
+  openCustomTab?: (url: string) => void;
+}
+
+interface NativeGoogleCallbackPayload {
+  ok: boolean;
+  idToken?: string;
+  cancelled?: boolean;
+  fallback?: boolean;
+  error?: string;
+}
+
+declare global {
+  interface Window {
+    NexusAndroidAuth?: NexusAndroidAuthBridge;
+    __nexusAndroidAuthCallback?: (
+      callbackId: string,
+      payload: NativeGoogleCallbackPayload
+    ) => void;
+  }
+}
+
+const GOOGLE_WEB_CLIENT_ID =
+  import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID ||
+  "802314776330-arqn1pc80e4ocelb6rgv0k75rd4uv3te.apps.googleusercontent.com";
+
+function getAndroidAuthBridge(): NexusAndroidAuthBridge | null {
+  if (typeof window === "undefined") return null;
+  return window.NexusAndroidAuth ?? null;
+}
+
+const pendingNativeCallbacks = new Map<
+  string,
+  (payload: NativeGoogleCallbackPayload) => void
+>();
+
+function ensureNativeAuthCallbackDispatcher(): void {
+  if (typeof window === "undefined") return;
+  if (window.__nexusAndroidAuthCallback) return;
+  window.__nexusAndroidAuthCallback = (callbackId, payload) => {
+    const handler = pendingNativeCallbacks.get(callbackId);
+    if (!handler) return;
+    pendingNativeCallbacks.delete(callbackId);
+    handler(payload);
+  };
+}
+
+function tryNativeAndroidGoogleSignIn(): Promise<NativeGoogleCallbackPayload> {
+  const bridge = getAndroidAuthBridge();
+  if (!bridge?.signInWithGoogle) {
+    return Promise.resolve({ ok: false, fallback: true });
+  }
+  ensureNativeAuthCallbackDispatcher();
+  const callbackId = `g_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      if (pendingNativeCallbacks.has(callbackId)) {
+        pendingNativeCallbacks.delete(callbackId);
+        resolve({ ok: false, fallback: true, error: "Native Google sign-in timed out." });
+      }
+    }, 90000);
+
+    pendingNativeCallbacks.set(callbackId, (payload) => {
+      window.clearTimeout(timer);
+      resolve(payload);
+    });
+
+    try {
+      bridge.signInWithGoogle!(GOOGLE_WEB_CLIENT_ID, callbackId);
+    } catch {
+      window.clearTimeout(timer);
+      pendingNativeCallbacks.delete(callbackId);
+      resolve({ ok: false, fallback: true });
+    }
+  });
+}
 
 interface PendingOAuthLink {
   provider: "google" | "github";
@@ -803,40 +884,78 @@ async function signInWithOAuthProvider(
     let desktopCredential: AuthCredential | null = null;
 
     if (isTauriRuntime()) {
-      const tokens = await invoke<{
-        idToken: string | null;
-        accessToken: string | null;
-        conflictProvider: string | null;
-        linkEmail: string | null;
-      }>("start_oauth_browser_auth", {
-        provider: providerName,
-        apiKey: firebaseConfig.apiKey,
-        authDomain: firebaseConfig.authDomain,
-      });
+      const androidBridge = getAndroidAuthBridge();
+      let usedNativeGoogle = false;
 
-      desktopCredential = buildOAuthCredential(
-        providerName,
-        tokens.idToken,
-        tokens.accessToken
-      );
-
-      if (tokens.conflictProvider) {
-        const conflictEmail = tokens.linkEmail ?? "";
-        if (desktopCredential) {
-          pendingOAuthLink = {
-            provider: providerName,
-            email: conflictEmail,
-            credential: desktopCredential,
-          };
-          return {
-            status: "needs_link",
-            userEmail: conflictEmail,
-            pendingProvider: providerName,
-          };
+      // On Android, prefer native Google Credential Manager account picker (no browser)
+      if (providerName === "google" && androidBridge?.signInWithGoogle) {
+        const nativeRes = await tryNativeAndroidGoogleSignIn();
+        if (nativeRes.ok && nativeRes.idToken) {
+          desktopCredential = GoogleAuthProvider.credential(nativeRes.idToken);
+          usedNativeGoogle = true;
+        } else if (nativeRes.cancelled) {
+          throw new Error(nativeRes.error || "Sign-in cancelled.");
         }
-        throw new Error(
-          `An account already exists${conflictEmail ? ` for ${conflictEmail}` : ""} under another sign-in method. Sign in with your existing method instead.`
+        // If native picker is unavailable/no credential, fall back to Chrome Custom Tab
+      }
+
+      if (!usedNativeGoogle) {
+        const useCustomTab = Boolean(androidBridge?.openCustomTab);
+        const unlisten = useCustomTab
+          ? await listen<string>("nexus-open-auth-url", (event) => {
+              if (typeof event.payload === "string") {
+                androidBridge?.openCustomTab?.(event.payload);
+              }
+            })
+          : null;
+
+        let tokens: {
+          idToken: string | null;
+          accessToken: string | null;
+          conflictProvider: string | null;
+          linkEmail: string | null;
+        };
+
+        try {
+          tokens = await invoke<{
+            idToken: string | null;
+            accessToken: string | null;
+            conflictProvider: string | null;
+            linkEmail: string | null;
+          }>("start_oauth_browser_auth", {
+            provider: providerName,
+            apiKey: firebaseConfig.apiKey,
+            authDomain: firebaseConfig.authDomain,
+            useCustomTab,
+          });
+        } finally {
+          unlisten?.();
+        }
+
+        desktopCredential = buildOAuthCredential(
+          providerName,
+          tokens.idToken,
+          tokens.accessToken
         );
+
+        if (tokens.conflictProvider) {
+          const conflictEmail = tokens.linkEmail ?? "";
+          if (desktopCredential) {
+            pendingOAuthLink = {
+              provider: providerName,
+              email: conflictEmail,
+              credential: desktopCredential,
+            };
+            return {
+              status: "needs_link",
+              userEmail: conflictEmail,
+              pendingProvider: providerName,
+            };
+          }
+          throw new Error(
+            `An account already exists${conflictEmail ? ` for ${conflictEmail}` : ""} under another sign-in method. Sign in with your existing method instead.`
+          );
+        }
       }
 
       if (!desktopCredential) {
@@ -1065,8 +1184,57 @@ export async function sendPasswordReset(emailInput: string): Promise<string> {
   }
 }
 
+const CACHED_PROFILE_KEY = "nexus_cached_profile_v1";
+
+export function readInitialCachedProfile(): NexusUserProfile | null {
+  try {
+    const raw = localStorage.getItem(CACHED_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<NexusUserProfile>;
+    if (
+      parsed &&
+      typeof parsed.uid === "string" &&
+      parsed.uid.length > 0 &&
+      parsed.setupComplete === true &&
+      typeof parsed.username === "string" &&
+      parsed.username.length > 0 &&
+      typeof parsed.email === "string"
+    ) {
+      return {
+        uid: parsed.uid,
+        email: parsed.email,
+        username: parsed.username,
+        usernameLower: parsed.usernameLower || parsed.username.toLowerCase(),
+        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+        setupComplete: true,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readCachedProfile(uid: string): NexusUserProfile | null {
+  const cached = readInitialCachedProfile();
+  return cached && cached.uid === uid ? cached : null;
+}
+
+function writeCachedProfile(profile: NexusUserProfile | null): void {
+  try {
+    if (!profile) {
+      localStorage.removeItem(CACHED_PROFILE_KEY);
+    } else {
+      localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(profile));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export async function logoutCurrentUser(): Promise<void> {
   pendingOAuthLink = null;
+  writeCachedProfile(null);
   await signOut(auth);
 }
 
@@ -1075,27 +1243,46 @@ export function subscribeToAuthState(
 ): () => void {
   return onAuthStateChanged(auth, async (user) => {
     if (!user) {
+      writeCachedProfile(null);
       onUpdate(null);
       return;
     }
+
+    const hasPassword = user.providerData.some((p) => p.providerId === "password");
+    const cached = hasPassword ? readCachedProfile(user.uid) : null;
+
+    // Render Dashboard immediately from verified cache while re-checking server & Firestore in parallel
+    if (cached) {
+      onUpdate({
+        status: "authenticated",
+        profile: cached,
+        message: `Signed in as @${cached.username}.`,
+      });
+    }
+
     try {
-      const deletionState = await checkPendingDeletionStatus(user);
+      const [deletionState, profile] = await Promise.all([
+        checkPendingDeletionStatus(user),
+        fetchUserProfile(user.uid),
+      ]);
+
       if (deletionState) {
         pendingOAuthLink = null;
+        writeCachedProfile(null);
         await signOut(auth).catch(() => undefined);
         onUpdate(deletionState);
         return;
       }
 
-      const profile = await fetchUserProfile(user.uid);
-      const hasPassword = user.providerData.some((p) => p.providerId === "password");
       if (profile && profile.setupComplete && profile.username && hasPassword) {
+        writeCachedProfile(profile);
         onUpdate({
           status: "authenticated",
           profile,
           message: `Signed in as @${profile.username}.`,
         });
       } else {
+        writeCachedProfile(null);
         onUpdate({
           status: "needs_setup",
           userEmail: user.email ?? "",
@@ -1105,7 +1292,9 @@ export function subscribeToAuthState(
         });
       }
     } catch {
-      onUpdate(null);
+      if (!cached) {
+        onUpdate(null);
+      }
     }
   });
 }

@@ -3,11 +3,17 @@ import { QRCodeSVG } from "qrcode.react";
 import { createQrSession, type QrSessionResponse } from "../services/authBridge";
 
 export function QrLoginPanel() {
+  const [isMobile] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches
+  );
   const [session, setSession] = useState<QrSessionResponse | null>(null);
 
   useEffect(() => {
+    if (isMobile) return;
     void createQrSession().then(setSession);
-  }, []);
+  }, [isMobile]);
+
+  if (isMobile) return null;
 
   return (
     <aside className="qr-panel" aria-label="QR code authentication">

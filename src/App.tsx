@@ -1,18 +1,33 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { Dashboard } from "./components/Dashboard";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { LoginCard } from "./components/LoginCard";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import {
   logoutCurrentUser,
+  readInitialCachedProfile,
   subscribeToAuthState,
   type NexusUserProfile,
   type PendingDeletionInfo,
 } from "./services/authBridge";
 
+const Dashboard = lazy(() =>
+  import("./components/Dashboard").then((mod) => ({ default: mod.Dashboard }))
+);
+
+function StartupSplash() {
+  return (
+    <div className="startup-black" role="status" aria-label="Loading Nexus">
+      <div className="startup-wordmark">NEXUS</div>
+    </div>
+  );
+}
+
 export default function App() {
   const [pointerOffset, setPointerOffset] = useState({ x: 0, y: 0 });
-  const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<NexusUserProfile | null>(null);
+  const [profile, setProfile] = useState<NexusUserProfile | null>(() =>
+    readInitialCachedProfile()
+  );
+  // Render immediately on frame 1 (Login or cached Dashboard); Firebase re-validates silently
+  const [authReady, setAuthReady] = useState(true);
   const [pendingSetup, setPendingSetup] = useState<{
     userEmail: string;
     suggestedName: string;
@@ -21,6 +36,9 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [blackout, setBlackout] = useState(false);
   const transitionTimerRef = useRef<number | null>(null);
+  const isCompactRef = useRef(
+    typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches
+  );
 
   const transitionToProfile = useCallback((nextProfile: NexusUserProfile | null) => {
     if (transitionTimerRef.current) {
@@ -34,8 +52,8 @@ export default function App() {
       setAuthNotice(null);
       window.setTimeout(() => {
         setBlackout(false);
-      }, 60);
-    }, 320);
+      }, 40);
+    }, 180);
   }, []);
 
   useEffect(() => {
@@ -81,7 +99,7 @@ export default function App() {
   }, []);
 
   const handlePointerMove = (e: MouseEvent<HTMLDivElement>) => {
-    if (profile) return;
+    if (profile || isCompactRef.current) return;
     const rect = e.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const x = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
@@ -90,6 +108,7 @@ export default function App() {
   };
 
   const handlePointerLeave = () => {
+    if (isCompactRef.current) return;
     setPointerOffset({ x: 0, y: 0 });
   };
 
@@ -99,7 +118,7 @@ export default function App() {
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 300);
+      transitionTimerRef.current = window.setTimeout(resolve, 180);
     });
     await logoutCurrentUser();
     setProfile(null);
@@ -108,7 +127,7 @@ export default function App() {
     setAuthNotice(null);
     window.setTimeout(() => {
       setBlackout(false);
-    }, 60);
+    }, 40);
   };
 
   const handleAccountDeleted = async (message: string) => {
@@ -117,7 +136,7 @@ export default function App() {
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 300);
+      transitionTimerRef.current = window.setTimeout(resolve, 180);
     });
     setProfile(null);
     setPendingSetup(null);
@@ -125,7 +144,7 @@ export default function App() {
     setAuthNotice({ kind: "info", text: message });
     window.setTimeout(() => {
       setBlackout(false);
-    }, 60);
+    }, 40);
   };
 
   return (
@@ -135,13 +154,15 @@ export default function App() {
       onMouseLeave={handlePointerLeave}
     >
       {!authReady ? (
-        <div className="startup-black" />
+        <StartupSplash />
       ) : profile ? (
-        <Dashboard
-          profile={profile}
-          onLogout={handleLogout}
-          onAccountDeleted={handleAccountDeleted}
-        />
+        <Suspense fallback={<StartupSplash />}>
+          <Dashboard
+            profile={profile}
+            onLogout={handleLogout}
+            onAccountDeleted={handleAccountDeleted}
+          />
+        </Suspense>
       ) : (
         <>
           <WindowTitleBar />
