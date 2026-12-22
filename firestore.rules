@@ -283,12 +283,10 @@ service cloud.firestore {
              !msgId.matches('.*/.*');
     }
 
-    // Verify referenced latest message is newly created in this write/batch and belongs to caller
+    // Verify referenced latest message exists after write/batch and belongs to caller
     function hasAuthoredMessageAfter(convId, msgId) {
       let msgPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(msgId);
       return isValidMsgId(msgId) &&
-             !exists(msgPath) &&
-             existsAfter(msgPath) &&
              getAfter(msgPath).data.authorUid == request.auth.uid;
     }
 
@@ -758,6 +756,11 @@ service cloud.firestore {
     function isValidConversationMessageMetaUpdate(convId) {
       let changed = request.resource.data.diff(resource.data).affectedKeys()
         .hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
+      let peerUid = resource.data.participants[0] == request.auth.uid
+        ? resource.data.participants[1]
+        : resource.data.participants[0];
+      let peerUnreadChanged = peerUid in request.resource.data.unreadCounts
+        .diff(resource.data.unreadCounts).affectedKeys();
       let normalUpdate =
         resource.data.status in ['pending', 'accepted'] &&
         request.resource.data.status in ['pending', 'accepted'] &&
@@ -767,10 +770,10 @@ service cloud.firestore {
           ? hasAuthoredMessageAfter(convId, request.resource.data.lastMessageId)
           : (resource.data.lastMessageSenderUid == request.auth.uid &&
              request.resource.data.lastMessageAt == resource.data.lastMessageAt));
-      return !changed || normalUpdate || isValidMissingLastMessageUpdate(convId);
+      return !changed || normalUpdate || (!peerUnreadChanged && isValidMissingLastMessageUpdate(convId));
     }
 
-    function isValidConversationUnreadUpdate(convId) {
+    function isValidConversationUnreadUpdate() {
       let oldCounts = resource.data.unreadCounts;
       let newCounts = request.resource.data.unreadCounts;
       let diffKeys = newCounts.diff(oldCounts).affectedKeys();
@@ -787,19 +790,18 @@ service cloud.firestore {
                      request.resource.data.lastMessageSenderUid == request.auth.uid &&
                      request.resource.data.lastMessageId is string &&
                      request.resource.data.lastMessageId != resource.data.lastMessageId &&
-                     hasAuthoredMessageAfter(convId, request.resource.data.lastMessageId) &&
                      peerUid in newCounts &&
                      newCounts[peerUid] == oldPeerCount + 1
                    );
       return diffKeys.hasOnly([request.auth.uid, peerUid]) && myOk && peerOk;
     }
 
-    function isValidConversationMapUpdates(convId) {
+    function isValidConversationMapUpdates() {
       let readDiff = request.resource.data.lastReadAt.diff(resource.data.lastReadAt).affectedKeys();
       let typingDiff = request.resource.data.typing.diff(resource.data.typing).affectedKeys();
       return readDiff.hasOnly([request.auth.uid]) &&
              typingDiff.hasOnly([request.auth.uid]) &&
-             isValidConversationUnreadUpdate(convId);
+             isValidConversationUnreadUpdate();
     }
 
     function isValidDmMessage(data) {
@@ -1075,7 +1077,7 @@ service cloud.firestore {
                       isValidConversation(request.resource.data, convId, false) &&
                       isValidConversationStatusTransition() &&
                       isValidConversationMessageMetaUpdate(convId) &&
-                      isValidConversationMapUpdates(convId);
+                      isValidConversationMapUpdates();
 
       allow delete: if false;
 

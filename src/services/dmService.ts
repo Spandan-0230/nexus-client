@@ -1880,6 +1880,7 @@ export async function sendDmMessage(
   // Single getDoc round trip to check existence & status before writing ciphertext.
   const convRef = doc(db, "conversations", convId);
   let stage = "check_conversation";
+  let diag = "";
   try {
     const convSnap = await getDoc(convRef);
     if (!convSnap.exists()) {
@@ -2001,6 +2002,9 @@ export async function sendDmMessage(
           ? Math.floor(rawPeerUnread)
           : 0;
       const nextPeerUnread = existingUnreadPeer + 1;
+      const keysCount = Object.keys(freshData ?? {}).length;
+      const prevId = typeof freshData?.lastMessageId === "string" ? freshData.lastMessageId : "null";
+      diag = `status=${freshStatus},keys=${keysCount},oldUnread=${String(rawPeerUnread)},nextUnread=${nextPeerUnread},prevId=${prevId.slice(0, 14)},previewCt=${previewEnvelope.ct.length}`;
 
       tx.set(msgRef, msgDocData);
       tx.update(convRef, {
@@ -2024,13 +2028,13 @@ export async function sendDmMessage(
       typeof err === "object" && err !== null && "code" in err
         ? String((err as { code?: unknown }).code || "")
         : "";
-    console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code}`, err);
+    console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code} ${diag}`, err);
     if (code === "resource-exhausted") {
       throw new Error(QUOTA_EXCEEDED_MSG);
     }
     if (code === "permission-denied") {
       throw new Error(
-        `Send blocked by Firestore rules (stage=${stage}, code=${code}). Check that both accounts are unlocked and not blocked.`
+        `Send blocked by Firestore rules (stage=${stage}, code=${code}${diag ? `, ${diag}` : ""}).`
       );
     }
     if (err instanceof Error && code && !err.message.includes(code)) {
