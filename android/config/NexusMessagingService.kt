@@ -40,8 +40,65 @@ class NexusMessagingService : FirebaseMessagingService() {
     const val EXTRA_CONVERSATION_ID = "conversationId"
 
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
-    private const val DEFAULT_NOTIFICATION_ID = 2000
+    const val DEFAULT_NOTIFICATION_ID = 2000
     private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,128}$")
+
+    fun computeNotificationId(
+      category: String,
+      target: String,
+      sentAtMs: Long,
+      messageId: String = ""
+    ): Int {
+      val key = messageId.trim().ifEmpty { sentAtMs.toString() }
+      val seed = "$category:$target:$key"
+      return (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
+    }
+
+    fun postGroupSummary(
+      context: Context,
+      manager: NotificationManagerCompat,
+      channelId: String,
+      groupKey: String,
+      safeTarget: String,
+      notifCategory: String,
+      smallIcon: Int,
+      title: String,
+      timestampMs: Long
+    ) {
+      val summaryId = (("summary:$groupKey").hashCode() and 0x7FFFFFFF)
+        .coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
+      val openIntent = Intent(context, MainActivity::class.java).apply {
+        action = ACTION_OPEN_CONVERSATION
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+        if (safeTarget.isNotEmpty()) {
+          putExtra(EXTRA_CONVERSATION_ID, safeTarget)
+        }
+      }
+      val summaryPendingIntent = PendingIntent.getActivity(
+        context,
+        summaryId,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+      val summary = NotificationCompat.Builder(context, channelId)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(title)
+        .setContentText("New notifications")
+        .setColor(NOTIFICATION_ACCENT_COLOR)
+        .setCategory(notifCategory)
+        .setWhen(timestampMs)
+        .setShowWhen(true)
+        .setGroup(groupKey)
+        .setGroupSummary(true)
+        .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+        .setSilent(true)
+        .setOnlyAlertOnce(true)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setAutoCancel(true)
+        .setContentIntent(summaryPendingIntent)
+        .build()
+      manager.notify(summaryId, summary)
+    }
 
     fun ensureChannels(context: Context) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -217,8 +274,8 @@ class NexusMessagingService : FirebaseMessagingService() {
       android.R.drawable.stat_notify_chat
     }
 
-    val seed = "$category:$safeTarget:${messageId.ifEmpty { sentAtMs.toString() }}"
-    val notificationId = (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
+    val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
+    val groupKey = "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
 
     val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
       action = ACTION_OPEN_CONVERSATION
@@ -244,7 +301,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       .setPriority(priority)
       .setWhen(sentAtMs)
       .setShowWhen(true)
-      .setGroup("nexus_${category}_${safeTarget.ifEmpty { "general" }}")
+      .setGroup(groupKey)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setAutoCancel(true)
       .setContentIntent(pendingIntent)
@@ -254,7 +311,19 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     try {
-      NotificationManagerCompat.from(applicationContext).notify(notificationId, builder.build())
+      val manager = NotificationManagerCompat.from(applicationContext)
+      manager.notify(notificationId, builder.build())
+      postGroupSummary(
+        context = applicationContext,
+        manager = manager,
+        channelId = channelId,
+        groupKey = groupKey,
+        safeTarget = safeTarget,
+        notifCategory = notifCategory,
+        smallIcon = smallIcon,
+        title = title,
+        timestampMs = sentAtMs
+      )
       Log.i(TAG, "Posted background FCM notification (category=$category, id=$notificationId)")
     } catch (e: SecurityException) {
       Log.w(TAG, "FCM notify denied: ${e.message}")

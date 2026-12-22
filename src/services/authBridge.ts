@@ -390,6 +390,9 @@ export function registerLogoutHook(hook: LogoutHook): () => void {
   };
 }
 
+const LOGOUT_HOOKS_TIMEOUT_MS = 2_000;
+const LOGOUT_SIGNOUT_TIMEOUT_MS = 2_000;
+
 async function runLogoutHooks(uid?: string): Promise<void> {
   lastSyncedPublicProfileKey = null;
   lastSyncedIdentityPubKey = null;
@@ -398,7 +401,7 @@ async function runLogoutHooks(uid?: string): Promise<void> {
   inFlightProfileFetches.clear();
   if (logoutHooks.size === 0) return;
   const hooks = Array.from(logoutHooks);
-  await Promise.allSettled(
+  const allHooks = Promise.allSettled(
     hooks.map(async (hook) => {
       try {
         await hook(uid);
@@ -407,6 +410,39 @@ async function runLogoutHooks(uid?: string): Promise<void> {
       }
     })
   );
+  // Cap logout hook wait so offline Firestore/IDB operations never freeze logout;
+  // sum of hooks + signOut timeouts stays strictly below App.tsx's 5000ms cap.
+  let timer: number | null = null;
+  try {
+    await Promise.race([
+      allHooks,
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, LOGOUT_HOOKS_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+  }
+}
+
+async function boundedSignOut(): Promise<void> {
+  let timer: number | null = null;
+  try {
+    await Promise.race([
+      signOut(auth),
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, LOGOUT_SIGNOUT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // Always complete local logout transition even if network signOut fails
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+  }
 }
 
 function isValidIdentityKeyJwk(value: unknown): value is PublicProfileIdentityKey {
@@ -476,12 +512,6 @@ export async function publishPublicProfile(
   }
 }
 
-function queuePublicProfileSync(profile: NexusUserProfile): void {
-  void publishPublicProfile(profile.uid, profile.username, profile.usernameLower).catch(
-    () => undefined
-  );
-}
-
 async function forceSignOutForDeletion(
   uid: string,
   deletionState: PendingDeletionResult
@@ -490,7 +520,7 @@ async function forceSignOutForDeletion(
   writeCachedProfile(null);
   hadAuthenticatedUser = false;
   await runLogoutHooks(uid);
-  await signOut(auth).catch(() => undefined);
+  await boundedSignOut();
   activeAuthStateListener?.(deletionState);
 }
 
@@ -740,6 +770,8 @@ export async function loginWithEmail(
     const profilePromise = fetchUserProfile(user.uid);
 
     if (cached) {
+      // Persist immediately under the chosen mode (e.g. moving off localStorage on rememberMe=false).
+      writeCachedProfile(cached);
       // Known active user on this device: enter instantly and enforce deletion status in background
       enforcePendingDeletionInBackground(user, deletionPromise);
       void profilePromise
@@ -747,11 +779,9 @@ export async function loginWithEmail(
           if (auth.currentUser?.uid !== user.uid) return;
           if (fresh && fresh.setupComplete && fresh.username) {
             writeCachedProfile(fresh);
-            queuePublicProfileSync(fresh);
           }
         })
         .catch(() => undefined);
-      queuePublicProfileSync(cached);
       return {
         status: "authenticated",
         profile: cached,
@@ -791,7 +821,6 @@ export async function loginWithEmail(
     }
 
     writeCachedProfile(profile);
-    queuePublicProfileSync(profile);
     return {
       status: "authenticated",
       profile,
@@ -1082,7 +1111,6 @@ export async function confirmAccountRecovery(
     }
 
     writeCachedProfile(profile);
-    queuePublicProfileSync(profile);
     return {
       status: "authenticated",
       profile,
@@ -1384,6 +1412,7 @@ async function signInWithOAuthProvider(
     const profilePromise = fetchUserProfile(user.uid);
 
     if (cached) {
+      writeCachedProfile(cached);
       // Returning active user on this device: unlock UI immediately, enforce deletion check in background
       enforcePendingDeletionInBackground(user, deletionPromise);
       void profilePromise
@@ -1391,11 +1420,9 @@ async function signInWithOAuthProvider(
           if (auth.currentUser?.uid !== user.uid) return;
           if (fresh && fresh.setupComplete && fresh.username) {
             writeCachedProfile(fresh);
-            queuePublicProfileSync(fresh);
           }
         })
         .catch(() => undefined);
-      queuePublicProfileSync(cached);
       logAuthTiming(`${providerName}:ready-cached`, flowStart);
       return {
         status: "authenticated",
@@ -1432,7 +1459,6 @@ async function signInWithOAuthProvider(
 
     if (profile && profile.setupComplete && profile.username && updatedHasPassword) {
       writeCachedProfile(profile);
-      queuePublicProfileSync(profile);
       logAuthTiming(`${providerName}:ready`, flowStart);
       return {
         status: "authenticated",
@@ -1646,6 +1672,14 @@ export async function changeUsernameWithPassword(
     const pubSnap = await tx.get(pubRef);
     const existingPubKey = pubSnap.exists() ? pubSnap.data()?.identityPubKey : undefined;
 
+    let oldUnameRef: ReturnType<typeof doc> | null = null;
+    let canDeleteOldUname = false;
+    if (oldLower && oldLower !== newLower) {
+      oldUnameRef = doc(db, "usernames", oldLower);
+      const oldUnameSnap = await tx.get(oldUnameRef);
+      canDeleteOldUname = oldUnameSnap.exists() && oldUnameSnap.data()?.uid === user.uid;
+    }
+
     if (!newUnameSnap.exists()) {
       tx.set(newUnameRef, {
         uid: user.uid,
@@ -1675,8 +1709,8 @@ export async function changeUsernameWithPassword(
     }
     tx.set(pubRef, nextPublic, { merge: true });
 
-    if (oldLower && oldLower !== newLower) {
-      tx.delete(doc(db, "usernames", oldLower));
+    if (oldUnameRef && canDeleteOldUname) {
+      tx.delete(oldUnameRef);
     }
 
     return {
@@ -1717,9 +1751,80 @@ export async function changePasswordWithCurrent(
 
 const CACHED_PROFILE_KEY = "nexus_cached_profile_v1";
 
+function readRawCachedProfile(): string | null {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const sess = sessionStorage.getItem(CACHED_PROFILE_KEY);
+      if (sess) return sess;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    if (typeof localStorage !== "undefined") {
+      return localStorage.getItem(CACHED_PROFILE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function resolveProfilePersistenceMode(): "local" | "session" {
+  if (currentPersistenceMode === "local" || currentPersistenceMode === "session") {
+    return currentPersistenceMode;
+  }
+  // On reload before any explicit ensurePersistence call, keep the existing
+  // storage tier; default fail-closed to "session" so unremembered logins
+  // never leak into localStorage across restarts.
+  try {
+    if (typeof sessionStorage !== "undefined" && sessionStorage.getItem(CACHED_PROFILE_KEY)) {
+      return "session";
+    }
+    if (typeof localStorage !== "undefined" && localStorage.getItem(CACHED_PROFILE_KEY)) {
+      return "local";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "session";
+}
+
+export function isAuthSessionActive(): boolean {
+  return Boolean(auth.currentUser);
+}
+
+export async function waitForFirebaseAuthReady(timeoutMs: number = 5_000): Promise<boolean> {
+  const readyPromise =
+    typeof auth.authStateReady === "function"
+      ? auth.authStateReady()
+      : new Promise<void>((resolve) => {
+          const unsub = onAuthStateChanged(auth, () => {
+            unsub();
+            resolve();
+          });
+        });
+  let timer: number | null = null;
+  try {
+    await Promise.race([
+      readyPromise,
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // fall through and check auth.currentUser
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+  }
+  return Boolean(auth.currentUser);
+}
+
 export function readInitialCachedProfile(): NexusUserProfile | null {
   try {
-    const raw = localStorage.getItem(CACHED_PROFILE_KEY);
+    const raw = readRawCachedProfile();
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<NexusUserProfile>;
     if (
@@ -1754,9 +1859,29 @@ function readCachedProfile(uid: string): NexusUserProfile | null {
 function writeCachedProfile(profile: NexusUserProfile | null): void {
   try {
     if (!profile) {
-      localStorage.removeItem(CACHED_PROFILE_KEY);
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.removeItem(CACHED_PROFILE_KEY);
+      }
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(CACHED_PROFILE_KEY);
+      }
+      return;
+    }
+    const serialized = JSON.stringify(profile);
+    if (resolveProfilePersistenceMode() === "local") {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(CACHED_PROFILE_KEY, serialized);
+      }
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.removeItem(CACHED_PROFILE_KEY);
+      }
     } else {
-      localStorage.setItem(CACHED_PROFILE_KEY, JSON.stringify(profile));
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.setItem(CACHED_PROFILE_KEY, serialized);
+      }
+      if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(CACHED_PROFILE_KEY);
+      }
     }
   } catch {
     // ignore storage quota errors
@@ -1769,7 +1894,7 @@ export async function logoutCurrentUser(): Promise<void> {
   writeCachedProfile(null);
   hadAuthenticatedUser = false;
   await runLogoutHooks(uid);
-  await signOut(auth);
+  await boundedSignOut();
 }
 
 export function subscribeToAuthState(
@@ -1819,7 +1944,6 @@ export function subscribeToAuthState(
         if (auth.currentUser?.uid !== user.uid || activeAuthFlowDepth > 0) return;
         if (profile && profile.setupComplete && profile.username && hasPassword) {
           writeCachedProfile(profile);
-          queuePublicProfileSync(profile);
           const changed =
             profile.username !== cached.username ||
             profile.email !== cached.email ||
@@ -1857,7 +1981,6 @@ export function subscribeToAuthState(
 
       if (profile && profile.setupComplete && profile.username && hasPassword) {
         writeCachedProfile(profile);
-        queuePublicProfileSync(profile);
         onUpdate({
           status: "authenticated",
           profile,

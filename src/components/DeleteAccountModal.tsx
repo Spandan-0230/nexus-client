@@ -197,13 +197,17 @@ export function DeleteAccountModal({
               <div className="input-shell">
                 <input
                   id="delete-current-password"
+                  name="currentPassword"
                   className="input-control"
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   placeholder="Enter your password"
                   autoFocus
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (feedback) setFeedback(null);
+                  }}
                 />
                 <button
                   type="button"

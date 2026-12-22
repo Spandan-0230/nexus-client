@@ -1,6 +1,6 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, GithubAuthProvider, GoogleAuthProvider } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
+import { getFirestore, initializeFirestore, type Firestore } from "firebase/firestore";
 
 export const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
@@ -14,10 +14,33 @@ export const firebaseConfig = {
 export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(firebaseApp);
 
-// Default in-memory Firestore cache avoids @firebase/firestore@4.20.0 persistentLocalCache
-// `fromDbTimestamp` crashes ("reading 'seconds'") on WebView2/Android while keeping instant
-// frame-1 boot via `nexus_cached_profile_v1` and our own E2EE IndexedDB keystore.
-export const db = getFirestore(firebaseApp);
+// Android WebView processes frozen/resumed by OEM background freezers (e.g. moto_freezer)
+// can trigger @firebase/firestore@4.20.0 PersistentWriteStream.onFirst assertion 0xda08
+// over WebChannel streaming. Force HTTP long-polling with a 20s timeout on Android WebView
+// (cannot be combined with experimentalAutoDetectLongPolling).
+const isAndroidWebView =
+  typeof window !== "undefined" &&
+  ("NexusAndroidAuth" in window || /Android/i.test(navigator.userAgent || ""));
+
+function createFirestore(): Firestore {
+  // Default in-memory Firestore cache avoids @firebase/firestore@4.20.0 persistentLocalCache
+  // `fromDbTimestamp` crashes ("reading 'seconds'") on WebView2/Android while keeping instant
+  // frame-1 boot via `nexus_cached_profile_v1` and our own E2EE IndexedDB keystore.
+  if (isAndroidWebView) {
+    try {
+      return initializeFirestore(firebaseApp, {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
+      });
+    } catch {
+      // Vite HMR or duplicate module evaluation: reuse already-initialized instance.
+      return getFirestore(firebaseApp);
+    }
+  }
+  return getFirestore(firebaseApp);
+}
+
+export const db = createFirestore();
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });

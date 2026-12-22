@@ -113,6 +113,7 @@ export function startPushTokenRegistration(uid: string): () => void {
 
 registerLogoutHook(async (uid) => {
   const targetUid = uid || activePushUid;
+  const hadRegisteredToken = Boolean(lastRegisteredToken);
   activePushUid = null;
   lastRegisteredToken = null;
   const bridge = getAndroidFcmBridge();
@@ -121,9 +122,15 @@ registerLogoutHook(async (uid) => {
   } catch {
     // Non-fatal
   }
-  if (targetUid) {
+  // Only delete Firestore device doc when this device actually registered an Android FCM token.
+  // Await it here (bounded by runLogoutHooks' timeout) so it executes before signOut strips auth.
+  if (targetUid && (bridge?.getFcmToken || hadRegisteredToken)) {
     const deviceId = getStableDeviceId();
-    await deleteDoc(doc(db, "users", targetUid, "devices", deviceId)).catch(() => undefined);
+    try {
+      await deleteDoc(doc(db, "users", targetUid, "devices", deviceId));
+    } catch {
+      // Non-fatal: logout still proceeds even if offline or token doc is already gone
+    }
   }
 });
 

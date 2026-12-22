@@ -60,10 +60,6 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
-function isCompactViewport(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
-}
-
 function rubberBand(raw: number, threshold: number, maxPx: number): number {
   const abs = Math.abs(raw);
   const sign = raw < 0 ? -1 : 1;
@@ -214,7 +210,7 @@ export function MessageGestureItem({
       longPressFired: false,
     };
 
-    if (isTouch || isCompactViewport()) {
+    if (isTouch) {
       const startX = e.clientX;
       const startY = e.clientY;
       longPressTimerRef.current = window.setTimeout(() => {
@@ -250,7 +246,7 @@ export function MessageGestureItem({
     const dy = e.clientY - state.startY;
     const absX = Math.abs(dx);
     const absY = Math.abs(dy);
-    const isTouch = state.pointerType === "touch" || state.pointerType === "pen" || isCompactViewport();
+    const isTouch = state.pointerType === "touch" || state.pointerType === "pen";
 
     if (absX > LONG_PRESS_MOVE_SLOP || absY > LONG_PRESS_MOVE_SLOP) {
       clearLongPress();
@@ -376,7 +372,6 @@ export function MessageGestureItem({
 
   const handleDoubleClick = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (disabled || !isOwn) return;
-    if (isCompactViewport()) return;
     if (isInteractiveTarget(e.target)) return;
     if (e.target instanceof Element && e.target.closest(".rich-code-card")) return;
 

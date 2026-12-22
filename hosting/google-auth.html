@@ -101,16 +101,23 @@
     } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
 
     const params = new URLSearchParams(window.location.search);
-    const callbackPort = params.get("port");
+    const rawCallbackPort = (params.get("port") || "").trim();
+    const parsedPort = /^\d+$/.test(rawCallbackPort) ? Number(rawCallbackPort) : NaN;
+    const callbackPort =
+      Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+        ? String(parsedPort)
+        : null;
+    const oauthState = (params.get("state") || "").trim();
     const providerKey = (params.get("provider") || "google").toLowerCase();
     const providerLabel = providerKey === "github" ? "GitHub" : "Google";
 
-    const firebaseConfig = {
-      apiKey: params.get("apiKey") || "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
+    const DEFAULT_FIREBASE_CONFIG = {
+      apiKey: "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
       authDomain: "studio-9065238273-1cb46.firebaseapp.com",
       projectId: "studio-9065238273-1cb46",
       appId: "1:802314776330:web:57a919b4dce9cb8e3914f3"
     };
+    const firebaseConfig = DEFAULT_FIREBASE_CONFIG;
 
     const titleEl = document.getElementById("title");
     const descEl = document.getElementById("desc");
@@ -138,9 +145,11 @@
     }
 
     continueBtn.addEventListener("click", async () => {
-      if (!callbackPort) {
+      if (!callbackPort || !oauthState) {
         statusEl.className = "status err";
-        statusEl.textContent = "Missing callback port. Reopen sign-in from Nexus.";
+        statusEl.textContent = !callbackPort
+          ? "Invalid or missing callback port. Reopen sign-in from Nexus."
+          : "Missing OAuth session state. Reopen sign-in from Nexus.";
         return;
       }
 
@@ -158,7 +167,11 @@
         const accessToken = credential?.accessToken || "";
 
         descEl.textContent = `${providerLabel} verified! Returning to Nexus Desktop...`;
-        const target = `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback?idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}`;
+        const target =
+          `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback` +
+          `?idToken=${encodeURIComponent(idToken)}` +
+          `&accessToken=${encodeURIComponent(accessToken)}` +
+          `&state=${encodeURIComponent(oauthState)}`;
         window.location.replace(target);
       } catch (err) {
         if (err?.code === "auth/account-exists-with-different-credential") {
@@ -176,7 +189,8 @@
             `?idToken=${encodeURIComponent(idToken)}` +
             `&accessToken=${encodeURIComponent(accessToken)}` +
             `&conflictProvider=${encodeURIComponent(providerKey)}` +
-            `&linkEmail=${encodeURIComponent(linkEmail)}`;
+            `&linkEmail=${encodeURIComponent(linkEmail)}` +
+            `&state=${encodeURIComponent(oauthState)}`;
           window.location.replace(target);
           return;
         }
@@ -187,13 +201,15 @@
     });
 
     cancelBtn.addEventListener("click", () => {
-      if (!callbackPort) {
+      if (!callbackPort || !oauthState) {
         window.close();
         return;
       }
       continueBtn.disabled = true;
       cancelBtn.disabled = true;
-      window.location.replace(`http://127.0.0.1:${encodeURIComponent(callbackPort)}/cancel`);
+      window.location.replace(
+        `http://127.0.0.1:${encodeURIComponent(callbackPort)}/cancel?state=${encodeURIComponent(oauthState)}`
+      );
     });
   </script>
 </body>

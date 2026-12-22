@@ -4,9 +4,11 @@ import { NotificationToast } from "./components/NotificationToast";
 import { WindowTitleBar } from "./components/WindowTitleBar";
 import { auth } from "./lib/firebase";
 import {
+  isAuthSessionActive,
   logoutCurrentUser,
   readInitialCachedProfile,
   subscribeToAuthState,
+  waitForFirebaseAuthReady,
   type NexusUserProfile,
   type PendingDeletionInfo,
 } from "./services/authBridge";
@@ -28,8 +30,9 @@ export default function App() {
   const [profile, setProfile] = useState<NexusUserProfile | null>(() =>
     readInitialCachedProfile()
   );
-  // Render immediately on frame 1 (Login or cached Dashboard); Firebase re-validates silently
+  // Render immediately on frame 1 (Login or cached Dashboard); gate Firestore calls until Auth hydrates
   const [authReady, setAuthReady] = useState(true);
+  const [authVerified, setAuthVerified] = useState<boolean>(() => isAuthSessionActive());
   const [pendingSetup, setPendingSetup] = useState<{
     userEmail: string;
     suggestedName: string;
@@ -54,6 +57,7 @@ export default function App() {
         return;
       }
       setProfile(nextProfile);
+      setAuthVerified(Boolean(nextProfile));
       setPendingSetup(null);
       setPendingDeletion(null);
       setAuthNotice(null);
@@ -104,15 +108,18 @@ export default function App() {
       setAuthReady(true);
       if (!state) {
         setProfile(null);
+        setAuthVerified(false);
         setPendingSetup(null);
         return;
       }
       if (state.status === "authenticated") {
         setProfile(state.profile);
+        setAuthVerified(true);
         setPendingSetup(null);
         setPendingDeletion(null);
       } else if (state.status === "needs_setup") {
         setProfile(null);
+        setAuthVerified(false);
         setPendingDeletion(null);
         setPendingSetup({
           userEmail: state.userEmail,
@@ -120,15 +127,18 @@ export default function App() {
         });
       } else if (state.status === "pending_deletion") {
         setProfile(null);
+        setAuthVerified(false);
         setPendingSetup(null);
         setPendingDeletion(state.info);
       } else if (state.status === "purged") {
         setProfile(null);
+        setAuthVerified(false);
         setPendingSetup(null);
         setPendingDeletion(null);
         setAuthNotice({ kind: "error", text: state.message });
       } else {
         setProfile(null);
+        setAuthVerified(false);
         setPendingSetup(null);
       }
     });
@@ -140,6 +150,21 @@ export default function App() {
       }
     };
   }, []);
+
+  const profileUid = profile?.uid ?? null;
+  useEffect(() => {
+    if (!profileUid || authVerified) return;
+    let active = true;
+    void waitForFirebaseAuthReady(5_000).then((hasSession) => {
+      if (!active) return;
+      if (hasSession && auth.currentUser?.uid === profileUid) {
+        setAuthVerified(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [profileUid, authVerified]);
 
   const handlePointerMove = (e: MouseEvent<HTMLDivElement>) => {
     if (profile || isCompactRef.current) return;
@@ -158,35 +183,55 @@ export default function App() {
   const handleLogout = async () => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 180);
+      transitionTimerRef.current = window.setTimeout(resolve, 160);
     });
-    await logoutCurrentUser();
-    setProfile(null);
-    setPendingSetup(null);
-    setPendingDeletion(null);
-    setAuthNotice(null);
-    window.setTimeout(() => {
-      setBlackout(false);
-    }, 40);
+    let logoutTimeoutId: number | null = null;
+    try {
+      await Promise.race([
+        logoutCurrentUser(),
+        new Promise<void>((resolve) => {
+          logoutTimeoutId = window.setTimeout(resolve, 5000);
+        }),
+      ]);
+    } catch {
+      // Never block returning to the login screen on logout cleanup errors
+    } finally {
+      if (logoutTimeoutId !== null) {
+        window.clearTimeout(logoutTimeoutId);
+      }
+      setProfile(null);
+      setAuthVerified(false);
+      setPendingSetup(null);
+      setPendingDeletion(null);
+      setAuthNotice(null);
+      transitionTimerRef.current = window.setTimeout(() => {
+        setBlackout(false);
+        transitionTimerRef.current = null;
+      }, 40);
+    }
   };
 
   const handleAccountDeleted = async (message: string) => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
     }
     setBlackout(true);
     await new Promise<void>((resolve) => {
-      transitionTimerRef.current = window.setTimeout(resolve, 180);
+      transitionTimerRef.current = window.setTimeout(resolve, 160);
     });
     setProfile(null);
+    setAuthVerified(false);
     setPendingSetup(null);
     setPendingDeletion(null);
     setAuthNotice({ kind: "info", text: message });
-    window.setTimeout(() => {
+    transitionTimerRef.current = window.setTimeout(() => {
       setBlackout(false);
+      transitionTimerRef.current = null;
     }, 40);
   };
 
@@ -202,6 +247,7 @@ export default function App() {
         <Suspense fallback={<StartupSplash />}>
           <Dashboard
             profile={profile}
+            authVerified={authVerified}
             onLogout={handleLogout}
             onAccountDeleted={handleAccountDeleted}
             onProfileUpdated={(nextProfile) => setProfile(nextProfile)}

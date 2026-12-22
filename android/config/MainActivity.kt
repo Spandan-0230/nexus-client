@@ -76,7 +76,6 @@ class MainActivity : TauriActivity() {
     private const val CHANNEL_REQUESTS = "nexus_friend_requests"
     private const val CHANNEL_SOCIAL = "nexus_social"
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
-    private const val DEFAULT_NOTIFICATION_ID = 1000
     private const val ACTION_OPEN_CONVERSATION = "com.spandan.nexus.OPEN_CONVERSATION"
     private const val EXTRA_CONVERSATION_ID = "conversationId"
     private const val CUSTOM_TABS_WARMUP_DELAY_MS = 1200L
@@ -108,6 +107,10 @@ class MainActivity : TauriActivity() {
       window.attributes = lp
     }
     super.onCreate(savedInstanceState)
+
+    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+      android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+    }
 
     window.decorView.setBackgroundColor(Color.BLACK)
 
@@ -714,9 +717,9 @@ class MainActivity : TauriActivity() {
         System.currentTimeMillis()
       }
 
-      // Unique ID per (target, category, timestamp) so offline catch-up delivers every missed item
-      val seed = "$normCat:$safeTarget:$safeWhen:${safeBody.hashCode()}"
-      val notificationId = (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
+      // Share deterministic notification ID seed with NexusMessagingService so duplicate alerts collapse
+      val notificationId = NexusMessagingService.computeNotificationId(normCat, safeTarget, safeWhen)
+      val groupKey = "nexus_${normCat}_${safeTarget.ifEmpty { "general" }}"
 
       val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
         action = ACTION_OPEN_CONVERSATION
@@ -742,7 +745,7 @@ class MainActivity : TauriActivity() {
         .setPriority(priority)
         .setWhen(safeWhen)
         .setShowWhen(true)
-        .setGroup("nexus_${normCat}_${safeTarget.ifEmpty { "general" }}")
+        .setGroup(groupKey)
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
@@ -752,7 +755,19 @@ class MainActivity : TauriActivity() {
       }
 
       try {
-        NotificationManagerCompat.from(this@MainActivity).notify(notificationId, builder.build())
+        val manager = NotificationManagerCompat.from(this@MainActivity)
+        manager.notify(notificationId, builder.build())
+        NexusMessagingService.postGroupSummary(
+          context = this@MainActivity,
+          manager = manager,
+          channelId = channelId,
+          groupKey = groupKey,
+          safeTarget = safeTarget,
+          notifCategory = notifCategory,
+          smallIcon = smallIcon,
+          title = safeTitle,
+          timestampMs = safeWhen
+        )
       } catch (e: SecurityException) {
         Log.w(TAG, "showNotificationEx denied: ${e.message}")
       } catch (e: Exception) {
@@ -784,6 +799,10 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun clearFcmToken() {
       NexusMessagingService.clearToken(applicationContext)
+      getSharedPreferences(NexusMessagingService.PREFS_NOTIF, Context.MODE_PRIVATE)
+        .edit()
+        .clear()
+        .apply()
       try {
         FirebaseMessaging.getInstance().deleteToken()
       } catch (_: Exception) {

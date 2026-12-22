@@ -543,8 +543,9 @@ async function purgeAccountPermanently(
 
   try {
     await db.recursiveDelete(userRef);
-  } catch {
-    await userRef.delete().catch(() => undefined);
+  } catch (err) {
+    logServerError("purgeAccountPermanently/recursiveDelete", err);
+    throw err;
   }
 
   const deletes: Promise<unknown>[] = [
@@ -574,6 +575,7 @@ async function purgeAccountPermanently(
           }
           if (data.blockedBy === uid) {
             patch.blockedBy = null;
+            patch.status = "declined";
           }
           return convDoc.ref.update(patch).catch(() => undefined);
         })
@@ -849,6 +851,21 @@ async function consumeScopedOtpCheck(opts: {
       };
     }
 
+    const storedUsernameLower = String(data.usernameLower ?? "").trim().toLowerCase();
+    if (
+      opts.purpose === "register" &&
+      opts.checkUsernameFree &&
+      storedUsernameLower &&
+      storedUsernameLower !== opts.checkUsernameFree.toLowerCase()
+    ) {
+      return {
+        status: "error",
+        http: 400,
+        error: "Verification code was issued for a different username. Request a new code.",
+        code: "otp-invalid",
+      };
+    }
+
     if (unameSnap?.exists) {
       return {
         status: "error",
@@ -893,11 +910,11 @@ app.use(
     maxAge: 86400,
   })
 );
-app.use(express.json({ limit: "16kb" }));
 app.use("/api", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   next();
 });
+app.use(express.json({ limit: "16kb" }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "nexus-auth-server" });
@@ -1267,7 +1284,7 @@ app.get("/api/users/lookup", async (req, res) => {
     const username = String(userSnap.data()?.username || normalized);
     const usernameLower = String(userSnap.data()?.usernameLower || normalized).toLowerCase();
 
-    void db
+    await db
       .collection(PUBLIC_PROFILES_COLLECTION)
       .doc(targetUid)
       .set(
@@ -1363,6 +1380,40 @@ app.post("/api/push/notify", async (req, res) => {
     }
     if (convData.status === "blocked") {
       res.json({ ok: true, sent: 0, skipped: "blocked" });
+      return;
+    }
+    if (
+      convData.status === "declined" &&
+      (category === "message" || category === "friend_request_received")
+    ) {
+      res.json({ ok: true, sent: 0, skipped: "declined" });
+      return;
+    }
+    if (
+      category === "friend_request_received" &&
+      (convData.status !== "pending" ||
+        convData.initiatorUid !== decoded.uid ||
+        convData.recipientUid !== recipientUid)
+    ) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    if (
+      category === "friend_request_accepted" &&
+      (convData.status !== "accepted" ||
+        convData.recipientUid !== decoded.uid ||
+        convData.initiatorUid !== recipientUid)
+    ) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    if (
+      category === "friend_request_declined" &&
+      (convData.status !== "declined" ||
+        convData.recipientUid !== decoded.uid ||
+        convData.initiatorUid !== recipientUid)
+    ) {
+      res.status(403).json({ error: "Forbidden." });
       return;
     }
 
@@ -1994,7 +2045,10 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
   }
 
   const recoveryKey = typeof req.body?.recoveryKey === "string" ? req.body.recoveryKey.trim() : "";
-  const keyId = typeof req.body?.keyId === "string" ? req.body.keyId.trim().slice(0, 32) : "default";
+  const keyId =
+    (typeof req.body?.keyId === "string"
+      ? req.body.keyId.replace(/[\r\n]/g, "").trim().slice(0, 32)
+      : "") || "default";
   if (!/^NX-[A-Z2-9]{4}(?:-[A-Z2-9]{4}){7}$/.test(recoveryKey)) {
     res.status(400).json({ error: "Invalid recovery key format." });
     return;
@@ -2086,6 +2140,41 @@ app.post("/api/auth/password-reset", async (req, res) => {
     res.status(500).json({ error: "Failed to send password reset email." });
   }
 });
+
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const bodyErr = err as { status?: number; statusCode?: number; type?: string } | null;
+    const status = Number(bodyErr?.status ?? bodyErr?.statusCode ?? 0);
+    const type = typeof bodyErr?.type === "string" ? bodyErr.type : "";
+    if (type === "entity.too.large" || status === 413) {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(413).json({ error: "Request body is too large." });
+      return;
+    }
+    if (
+      type === "entity.parse.failed" ||
+      (err instanceof SyntaxError && status === 400)
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(400).json({ error: "Invalid JSON request body." });
+      return;
+    }
+    if (req.path.startsWith("/api")) {
+      res.setHeader("Cache-Control", "no-store");
+    }
+    logServerError("express", err);
+    res.status(500).json({ error: "Internal server error." });
+  }
+);
 
 if (!process.env.VERCEL) {
   app.listen(PORT, () => {

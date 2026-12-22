@@ -79,11 +79,33 @@ const TRUSTED_VAULT_LS_PREFIX = "nexus_trusted_vault_v1:";
 const TRUSTED_VAULT_MODE_PREFIX = "nexus_trusted_mode_v1:";
 
 const DM_HKDF_SALT = new TextEncoder().encode("nexus-dm-salt-v1");
+const IDB_TIMEOUT_MS = 4000;
 
 const memoryKeyFallback = new Map<string, CryptoKey>();
 const memoryPairFallback = new Map<string, CryptoKeyPair>();
 const memoryPubJwkFallback = new Map<string, IdentityPublicKeyJwk>();
 const sharedKeyCache = new Map<string, CryptoKey>();
+const privateKeyObjIds = new WeakMap<CryptoKey, number>();
+let nextPrivateKeyObjId = 1;
+
+function getPrivateKeyId(key: CryptoKey): string {
+  let id = privateKeyObjIds.get(key);
+  if (!id) {
+    id = nextPrivateKeyObjId;
+    nextPrivateKeyObjId += 1;
+    privateKeyObjIds.set(key, id);
+  }
+  return `k${id}`;
+}
+
+function safeCloseDb(db: IDBDatabase | null): void {
+  if (!db) return;
+  try {
+    db.close();
+  } catch {
+    // ignore close errors
+  }
+}
 
 function safeLsGet(key: string): string | null {
   try {
@@ -137,6 +159,23 @@ function openDb(name: string, version: number, storeName: string): Promise<IDBDa
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) {
+        safeCloseDb(db);
+        return;
+      }
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(db);
+    };
+
+    timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
+
     try {
       const req = indexedDB.open(name, version);
       req.onupgradeneeded = () => {
@@ -145,11 +184,11 @@ function openDb(name: string, version: number, storeName: string): Promise<IDBDa
           db.createObjectStore(storeName);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -163,16 +202,42 @@ async function idbGet<T>(
   const db = await openDb(dbName, version, storeName);
   if (!db) return undefined;
   return new Promise((resolve) => {
+    let settled = false;
+    let result: T | undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let tx: IDBTransaction | null = null;
+    const finish = (value: T | undefined) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      safeCloseDb(db);
+      resolve(value);
+    };
+
+    timer = setTimeout(() => {
+      try {
+        tx?.abort();
+      } catch {
+        // ignore abort errors
+      }
+      finish(undefined);
+    }, IDB_TIMEOUT_MS);
+
     try {
-      const tx = db.transaction(storeName, "readonly");
+      tx = db.transaction(storeName, "readonly");
       const req = tx.objectStore(storeName).get(key);
-      req.onsuccess = () => resolve(req.result as T | undefined);
-      req.onerror = () => resolve(undefined);
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => db.close();
+      req.onsuccess = () => {
+        result = req.result as T | undefined;
+      };
+      req.onerror = () => finish(undefined);
+      tx.oncomplete = () => finish(result);
+      tx.onerror = () => finish(undefined);
+      tx.onabort = () => finish(undefined);
     } catch {
-      db.close();
-      resolve(undefined);
+      finish(undefined);
     }
   });
 }
@@ -187,16 +252,43 @@ async function idbSet<T>(
   const db = await openDb(dbName, version, storeName);
   if (!db) return false;
   return new Promise((resolve) => {
+    let settled = false;
+    let reqFailed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let tx: IDBTransaction | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      safeCloseDb(db);
+      resolve(ok);
+    };
+
+    timer = setTimeout(() => {
+      try {
+        tx?.abort();
+      } catch {
+        // ignore abort errors
+      }
+      finish(false);
+    }, IDB_TIMEOUT_MS);
+
     try {
-      const tx = db.transaction(storeName, "readwrite");
+      tx = db.transaction(storeName, "readwrite");
       const req = tx.objectStore(storeName).put(value, key);
-      req.onsuccess = () => resolve(true);
-      req.onerror = () => resolve(false);
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => db.close();
+      req.onerror = () => {
+        reqFailed = true;
+      };
+      // Resolve true ONLY after the transaction actually commits so callers never
+      // delete localStorage fallback keys before durable persistence succeeds.
+      tx.oncomplete = () => finish(!reqFailed);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      db.close();
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -210,20 +302,37 @@ async function idbDelete(
   const db = await openDb(dbName, version, storeName);
   if (!db) return;
   return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(storeName, "readwrite");
-      tx.objectStore(storeName).delete(key);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let tx: IDBTransaction | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      safeCloseDb(db);
       resolve();
+    };
+
+    timer = setTimeout(() => {
+      try {
+        tx?.abort();
+      } catch {
+        // ignore abort errors
+      }
+      finish();
+    }, IDB_TIMEOUT_MS);
+
+    try {
+      tx = db.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+    } catch {
+      finish();
     }
   });
 }
@@ -591,6 +700,7 @@ export async function verifyCachedKeyMatchesVault(key: CryptoKey, meta: VaultMet
 export async function clearCachedVaultKey(uid: string): Promise<void> {
   const storeKey = `vault_v1:${uid}`;
   memoryKeyFallback.delete(storeKey);
+  clearSharedKeyCache(uid);
   safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
   safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
   await idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
@@ -602,13 +712,18 @@ export async function clearCachedVaultKey(uid: string): Promise<void> {
  * Call on logout or explicit device lock.
  */
 export async function clearTrustedDeviceKeys(uid: string): Promise<void> {
-  await clearCachedVaultKey(uid);
+  const storeKey = `vault_v1:${uid}`;
   const pairKey = `ecdh_id_v1:${uid}`;
   const pubKey = `ecdh_pub_v1:${uid}`;
+  // Clear all in-memory & localStorage secrets synchronously before awaiting IndexedDB.
+  memoryKeyFallback.delete(storeKey);
   memoryPairFallback.delete(pairKey);
   memoryPubJwkFallback.delete(pubKey);
   clearSharedKeyCache(uid);
+  safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
+  safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
   await Promise.all([
+    idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey),
     idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
     idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
   ]);
@@ -856,13 +971,15 @@ export async function exportPublicKeyJwk(publicKey: CryptoKey): Promise<Identity
 export async function deriveConversationSharedKey(
   myPrivateKey: CryptoKey,
   peerPublicKeyJwk: IdentityPublicKeyJwk,
-  conversationId: string
+  conversationId: string,
+  myKeySig?: string
 ): Promise<CryptoKey> {
   if (!isValidIdentityPublicKeyJwk(peerPublicKeyJwk)) {
     throw new Error("Peer encryption public key is invalid.");
   }
 
-  const cacheKey = `${conversationId}|${peerPublicKeyJwk.x}|${peerPublicKeyJwk.y}`;
+  const ownSig = myKeySig && myKeySig.length > 0 ? myKeySig : getPrivateKeyId(myPrivateKey);
+  const cacheKey = `${conversationId}|${ownSig}|${peerPublicKeyJwk.x}|${peerPublicKeyJwk.y}`;
   const cached = sharedKeyCache.get(cacheKey);
   if (cached) return cached;
 

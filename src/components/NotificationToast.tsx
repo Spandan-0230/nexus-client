@@ -219,8 +219,12 @@ export function NotificationToast({
     return () => window.removeEventListener("nexus-toast-hint", onHint);
   }, []);
 
+  const MAX_RESERVED_HINTS = 2;
+  const hintSlice = hintToasts.slice(-MAX_RESERVED_HINTS);
+  const maxService = Math.max(0, MAX_VISIBLE_TOASTS - hintSlice.length);
   const items: DisplayToast[] = [
-    ...serviceToasts.map((t) => ({
+    ...hintSlice,
+    ...serviceToasts.slice(0, maxService).map((t) => ({
       id: t.id,
       source: "service" as const,
       category: t.category,
@@ -231,8 +235,7 @@ export function NotificationToast({
       encrypted: t.category === "message",
       kind: "message" as const,
     })),
-    ...hintToasts,
-  ].slice(0, MAX_VISIBLE_TOASTS);
+  ];
 
   if (items.length === 0) return null;
 

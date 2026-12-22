@@ -256,6 +256,7 @@ export function AccountSettingsModal({
               <div className="input-shell">
                 <input
                   id="settings-new-username"
+                  name="newUsername"
                   className="input-control"
                   type="text"
                   autoComplete="username"
@@ -282,6 +283,7 @@ export function AccountSettingsModal({
                 <div className="input-shell">
                   <input
                     id="settings-uname-password"
+                    name="currentPassword"
                     className="input-control"
                     type={showUnamePw ? "text" : "password"}
                     autoComplete="current-password"
@@ -367,12 +369,16 @@ export function AccountSettingsModal({
                   <div className="input-shell">
                     <input
                       id="settings-curr-pw"
+                      name="currentPassword"
                       className="input-control"
                       type={showCurrPw ? "text" : "password"}
                       autoComplete="current-password"
                       placeholder="Current password"
                       value={currPassword}
-                      onChange={(e) => setCurrPassword(e.target.value)}
+                      onChange={(e) => {
+                        setCurrPassword(e.target.value);
+                        if (pwFeedback) setPwFeedback(null);
+                      }}
                     />
                     <button
                       type="button"
@@ -398,12 +404,16 @@ export function AccountSettingsModal({
                   <div className="input-shell">
                     <input
                       id="settings-new-pw"
+                      name="newPassword"
                       className="input-control"
                       type={showNextPw ? "text" : "password"}
                       autoComplete="new-password"
                       placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
                       value={nextPassword}
-                      onChange={(e) => setNextPassword(e.target.value)}
+                      onChange={(e) => {
+                        setNextPassword(e.target.value);
+                        if (pwFeedback) setPwFeedback(null);
+                      }}
                     />
                     <button
                       type="button"
@@ -417,19 +427,36 @@ export function AccountSettingsModal({
                 </div>
 
                 <div className="field-group">
-                  <label className="field-label" htmlFor="settings-confirm-pw">
-                    Confirm New Password
-                    <span className="field-required">*</span>
-                  </label>
+                  <div className="field-label-row">
+                    <label className="field-label" htmlFor="settings-confirm-pw">
+                      Confirm New Password
+                      <span className="field-required">*</span>
+                    </label>
+                    {confirmPassword && (
+                      <span
+                        className={`field-hint ${
+                          nextPassword === confirmPassword ? "field-hint--ok" : "field-hint--err"
+                        }`}
+                      >
+                        {nextPassword === confirmPassword
+                          ? "Passwords match"
+                          : "Passwords do not match"}
+                      </span>
+                    )}
+                  </div>
                   <div className="input-shell">
                     <input
                       id="settings-confirm-pw"
+                      name="confirmNewPassword"
                       className="input-control"
                       type={showNextPw ? "text" : "password"}
                       autoComplete="new-password"
                       placeholder="Re-enter new password"
                       value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        if (pwFeedback) setPwFeedback(null);
+                      }}
                     />
                   </div>
                 </div>

@@ -193,6 +193,24 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
     }
 }
 
+fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -223,11 +241,76 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_callback_query(path: &str) -> GoogleBrowserTokens {
+const ALLOWED_AUTH_DOMAINS: &[&str] = &[
+    "studio-9065238273-1cb46.firebaseapp.com",
+    "studio-9065238273-1cb46.web.app",
+];
+
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let len = u32::try_from(buf.len()).map_err(|_| "RNG buffer too large.".to_string())?;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("Failed to generate random OAuth state (0x{status:08X})."));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("Failed to open /dev/urandom: {e}"))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("Failed to read random OAuth state: {e}"))
+    }
+}
+
+fn generate_oauth_state() -> Result<String, String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 32];
+    fill_csprng(&mut bytes)?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_callback_query(path: &str) -> (GoogleBrowserTokens, Option<String>) {
     let mut id_token: Option<String> = None;
     let mut access_token: Option<String> = None;
     let mut conflict_provider: Option<String> = None;
     let mut link_email: Option<String> = None;
+    let mut returned_state: Option<String> = None;
     if let Some((_, query)) = path.split_once('?') {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -238,18 +321,22 @@ fn parse_callback_query(path: &str) -> GoogleBrowserTokens {
                         "accessToken" => access_token = Some(decoded),
                         "conflictProvider" => conflict_provider = Some(decoded),
                         "linkEmail" => link_email = Some(decoded),
+                        "state" => returned_state = Some(decoded),
                         _ => {}
                     }
                 }
             }
         }
     }
-    GoogleBrowserTokens {
-        id_token,
-        access_token,
-        conflict_provider,
-        link_email,
-    }
+    (
+        GoogleBrowserTokens {
+            id_token,
+            access_token,
+            conflict_provider,
+            link_email,
+        },
+        returned_state,
+    )
 }
 
 fn read_request_line(stream: &mut TcpStream) -> Option<(String, String)> {
@@ -308,6 +395,13 @@ async fn start_oauth_browser_auth(
         _ => return Err("Unsupported OAuth provider.".into()),
     };
 
+    let clean_auth_domain = auth_domain.trim().to_ascii_lowercase();
+    if !ALLOWED_AUTH_DOMAINS.contains(&clean_auth_domain.as_str()) {
+        return Err("Unsupported OAuth auth domain.".into());
+    }
+
+    let expected_state = generate_oauth_state()?;
+
     let session_seq = Arc::clone(&state.session_seq);
     let my_seq = session_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let app_handle = app.clone();
@@ -325,8 +419,12 @@ async fn start_oauth_browser_auth(
             .map_err(|e| format!("Failed to read callback port: {e}"))?
             .port();
 
+        let encoded_auth_domain = percent_encode(&clean_auth_domain);
+        let encoded_provider = percent_encode(&provider_name);
+        let encoded_api_key = percent_encode(&api_key);
+        let encoded_state = percent_encode(&expected_state);
         let live_url = format!(
-            "https://{auth_domain}/google-auth.html?provider={provider_name}&port={port}&apiKey={api_key}"
+            "https://{encoded_auth_domain}/google-auth.html?provider={encoded_provider}&port={port}&apiKey={encoded_api_key}&state={encoded_state}"
         );
         open_system_browser(&app_handle, &live_url, prefer_custom_tab)?;
 
@@ -338,11 +436,27 @@ async fn start_oauth_browser_auth(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if let Some((method, path)) = read_request_line(&mut stream) {
-                        if method == "GET" && path.starts_with("/callback") {
-                            let tokens = parse_callback_query(&path);
+                        let route_path = path.split_once('?').map(|(p, _)| p).unwrap_or(&path);
+                        if method == "GET" && route_path == "/callback" {
+                            let (tokens, returned_state) = parse_callback_query(&path);
+                            let state_ok = returned_state
+                                .as_deref()
+                                .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+                            if !state_ok {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid OAuth state");
+                                continue;
+                            }
                             send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_SUCCESS_HTML);
                             return Ok(tokens);
-                        } else if method == "GET" && path.starts_with("/cancel") {
+                        } else if method == "GET" && route_path == "/cancel" {
+                            let (_, returned_state) = parse_callback_query(&path);
+                            let state_ok = returned_state
+                                .as_deref()
+                                .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+                            if !state_ok {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid OAuth state");
+                                continue;
+                            }
                             send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_CANCEL_HTML);
                             return Err("Sign-in was cancelled.".into());
                         } else {
@@ -484,8 +598,18 @@ fn configure_desktop_webview(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init());
+    let builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+
+    let builder = builder.plugin(tauri_plugin_opener::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder

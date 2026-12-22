@@ -272,6 +272,7 @@ export function SelfDmView({
   const highlightTimerRef = useRef<number | null>(null);
   const prevCountRef = useRef(messages.length);
   const pendingFilesRef = useRef<PendingFile[]>([]);
+  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
 
   pendingFilesRef.current = pendingFiles;
 
@@ -372,16 +373,23 @@ export function SelfDmView({
   const scrollToMessage = (id: string) => {
     setFilterMode("all");
     setSearchQuery("");
-    window.requestAnimationFrame(() => {
-      const node = document.getElementById(`dm-msg-${id}`);
-      if (node) {
-        node.scrollIntoView({ behavior: "smooth", block: "center" });
-        setHighlightedId(id);
-        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
-        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
-      }
-    });
+    setPendingScrollId(id);
   };
+
+  useEffect(() => {
+    if (!pendingScrollId) return;
+    if (filterMode !== "all" || searchQuery !== "") return;
+    const node = document.getElementById(`dm-msg-${pendingScrollId}`);
+    if (node) {
+      node.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedId(pendingScrollId);
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      setPendingScrollId(null);
+    } else if (vaultStatus === "unlocked" && !messages.some((m) => m.id === pendingScrollId)) {
+      setPendingScrollId(null);
+    }
+  }, [pendingScrollId, filterMode, searchQuery, messages, vaultStatus]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -416,7 +424,14 @@ export function SelfDmView({
     }
 
     if (accepted.length > 0) {
-      setPendingFiles((prev) => [...prev, ...accepted].slice(0, 6));
+      setPendingFiles((prev) => {
+        const combined = [...prev, ...accepted];
+        const kept = combined.slice(0, 6);
+        for (const dropped of combined.slice(6)) {
+          if (dropped.previewUrl) URL.revokeObjectURL(dropped.previewUrl);
+        }
+        return kept;
+      });
     }
   };
 
@@ -495,27 +510,62 @@ export function SelfDmView({
     }
 
     try {
-      await onSendMessage(trimmed, filesToSend, replyToSend, (label, pct) => {
+      const sendPromise = onSendMessage(trimmed, filesToSend, replyToSend, (label, pct) => {
         setUploadState({ label, pct });
       });
-      if (!wasTextOnly) {
+      if (wasTextOnly) {
+        let timerId: number | null = null;
+        const outcome = await Promise.race([
+          sendPromise.then(
+            () => ({ status: "ok" as const }),
+            (err) => ({ status: "err" as const, err })
+          ),
+          new Promise<{ status: "timeout" }>((resolve) => {
+            timerId = window.setTimeout(() => resolve({ status: "timeout" }), 8_000);
+          }),
+        ]);
+        if (timerId !== null) window.clearTimeout(timerId);
+        if (outcome.status === "timeout") {
+          emitUiHint(
+            "Still syncing",
+            "Message queued locally while waiting for Firestore.",
+            "warning"
+          );
+          void sendPromise.catch((err) => {
+            emitUiHint(
+              "Send failed",
+              err instanceof Error ? err.message : "Failed to send encrypted message.",
+              "warning"
+            );
+          });
+        } else if (outcome.status === "err") {
+          setDraft((prev) => (prev ? prev : prevDraft));
+          setReplyTarget((prev) => prev ?? prevReply);
+          setComposerError(
+            outcome.err instanceof Error
+              ? outcome.err.message
+              : "Failed to send encrypted message."
+          );
+        } else if (isFiltered) {
+          setFilterMode("all");
+          setSearchQuery("");
+          setSearchOpen(false);
+        }
+      } else {
+        await sendPromise;
         setDraft("");
         setReplyTarget(null);
         for (const pf of pendingFiles) {
           if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
         }
         setPendingFiles([]);
-      }
-      if (isFiltered) {
-        setFilterMode("all");
-        setSearchQuery("");
-        setSearchOpen(false);
+        if (isFiltered) {
+          setFilterMode("all");
+          setSearchQuery("");
+          setSearchOpen(false);
+        }
       }
     } catch (err) {
-      if (wasTextOnly) {
-        setDraft(prevDraft);
-        setReplyTarget(prevReply);
-      }
       setComposerError(err instanceof Error ? err.message : "Failed to send encrypted message.");
     } finally {
       setSending(false);
@@ -549,7 +599,11 @@ export function SelfDmView({
     const trimmed = noteDraft.trim();
     setNoteEditingId(null);
     setNoteDraft("");
-    await onSaveNote(id, trimmed || undefined);
+    try {
+      await onSaveNote(id, trimmed || undefined);
+    } catch (err) {
+      emitUiHint("Note error", err instanceof Error ? err.message : "Could not save note.", "warning");
+    }
   };
 
   const startEditing = (msg: SelfMessage) => {
@@ -581,7 +635,9 @@ export function SelfDmView({
 
   const handleRequestDelete = (msg: SelfMessage) => {
     if (skipDeleteConfirm) {
-      void onDeleteMessage(msg);
+      void onDeleteMessage(msg).catch((err) => {
+        emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
+      });
       return;
     }
     setDontShowAgain(false);
@@ -594,7 +650,11 @@ export function SelfDmView({
     const target = pendingDelete;
     setPendingDelete(null);
     setDontShowAgain(false);
-    await onDeleteMessage(target);
+    try {
+      await onDeleteMessage(target);
+    } catch (err) {
+      emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
+    }
   };
 
   const handleCopy = async (msg: SelfMessage) => {
@@ -767,7 +827,9 @@ export function SelfDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
-            void onTogglePin(msg.id);
+            void onTogglePin(msg.id).catch((err) => {
+              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+            });
             setMenuState(null);
           }}
         >
@@ -841,7 +903,7 @@ export function SelfDmView({
               </div>
               <span className="dash-dm-header-sub">
                 <Lock size={10} strokeWidth={2.2} aria-hidden="true" />
-                <span>Saved space · End-to-end encrypted</span>
+                <span>Saved space · E2EE</span>
               </span>
             </div>
           </div>
@@ -1526,7 +1588,9 @@ export function SelfDmView({
                                         onClick={() => {
                                           setNoteEditingId(null);
                                           setNoteDraft("");
-                                          void onSaveNote(msg.id, undefined);
+                                          void onSaveNote(msg.id, undefined).catch((err) => {
+                                            emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
+                                          });
                                         }}
                                       >
                                         Remove
@@ -1595,7 +1659,11 @@ export function SelfDmView({
                               className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
                               data-tooltip={msg.pinned ? "Unpin" : "Pin"}
                               aria-label={msg.pinned ? "Unpin message" : "Pin message"}
-                              onClick={() => void onTogglePin(msg.id)}
+                              onClick={() =>
+                                void onTogglePin(msg.id).catch((err) => {
+                                  emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+                                })
+                              }
                             >
                               {msg.pinned ? (
                                 <PinOff size={13} strokeWidth={2} />

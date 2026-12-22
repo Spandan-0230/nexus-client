@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
-    "firebase": "^13.4.0",
+    "firebase": "^13.5.1",
     "lucide-react": "^0.511.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",

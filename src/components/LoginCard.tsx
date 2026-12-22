@@ -669,6 +669,7 @@ export function LoginCard({
                   <div className="input-shell">
                     <input
                       id="auth-email"
+                      name="email"
                       className="input-control"
                       type="email"
                       autoComplete="email"
@@ -695,6 +696,7 @@ export function LoginCard({
                   <div className="input-shell">
                     <input
                       id="auth-username"
+                      name="username"
                       className="input-control"
                       type="text"
                       autoComplete="username"
@@ -805,6 +807,7 @@ export function LoginCard({
                   <div className="input-shell">
                     <input
                       id="auth-password"
+                      name="password"
                       className="input-control"
                       type={showPassword ? "text" : "password"}
                       autoComplete={
@@ -852,6 +855,7 @@ export function LoginCard({
                   <div className="input-shell">
                     <input
                       id="auth-confirm-password"
+                      name="confirmPassword"
                       className="input-control"
                       type={showPassword ? "text" : "password"}
                       autoComplete="new-password"
@@ -867,10 +871,14 @@ export function LoginCard({
               )}
 
               {mode === "login" && (
-                <label
-                  className="checkbox-row"
-                  onClick={() => setRememberMe((prev) => !prev)}
-                >
+                <label className="checkbox-row" htmlFor="auth-remember">
+                  <input
+                    id="auth-remember"
+                    name="rememberMe"
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                  />
                   <span className={`checkbox-box ${rememberMe ? "is-checked" : ""}`}>
                     {rememberMe && <Check size={12} strokeWidth={3} />}
                   </span>

@@ -544,12 +544,26 @@ input {
 
 /* Custom Checkbox with Electric Green accent */
 .checkbox-row {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 9px;
   cursor: pointer;
   width: fit-content;
   margin-top: 2px;
+}
+
+.checkbox-row input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.checkbox-row input:focus-visible + .checkbox-box {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
 }
 
 .checkbox-box {
@@ -1883,14 +1897,14 @@ input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
 .dash-main-header-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -2025,6 +2039,10 @@ input {
   color: var(--mono-text);
   font-size: 12px;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   cursor: pointer;
   transition: border-color 0.12s ease-out, background 0.12s ease-out;
 }
@@ -2216,6 +2234,7 @@ input {
 }
 
 .dash-context-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3807,6 +3826,7 @@ input {
 
 /* Right Info Panel for Self-DM */
 .dash-profile-summary-card {
+  flex-shrink: 0;
   padding: 16px;
   border-radius: 10px;
   background: var(--mono-container);
@@ -3875,11 +3895,15 @@ input {
 }
 
 .dash-pinned-section {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: max-content;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.dash-pinned-section > * {
+  flex-shrink: 0;
 }
 
 .dash-pinned-head {
@@ -3892,6 +3916,7 @@ input {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  max-height: 280px;
   overflow-y: auto;
 }
 
@@ -3961,6 +3986,7 @@ input {
 }
 
 .dash-local-note {
+  flex-shrink: 0;
   margin-top: 0;
   padding-top: 8px;
   border-top: 1px solid var(--mono-outline);
@@ -4008,6 +4034,7 @@ input {
 }
 
 .dash-recovery-row-btn {
+  flex-shrink: 0;
   margin-top: auto;
   width: 100%;
   padding: 8px 10px;
@@ -4947,6 +4974,7 @@ input {
 }
 
 .dash-safety-card {
+  flex-shrink: 0;
   padding: 13px;
   border-radius: 10px;
   background: var(--mono-container);
@@ -4978,11 +5006,13 @@ input {
   background: #070709;
   border: 1px solid rgba(255, 255, 255, 0.1);
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-  font-size: 11px;
-  line-height: 17px;
-  letter-spacing: 0.05em;
+  font-size: 10.5px;
+  line-height: 16px;
+  letter-spacing: 0.04em;
   color: #ffffff;
-  word-break: break-all;
+  text-align: center;
+  word-break: normal;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 
