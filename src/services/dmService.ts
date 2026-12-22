@@ -20,16 +20,15 @@ import {
   enableNetwork,
   getDoc,
   getDocs,
-  increment,
   limit,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
-  writeBatch,
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
@@ -1964,23 +1963,51 @@ export async function sendDmMessage(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    const convPatch = {
+    const baseConvPatch = {
       lastMessageAt: now,
       lastMessageId: msgId,
       lastMessageSenderUid: myUid,
       lastMessagePreview: previewEnvelope,
-      [`unreadCounts.${peerUid}`]: increment(1),
       [`unreadCounts.${myUid}`]: 0,
       [`lastReadAt.${myUid}`]: now,
       [`typing.${myUid}`]: 0,
       updatedAt: serverTimestamp(),
     };
 
-    stage = "batch_commit";
-    const batch = writeBatch(db);
-    batch.set(msgRef, msgDocData);
-    batch.update(convRef, convPatch);
-    await batch.commit();
+    // Atomic transaction reads fresh peer unreadCount and writes a plain integer
+    // (avoids FieldValue.increment sentinel issues with nested-map Firestore rules
+    // AND eliminates TOCTOU races when the peer reads concurrently).
+    stage = "tx_commit";
+    await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(convRef);
+      if (!freshSnap.exists()) {
+        throw new Error("Conversation was removed before sending.");
+      }
+      const freshData = freshSnap.data();
+      const freshStatus = parseDmStatus(freshData?.status);
+      if (freshStatus === "blocked") {
+        throw new Error("Cannot send messages in a blocked conversation.");
+      }
+      if (freshStatus === "declined") {
+        throw new Error("This message request was declined.");
+      }
+      const unreadMap =
+        freshData?.unreadCounts && typeof freshData.unreadCounts === "object"
+          ? (freshData.unreadCounts as Record<string, unknown>)
+          : {};
+      const rawPeerUnread = unreadMap[peerUid];
+      const existingUnreadPeer =
+        typeof rawPeerUnread === "number" && Number.isFinite(rawPeerUnread) && rawPeerUnread >= 0
+          ? Math.floor(rawPeerUnread)
+          : 0;
+      const nextPeerUnread = existingUnreadPeer + 1;
+
+      tx.set(msgRef, msgDocData);
+      tx.update(convRef, {
+        ...baseConvPatch,
+        [`unreadCounts.${peerUid}`]: nextPeerUnread,
+      });
+    });
 
     // Wake recipient's phone/device even if Nexus is closed or locked (privacy-safe metadata only)
     triggerRemotePush({
