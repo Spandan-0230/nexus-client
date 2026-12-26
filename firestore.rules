@@ -283,22 +283,21 @@ service cloud.firestore {
              !msgId.matches('.*/.*');
     }
 
-    // Verify referenced latest message exists after write/batch and belongs to caller
-    function hasAuthoredMessageAfter(convId, msgId) {
+    // Verify referenced latest message is newly created in this write/batch and belongs to caller.
+    // Callers must validate msgId via isValidMsgId(msgId) before invoking.
+    function hasAuthoredMessageAfter(convId, msgId, uid) {
       let msgPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(msgId);
-      return isValidMsgId(msgId) &&
-             getAfter(msgPath).data.authorUid == request.auth.uid;
+      return !exists(msgPath) &&
+             getAfter(msgPath).data.authorUid == uid;
     }
 
-    // Validate bounded participant-keyed non-negative integer maps (lastReadAt, unreadCounts, typing).
-    // Allows size < 2 on update so surviving participants keep working after server purges a deleted peer's keys.
-    function isValidParticipantIntMap(m, participants, exactTwo) {
+    // Validate exact 2-participant non-negative integer maps on conversation create.
+    function isValidParticipantIntMap(m, participants, p0, p1) {
       return m is map &&
+             m.size() == 2 &&
              m.keys().hasOnly(participants) &&
-             m.size() <= 2 &&
-             (!exactTwo || (m.size() == 2 && m.keys().hasAll(participants))) &&
-             (!(participants[0] in m) || (m[participants[0]] is int && m[participants[0]] >= 0)) &&
-             (!(participants[1] in m) || (m[participants[1]] is int && m[participants[1]] >= 0));
+             m[p0] is int && m[p0] >= 0 &&
+             m[p1] is int && m[p1] >= 0;
     }
 
     // ===============================================================
@@ -570,8 +569,8 @@ service cloud.firestore {
     function isValidPreviewEnvelope(env) {
       let envFields = ['v', 'alg', 'iv', 'ct'];
       return env is map &&
+             env.size() == 4 &&
              env.keys().hasOnly(envFields) &&
-             env.keys().hasAll(envFields) &&
              env.v is int &&
              env.v == 1 &&
              env.alg is string &&
@@ -625,7 +624,7 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
-    function isValidConversation(data, convId, isCreate) {
+    function isValidConversation(data, convId) {
       let allowedFields = [
         'id',
         'participants',
@@ -643,49 +642,51 @@ service cloud.firestore {
         'createdAt',
         'updatedAt'
       ];
-      return hasOnlyAllowedFields(allowedFields) &&
-             hasRequiredFields(allowedFields) &&
+      let parts = data.participants;
+      return data.size() == 15 &&
+             data.keys().hasOnly(allowedFields) &&
              data.id is string &&
              data.id == convId &&
-             data.participants is list &&
-             data.participants.size() == 2 &&
-             data.participants[0] is string &&
-             data.participants[1] is string &&
-             data.participants[0].size() >= 1 &&
-             data.participants[0].size() <= 128 &&
-             data.participants[1].size() >= 1 &&
-             data.participants[1].size() <= 128 &&
-             data.participants[0] < data.participants[1] &&
-             convId == data.participants[0] + '_' + data.participants[1] &&
-             request.auth.uid in data.participants &&
+             parts is list &&
+             parts.size() == 2 &&
+             isValidConversationCreateBody(data, convId, parts);
+    }
+
+    function isValidConversationCreateBody(data, convId, parts) {
+      let p0 = parts[0];
+      let p1 = parts[1];
+      let uid = request.auth.uid;
+      return p0 is string &&
+             p1 is string &&
+             p0.size() >= 1 &&
+             p0.size() <= 128 &&
+             p1.size() >= 1 &&
+             p1.size() <= 128 &&
+             p0 < p1 &&
+             convId == p0 + '_' + p1 &&
+             uid in parts &&
              data.initiatorUid is string &&
-             data.initiatorUid in data.participants &&
+             data.initiatorUid in parts &&
              data.recipientUid is string &&
-             data.recipientUid in data.participants &&
+             data.recipientUid in parts &&
              data.recipientUid != data.initiatorUid &&
              data.status is string &&
              data.status in ['pending', 'accepted', 'declined', 'blocked'] &&
              ((data.status == 'blocked' &&
                data.blockedBy is string &&
-               data.blockedBy in data.participants) ||
+               data.blockedBy in parts) ||
               (data.status != 'blocked' && data.blockedBy == null)) &&
              data.lastMessageAt is int &&
              data.lastMessageAt >= 0 &&
-             (data.lastMessageId == null ||
-              (data.lastMessageId is string &&
-               data.lastMessageId.size() >= 1 &&
-               data.lastMessageId.size() <= 128 &&
-               data.lastMessageId != '.' &&
-               data.lastMessageId != '..' &&
-               !data.lastMessageId.matches('.*/.*'))) &&
+             (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
              (data.lastMessageSenderUid == null ||
               (data.lastMessageSenderUid is string &&
-               data.lastMessageSenderUid in data.participants)) &&
+               data.lastMessageSenderUid in parts)) &&
              (data.lastMessagePreview == null ||
               isValidPreviewEnvelope(data.lastMessagePreview)) &&
-             isValidParticipantIntMap(data.lastReadAt, data.participants, isCreate) &&
-             isValidParticipantIntMap(data.unreadCounts, data.participants, isCreate) &&
-             isValidParticipantIntMap(data.typing, data.participants, isCreate) &&
+             isValidParticipantIntMap(data.lastReadAt, parts, p0, p1) &&
+             isValidParticipantIntMap(data.unreadCounts, parts, p0, p1) &&
+             isValidParticipantIntMap(data.typing, parts, p0, p1) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -706,23 +707,22 @@ service cloud.firestore {
              data.typing[data.recipientUid] == 0;
     }
 
-    function isValidConversationStatusTransition() {
-      let oldStatus = resource.data.status;
-      let newStatus = request.resource.data.status;
-      let oldBlockedBy = resource.data.blockedBy;
-      let newBlockedBy = request.resource.data.blockedBy;
+    function isValidConversationStatusTransition(data, prev, uid) {
+      let oldStatus = prev.status;
+      let newStatus = data.status;
+      let oldBlockedBy = prev.blockedBy;
+      let newBlockedBy = data.blockedBy;
       return (newStatus == oldStatus && newBlockedBy == oldBlockedBy) ||
              (oldStatus != 'blocked' &&
               newStatus == 'blocked' &&
-              newBlockedBy == request.auth.uid) ||
+              newBlockedBy == uid) ||
              (oldStatus == 'blocked' &&
-              newStatus != 'blocked' &&
-              request.auth.uid == oldBlockedBy &&
-              newBlockedBy == null &&
-              newStatus in ['pending', 'accepted', 'declined']) ||
+              newStatus in ['pending', 'accepted', 'declined'] &&
+              uid == oldBlockedBy &&
+              newBlockedBy == null) ||
              (oldStatus == 'pending' &&
               newStatus in ['accepted', 'declined'] &&
-              request.auth.uid == resource.data.recipientUid &&
+              uid == prev.recipientUid &&
               newBlockedBy == null) ||
              (oldStatus == 'accepted' &&
               newStatus == 'declined' &&
@@ -732,76 +732,160 @@ service cloud.firestore {
               newBlockedBy == null);
     }
 
-    function isValidMissingLastMessageUpdate(convId) {
-      let oldId = resource.data.lastMessageId;
-      let newId = request.resource.data.lastMessageId;
+    function isValidRollbackMessage(convId, newId, senderUid, parts) {
+      let newMsgPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(newId);
+      return existsAfter(newMsgPath) &&
+             senderUid == getAfter(newMsgPath).data.authorUid &&
+             senderUid in parts;
+    }
+
+    function isValidMissingLastMessageUpdate(convId, data, prev, parts) {
+      let oldId = prev.lastMessageId;
+      let newId = data.lastMessageId;
       let oldMsgMissing = isValidMsgId(oldId) &&
                           !existsAfter(/databases/$(database)/documents/conversations/$(convId)/messages/$(oldId));
       let cleared = newId == null &&
-                    request.resource.data.lastMessageSenderUid == null &&
-                    request.resource.data.lastMessagePreview == null &&
-                    request.resource.data.lastMessageAt == 0;
+                    data.lastMessageSenderUid == null &&
+                    data.lastMessagePreview == null &&
+                    data.lastMessageAt == 0;
       let rolledBack = isValidMsgId(newId) &&
                        newId != oldId &&
-                       existsAfter(/databases/$(database)/documents/conversations/$(convId)/messages/$(newId)) &&
-                       request.resource.data.lastMessageSenderUid ==
-                         getAfter(/databases/$(database)/documents/conversations/$(convId)/messages/$(newId)).data.authorUid &&
-                       (request.resource.data.lastMessagePreview == null ||
-                        isValidPreviewEnvelope(request.resource.data.lastMessagePreview)) &&
-                       request.resource.data.lastMessageAt is int &&
-                       request.resource.data.lastMessageAt >= 0;
+                       isValidRollbackMessage(convId, newId, data.lastMessageSenderUid, parts);
       return oldMsgMissing && (cleared || rolledBack);
     }
 
-    function isValidConversationMessageMetaUpdate(convId) {
-      let changed = request.resource.data.diff(resource.data).affectedKeys()
-        .hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
-      let peerUid = resource.data.participants[0] == request.auth.uid
-        ? resource.data.participants[1]
-        : resource.data.participants[0];
-      let peerUnreadChanged = peerUid in request.resource.data.unreadCounts
-        .diff(resource.data.unreadCounts).affectedKeys();
-      let normalUpdate =
-        resource.data.status in ['pending', 'accepted'] &&
-        request.resource.data.status in ['pending', 'accepted'] &&
-        request.resource.data.lastMessageId is string &&
-        request.resource.data.lastMessageSenderUid == request.auth.uid &&
-        (request.resource.data.lastMessageId != resource.data.lastMessageId
-          ? hasAuthoredMessageAfter(convId, request.resource.data.lastMessageId)
-          : (resource.data.lastMessageSenderUid == request.auth.uid &&
-             request.resource.data.lastMessageAt == resource.data.lastMessageAt));
-      return !changed || normalUpdate || (!peerUnreadChanged && isValidMissingLastMessageUpdate(convId));
+    function peerUnreadChanged(data, prev, uid, parts) {
+      let peerUid = parts[0] == uid ? parts[1] : parts[0];
+      return prev.unreadCounts is map &&
+             data.unreadCounts is map &&
+             peerUid in data.unreadCounts.diff(prev.unreadCounts).affectedKeys();
     }
 
-    function isValidConversationUnreadUpdate() {
-      let oldCounts = resource.data.unreadCounts;
-      let newCounts = request.resource.data.unreadCounts;
+    function isValidConversationMetaCheck(convId, data, prev, parts, uid, unreadChanged) {
+      let isOpen = prev.status in ['pending', 'accepted'] && data.status in ['pending', 'accepted'];
+      let newId = data.lastMessageId;
+      let isNewMsg = newId is string && newId != prev.lastMessageId;
+      let normalUpdate = isOpen &&
+                         newId is string &&
+                         data.lastMessageSenderUid == uid &&
+                         (isNewMsg
+                           ? hasAuthoredMessageAfter(convId, newId, uid)
+                           : (prev.lastMessageSenderUid == uid &&
+                              data.lastMessageAt == prev.lastMessageAt));
+      return normalUpdate ||
+             (!(unreadChanged && peerUnreadChanged(data, prev, uid, parts)) &&
+              isValidMissingLastMessageUpdate(convId, data, prev, parts));
+    }
+
+    function isValidParticipantMapSelfDiff(newMap, oldMap, uid) {
+      let diffKeys = newMap.diff(oldMap).affectedKeys();
+      return diffKeys.hasOnly([uid]) &&
+             (!(uid in diffKeys) || (uid in newMap && newMap[uid] is int && newMap[uid] >= 0));
+    }
+
+    // Allows map size < 2 on update so surviving participants keep working after a deleted peer's keys are purged.
+    function isValidParticipantMapSelfUpdate(newMap, oldMap, uid) {
+      return oldMap is map &&
+             newMap is map &&
+             newMap.size() <= 2 &&
+             isValidParticipantMapSelfDiff(newMap, oldMap, uid);
+    }
+
+    function isValidConversationUnreadDiff(data, prev, uid, peerUid) {
+      let oldCounts = prev.unreadCounts;
+      let newCounts = data.unreadCounts;
       let diffKeys = newCounts.diff(oldCounts).affectedKeys();
-      let peerUid = resource.data.participants[0] == request.auth.uid
-        ? resource.data.participants[1]
-        : resource.data.participants[0];
       let oldPeerCount = peerUid in oldCounts ? oldCounts[peerUid] : 0;
-      let myOk = !(request.auth.uid in diffKeys) ||
-                 (request.auth.uid in newCounts &&
-                  newCounts[request.auth.uid] == 0);
+      let myOk = !(uid in diffKeys) ||
+                 (uid in newCounts &&
+                  newCounts[uid] is int &&
+                  newCounts[uid] == 0);
       let peerOk = !(peerUid in diffKeys) || (
-                     resource.data.status in ['pending', 'accepted'] &&
-                     request.resource.data.status in ['pending', 'accepted'] &&
-                     request.resource.data.lastMessageSenderUid == request.auth.uid &&
-                     request.resource.data.lastMessageId is string &&
-                     request.resource.data.lastMessageId != resource.data.lastMessageId &&
+                     prev.status in ['pending', 'accepted'] &&
+                     data.status in ['pending', 'accepted'] &&
+                     data.lastMessageSenderUid == uid &&
+                     data.lastMessageId is string &&
+                     data.lastMessageId != prev.lastMessageId &&
+                     oldPeerCount is int &&
+                     oldPeerCount >= 0 &&
                      peerUid in newCounts &&
+                     newCounts[peerUid] is int &&
                      newCounts[peerUid] == oldPeerCount + 1
                    );
-      return diffKeys.hasOnly([request.auth.uid, peerUid]) && myOk && peerOk;
+      return diffKeys.hasOnly([uid, peerUid]) && myOk && peerOk;
     }
 
-    function isValidConversationMapUpdates() {
-      let readDiff = request.resource.data.lastReadAt.diff(resource.data.lastReadAt).affectedKeys();
-      let typingDiff = request.resource.data.typing.diff(resource.data.typing).affectedKeys();
-      return readDiff.hasOnly([request.auth.uid]) &&
-             typingDiff.hasOnly([request.auth.uid]) &&
-             isValidConversationUnreadUpdate();
+    function isValidConversationUnreadUpdate(data, prev, uid, peerUid) {
+      return prev.unreadCounts is map &&
+             data.unreadCounts is map &&
+             data.unreadCounts.size() <= 2 &&
+             isValidConversationUnreadDiff(data, prev, uid, peerUid);
+    }
+
+    function isValidConversationFieldsUpdate(data, parts, affected) {
+      return (!('lastMessageAt' in affected) || (data.lastMessageAt is int && data.lastMessageAt >= 0)) &&
+             (!('lastMessageId' in affected) || data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
+             (!('lastMessageSenderUid' in affected) || data.lastMessageSenderUid == null || (data.lastMessageSenderUid is string && data.lastMessageSenderUid in parts)) &&
+             (!('lastMessagePreview' in affected) || data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview));
+    }
+
+    function isValidConversationUpdateBody(convId, data, prev, parts, uid) {
+      let allFields = [
+        'id',
+        'participants',
+        'initiatorUid',
+        'recipientUid',
+        'status',
+        'blockedBy',
+        'lastMessageAt',
+        'lastMessageId',
+        'lastMessageSenderUid',
+        'lastMessagePreview',
+        'lastReadAt',
+        'unreadCounts',
+        'typing',
+        'createdAt',
+        'updatedAt'
+      ];
+      let mutableFields = [
+        'status',
+        'blockedBy',
+        'lastMessageAt',
+        'lastMessageId',
+        'lastMessageSenderUid',
+        'lastMessagePreview',
+        'lastReadAt',
+        'unreadCounts',
+        'typing',
+        'updatedAt'
+      ];
+      let affected = data.diff(prev).affectedKeys();
+      let peerUid = parts[0] == uid ? parts[1] : parts[0];
+      let statusChanged = affected.hasAny(['status', 'blockedBy']);
+      let metaChanged = affected.hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
+      let unreadChanged = 'unreadCounts' in affected;
+      return data.size() == 15 &&
+             data.keys().hasOnly(allFields) &&
+             affected.hasOnly(mutableFields) &&
+             data.createdAt == prev.createdAt &&
+             data.updatedAt is timestamp &&
+             (!statusChanged || isValidConversationStatusTransition(data, prev, uid)) &&
+             isValidConversationFieldsUpdate(data, parts, affected) &&
+             (!metaChanged || isValidConversationMetaCheck(convId, data, prev, parts, uid, unreadChanged)) &&
+             (!('lastReadAt' in affected) || isValidParticipantMapSelfUpdate(data.lastReadAt, prev.lastReadAt, uid)) &&
+             (!('typing' in affected) || isValidParticipantMapSelfUpdate(data.typing, prev.typing, uid)) &&
+             (!unreadChanged || isValidConversationUnreadUpdate(data, prev, uid, peerUid));
+    }
+
+    function isValidConversationUpdate(convId) {
+      let data = request.resource.data;
+      let prev = resource.data;
+      let uid = request.auth.uid;
+      let parts = prev.participants;
+      return parts is list &&
+             parts.size() == 2 &&
+             uid in parts &&
+             isValidConversationUpdateBody(convId, data, prev, parts, uid);
     }
 
     function isValidDmMessage(data) {
@@ -1067,17 +1151,11 @@ service cloud.firestore {
 
       allow create: if isAuthenticated() &&
                       isParticipantInConvId(convId) &&
-                      isValidConversation(request.resource.data, convId, true) &&
+                      isValidConversation(request.resource.data, convId) &&
                       isValidConversationCreateState(request.resource.data);
 
       allow update: if isAuthenticated() &&
-                      request.auth.uid in resource.data.participants &&
-                      areImmutableFieldsUnchanged(['id', 'participants', 'initiatorUid', 'recipientUid', 'createdAt']) &&
-                      request.resource.data.createdAt == resource.data.createdAt &&
-                      isValidConversation(request.resource.data, convId, false) &&
-                      isValidConversationStatusTransition() &&
-                      isValidConversationMessageMetaUpdate(convId) &&
-                      isValidConversationMapUpdates();
+                      isValidConversationUpdate(convId);
 
       allow delete: if false;
 
