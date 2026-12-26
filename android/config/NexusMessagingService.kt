@@ -1,6 +1,7 @@
 package com.spandan.nexus
 
 import android.app.NotificationChannel
+import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
@@ -73,6 +74,8 @@ class NexusMessagingService : FirebaseMessagingService() {
     const val CHANNEL_MESSAGES = "nexus_messages"
     const val CHANNEL_REQUESTS = "nexus_friend_requests"
     const val CHANNEL_SOCIAL = "nexus_social"
+    const val GROUP_DMS = "nexus_group_dms"
+    const val PREFS_DM_CHANNELS = "nexus_dm_channel_names"
 
     const val ACTION_OPEN_CONVERSATION = "com.spandan.nexus.OPEN_CONVERSATION"
     const val EXTRA_CONVERSATION_ID = "conversationId"
@@ -124,6 +127,14 @@ class NexusMessagingService : FirebaseMessagingService() {
       if (convId.isEmpty()) return null
       return context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE)
         .getString(convId, null)
+    }
+
+    fun loadConversationDisplayName(context: Context, convId: String): String? {
+      if (convId.isEmpty()) return null
+      return context.getSharedPreferences(PREFS_DM_CHANNELS, Context.MODE_PRIVATE)
+        .getString(convId, null)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
     }
 
     /**
@@ -539,9 +550,66 @@ class NexusMessagingService : FirebaseMessagingService() {
       manager.notify(summaryId, summary)
     }
 
+    fun ensureDmChannelGroup(context: Context) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+      try {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannelGroup(NotificationChannelGroup(GROUP_DMS, "Direct Messages"))
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to create DM channel group: ${e.message}")
+      }
+    }
+
+    /**
+     * Registers or updates a dedicated per-person Android NotificationChannel under
+     * the "Direct Messages" group so users can toggle alerts/sounds per contact in
+     * Android System Settings -> Apps -> Nexus -> Notifications.
+     */
+    fun getOrCreateConversationChannel(
+      context: Context,
+      conversationId: String,
+      displayName: String = ""
+    ): String {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return CHANNEL_MESSAGES
+      val cleanId = conversationId.trim()
+      if (cleanId.isEmpty() || !TARGET_PATTERN.matches(cleanId)) return CHANNEL_MESSAGES
+      if (cleanId == "me" || cleanId.startsWith("friends:") || cleanId.startsWith("app:")) {
+        return CHANNEL_SOCIAL
+      }
+      val channelId = "nexus_dm_${hashSeed(cleanId).toString(16)}"
+      val prefs = context.getSharedPreferences(PREFS_DM_CHANNELS, Context.MODE_PRIVATE)
+      val cleanName = displayName.trim().take(48).ifEmpty { prefs.getString(cleanId, "") ?: "" }
+      if (cleanName.isNotEmpty()) {
+        prefs.edit().putString(cleanId, cleanName).apply()
+      }
+      val finalLabel = cleanName.ifEmpty { "Direct Message" }
+      try {
+        ensureDmChannelGroup(context)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return CHANNEL_MESSAGES
+        val existing = manager.getNotificationChannel(channelId)
+        if (existing == null || existing.name?.toString() != finalLabel) {
+          manager.createNotificationChannel(
+            NotificationChannel(channelId, finalLabel, NotificationManager.IMPORTANCE_HIGH).apply {
+              group = GROUP_DMS
+              description = "Messages from $finalLabel"
+              enableVibration(true)
+              enableLights(true)
+              lightColor = Color.WHITE
+              setShowBadge(true)
+            }
+          )
+        }
+        return channelId
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to create DM channel for $cleanId: ${e.message}")
+        return CHANNEL_MESSAGES
+      }
+    }
+
     fun ensureChannels(context: Context) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
       try {
+        ensureDmChannelGroup(context)
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_MESSAGES) == null) {
           manager.createNotificationChannel(
@@ -714,8 +782,15 @@ class NexusMessagingService : FirebaseMessagingService() {
 
     ensureChannels(applicationContext)
 
-    val title = (data["title"] ?: "Nexus").trim().take(120).ifEmpty { "Nexus" }
-    val senderName = (data["senderName"] ?: title).trim()
+    val cachedDisplayName = if (category == "message") {
+      loadConversationDisplayName(applicationContext, conversationId.ifEmpty { safeTarget })
+    } else {
+      null
+    }
+    val title = cachedDisplayName
+      ?: (data["title"] ?: "Nexus").trim().take(120).ifEmpty { "Nexus" }
+    val senderName = cachedDisplayName
+      ?: (data["senderName"] ?: title).trim()
     var body = (data["body"] ?: "New notification").trim().take(500)
 
     if (category == "message" && shouldShowPreview(applicationContext)) {
@@ -730,6 +805,11 @@ class NexusMessagingService : FirebaseMessagingService() {
     val channelId = when (category) {
       "friend_request_received" -> CHANNEL_REQUESTS
       "friend_request_accepted", "friend_request_sent", "friend_request_declined", "system" -> CHANNEL_SOCIAL
+      "message", "group_message" -> getOrCreateConversationChannel(
+        applicationContext,
+        conversationId.ifEmpty { safeTarget },
+        if (category == "group_message") title else senderName
+      )
       else -> CHANNEL_MESSAGES
     }
     val notifCategory = when (category) {

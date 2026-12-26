@@ -160,6 +160,9 @@ class MainActivity : TauriActivity() {
       pendingConversationId = convId
       Log.i(TAG, "Cold-start notification deep-link captured for conversationId=$convId")
     }
+
+    NexusUpdateJobService.ensureChannel(applicationContext)
+    NexusUpdateJobService.schedule(applicationContext)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -534,6 +537,7 @@ class MainActivity : TauriActivity() {
           }
         )
       }
+      NexusUpdateJobService.ensureChannel(applicationContext)
       channelEnsured.set(true)
     } catch (e: Exception) {
       Log.w(TAG, "Failed to create notification channels: ${e.message}")
@@ -835,6 +839,11 @@ class MainActivity : TauriActivity() {
       val channelId = when (normCat) {
         "friend_request_received" -> CHANNEL_REQUESTS
         "friend_request_accepted", "friend_request_sent", "friend_request_declined", "system" -> CHANNEL_SOCIAL
+        "message", "group_message" -> NexusMessagingService.getOrCreateConversationChannel(
+          this@MainActivity,
+          safeTarget,
+          safeTitle
+        )
         else -> CHANNEL_MESSAGES
       }
       val notifCategory = when (normCat) {
@@ -972,6 +981,15 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun syncConversationAvatar(convId: String, avatarDataUrl: String) {
       NexusMessagingService.saveConversationAvatar(applicationContext, convId.trim(), avatarDataUrl)
+    }
+
+    @JavascriptInterface
+    fun syncConversationChannel(convId: String, displayName: String) {
+      NexusMessagingService.getOrCreateConversationChannel(
+        applicationContext,
+        convId.trim(),
+        displayName.trim()
+      )
     }
 
     @JavascriptInterface

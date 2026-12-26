@@ -1499,7 +1499,7 @@ export function FriendDmView({
                 <div key={msg.id} className="dash-dm-entry-wrap">
                   {dateLabel && (
                     <div className="dash-dm-date-divider" role="separator">
-                      <span>{dateLabel}</span>
+                      <span>· {dateLabel} ·</span>
                     </div>
                   )}
 
@@ -1545,9 +1545,7 @@ export function FriendDmView({
 
                     <div className="dash-dm-row-main">
                       {isGrouped ? (
-                        <span className="dash-dm-gutter-time" aria-hidden="true">
-                          {msg.timestamp}
-                        </span>
+                        <span className="dash-dm-avatar-spacer" aria-hidden="true" />
                       ) : (
                         <Avatar
                           label={authorLabel}
@@ -1638,6 +1636,11 @@ export function FriendDmView({
                                   </span>
                                 )}
                               </div>
+                              {!isMine && isGrouped && (
+                                <span className="dash-dm-gutter-time" aria-hidden="true">
+                                  {msg.timestamp}
+                                </span>
+                              )}
                               {isMine && (() => {
                                 const rec = receiptTimes[msg.id];
                                 const deliveredLabel = isRead || isDelivered
@@ -1797,7 +1800,7 @@ export function FriendDmView({
                               onClick={() => startNoteEditing(msg)}
                               title="Private note — only visible to you"
                             >
-                              <StickyNote size={10.5} strokeWidth={2} />
+                              <FileText size={12} strokeWidth={1.9} />
                               <span className="dash-msg-note-text">{msg.note}</span>
                             </button>
                           )
@@ -1877,6 +1880,39 @@ export function FriendDmView({
                       </div>
                     )}
                   </MessageGestureItem>
+
+                  {pendingDelete?.id === msg.id && (
+                    <div className="dash-inline-delete-bar" role="alertdialog" aria-label="Confirm delete message">
+                      <span className="dash-inline-delete-label">
+                        <span className="dash-inline-delete-dot" aria-hidden="true" />
+                        <span>
+                          Delete &ldquo;
+                          {(pendingDelete.text || pendingDelete.attachments?.[0]?.name || "message").slice(0, 36)}
+                          &rdquo; for both?
+                        </span>
+                      </span>
+                      <div className="dash-inline-delete-actions">
+                        <button
+                          type="button"
+                          className="dash-inline-delete-keep"
+                          onClick={() => {
+                            setPendingDelete(null);
+                            setDontShowAgain(false);
+                          }}
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          className="dash-inline-delete-btn"
+                          autoFocus
+                          onClick={() => void handleConfirmDelete()}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -2119,59 +2155,6 @@ export function FriendDmView({
             {renderMenuItems(menuState.msg, false)}
           </div>
         ))}
-
-      {/* Delete confirmation */}
-      {pendingDelete && (
-        <div
-          className="modal-backdrop"
-          role="presentation"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) {
-              setPendingDelete(null);
-              setDontShowAgain(false);
-            }
-          }}
-        >
-          <div className="modal-card dash-confirm-card" role="dialog" aria-modal="true" aria-labelledby="del-fdm-title">
-            <div className="dash-confirm-head">
-              <h2 id="del-fdm-title">Delete message?</h2>
-              <p>This deletes your message for both participants.</p>
-            </div>
-            <div className="dash-confirm-preview">{pendingDelete.text}</div>
-            <label className="dash-confirm-check">
-              <input
-                type="checkbox"
-                checked={dontShowAgain}
-                onChange={(e) => setDontShowAgain(e.target.checked)}
-              />
-              <span className={`checkbox-box dash-confirm-box ${dontShowAgain ? "is-checked" : ""}`}>
-                {dontShowAgain && <Check size={11} strokeWidth={3} />}
-              </span>
-              <span>Don&apos;t show this again</span>
-            </label>
-            <div className="modal-actions dash-confirm-actions">
-              <button
-                type="button"
-                className="modal-secondary-btn dash-confirm-btn"
-                onClick={() => {
-                  setPendingDelete(null);
-                  setDontShowAgain(false);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="danger-btn dash-confirm-btn"
-                autoFocus
-                onClick={() => void handleConfirmDelete()}
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -2197,7 +2180,17 @@ export function FriendDmInfoPanel({
   const [nickDraft, setNickDraft] = useState(conversation.nickname || "");
   const [nickBusy, setNickBusy] = useState(false);
   const [muteMenuOpen, setMuteMenuOpen] = useState(false);
+  const [avatarPreviewOpen, setAvatarPreviewOpen] = useState(false);
   const [holdPct, setHoldPct] = useState(0);
+
+  useEffect(() => {
+    if (!avatarPreviewOpen) return;
+    const onEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setAvatarPreviewOpen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [avatarPreviewOpen]);
   const holdRafRef = useRef<number | null>(null);
   const holdStartRef = useRef(0);
 
@@ -2326,7 +2319,8 @@ export function FriendDmInfoPanel({
                 src={peerAvatarUrl}
                 className="dash-ci-avatar"
                 online={conversation.peerOnline}
-                ariaLabel={`${peerUsername} avatar`}
+                ariaLabel={peerAvatarUrl ? `Preview ${peerUsername}'s avatar` : `${peerUsername} avatar`}
+                onClick={peerAvatarUrl ? () => setAvatarPreviewOpen(true) : undefined}
               />
               <div className="dash-info-identity-copy">
                 <span className="dash-ci-kicker">CONTACT</span>
@@ -2600,6 +2594,33 @@ export function FriendDmInfoPanel({
             <UserMinus size={14} strokeWidth={1.9} className="dash-hold-remove-fg" />
             <span className="dash-hold-remove-fg">Hold to Remove Friend</span>
           </button>
+        </div>
+      )}
+
+      {avatarPreviewOpen && peerAvatarUrl && (
+        <div
+          className="att-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`@${peerUsername} profile picture`}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
+          }}
+        >
+          <div className="att-lightbox-bar">
+            <span className="att-lightbox-title">{peerLabel} · @{peerUsername}</span>
+            <div className="att-lightbox-actions">
+              <button
+                type="button"
+                className="att-lightbox-btn"
+                aria-label="Close preview"
+                onClick={() => setAvatarPreviewOpen(false)}
+              >
+                <X size={15} strokeWidth={2} />
+              </button>
+            </div>
+          </div>
+          <img src={peerAvatarUrl} alt={`@${peerUsername}`} className="att-lightbox-img nx-pfp-zoom-img" />
         </div>
       )}
     </aside>

@@ -59,6 +59,7 @@ export interface IncomingMessageNotificationInput {
   conversationId: string;
   senderUid: string;
   senderUsername: string;
+  senderNickname?: string | null;
   senderAvatarUrl?: string | null;
   currentUid: string;
   previewText: string;
@@ -812,12 +813,9 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
   toasts = [toast, ...toasts].slice(0, MAX_VISIBLE_TOASTS);
   emitToasts();
 
-  // On desktop, avoid spamming OS toast + in-app toast + chime simultaneously while
-  // the window is visible and focused; Android keeps its native notification bar alert.
-  const hasAndroidBridge = Boolean(
-    getAndroidBridge()?.showNotificationEx || getAndroidBridge()?.showNotification
-  );
-  if (!input.skipOsAlert && (hidden || hasAndroidBridge)) {
+  // Only post native OS notifications when the app is hidden/minimized/unfocused.
+  // When open & visible (Desktop OR Android), show ONLY the sleek in-app toast.
+  if (!input.skipOsAlert && hidden) {
     const tag = input.id ? `nexus-${input.category}-${input.id}` : `nexus-${input.category}-${convId || actionTarget}`;
     const rawMsgId =
       input.id && convId && input.id.startsWith(`${convId}:`)
@@ -845,16 +843,17 @@ export function notifyIncomingMessage(
 ): ToastNotification | null {
   if (!input.senderUid || input.senderUid === input.currentUid) return null;
   const cleanUsername = input.senderUsername.replace(/^@+/, "").trim() || "nexus_user";
+  const displayTitle = input.senderNickname?.trim() || `@${cleanUsername}`;
 
   return notifyEvent({
     id: input.messageId ? `${input.conversationId}:${input.messageId}` : undefined,
     category: "message",
-    title: `@${cleanUsername}`,
+    title: displayTitle,
     body: input.previewText || "New encrypted message",
     conversationId: input.conversationId,
     actionTarget: input.conversationId,
     senderUid: input.senderUid,
-    senderUsername: cleanUsername,
+    senderUsername: displayTitle,
     senderAvatarUrl: input.senderAvatarUrl,
     sentAtMs: input.sentAtMs,
     isInitialSnapshot: input.isInitialSnapshot,

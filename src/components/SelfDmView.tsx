@@ -250,7 +250,6 @@ export function SelfDmView({
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [filterMode, setFilterMode] = useState<"all" | "pinned" | "notes">("all");
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
@@ -297,20 +296,9 @@ export function SelfDmView({
     return () => window.clearInterval(timer);
   }, []);
 
-  const pinnedCount = useMemo(
-    () => messages.filter((msg) => msg.pinned).length,
-    [messages]
-  );
-  const notesCount = useMemo(
-    () => messages.filter((msg) => msg.note && msg.note.trim().length > 0).length,
-    [messages]
-  );
-
   const filteredMessages = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return messages.filter((msg) => {
-      if (filterMode === "pinned" && !msg.pinned) return false;
-      if (filterMode === "notes" && (!msg.note || !msg.note.trim())) return false;
       if (query) {
         const inText = msg.text.toLowerCase().includes(query);
         const inNote = msg.note ? msg.note.toLowerCase().includes(query) : false;
@@ -321,9 +309,9 @@ export function SelfDmView({
       }
       return true;
     });
-  }, [messages, filterMode, searchQuery]);
+  }, [messages, searchQuery]);
 
-  const isFiltered = filterMode !== "all" || searchQuery.trim().length > 0;
+  const isFiltered = searchQuery.trim().length > 0;
 
   useEffect(() => {
     if (messages.length > prevCountRef.current && !isFiltered) {
@@ -387,14 +375,13 @@ export function SelfDmView({
   }, [menuState]);
 
   const scrollToMessage = (id: string) => {
-    setFilterMode("all");
     setSearchQuery("");
     setPendingScrollId(id);
   };
 
   useEffect(() => {
     if (!pendingScrollId) return;
-    if (filterMode !== "all" || searchQuery !== "") return;
+    if (searchQuery !== "") return;
     const node = document.getElementById(`dm-msg-${pendingScrollId}`);
     if (node) {
       node.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -405,7 +392,7 @@ export function SelfDmView({
     } else if (vaultStatus === "unlocked" && !messages.some((m) => m.id === pendingScrollId)) {
       setPendingScrollId(null);
     }
-  }, [pendingScrollId, filterMode, searchQuery, messages, vaultStatus]);
+  }, [pendingScrollId, searchQuery, messages, vaultStatus]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -564,7 +551,6 @@ export function SelfDmView({
               : "Failed to send encrypted message."
           );
         } else if (isFiltered) {
-          setFilterMode("all");
           setSearchQuery("");
           setSearchOpen(false);
         }
@@ -577,7 +563,6 @@ export function SelfDmView({
         }
         setPendingFiles([]);
         if (isFiltered) {
-          setFilterMode("all");
           setSearchQuery("");
           setSearchOpen(false);
         }
@@ -819,7 +804,6 @@ export function SelfDmView({
 
   const clearFilters = () => {
     setSearchQuery("");
-    setFilterMode("all");
   };
 
   const menuCanEdit = menuState ? canEditMessage(menuState.msg, nowMs) : false;
@@ -960,7 +944,7 @@ export function SelfDmView({
             <div className="dash-dm-header-titles">
               <div className="dash-dm-header-row">
                 <h1 className="dash-headline-md">{displayName}</h1>
-                <span className="dash-me-badge">Me</span>
+                <span className="dash-me-badge">· Me</span>
               </div>
               <span className="dash-dm-header-sub">
                 <span>Saved space</span>
@@ -970,77 +954,27 @@ export function SelfDmView({
         </div>
 
         <div className="dash-main-header-right">
-          <span className="dash-count-pill">
-            {messages.length} {messages.length === 1 ? "MSG" : "MSGS"}
-          </span>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${filterMode === "notes" ? "is-active" : ""}`}
-            data-tooltip={filterMode === "notes" ? "Show all" : "Custom notes"}
-            aria-label={filterMode === "notes" ? "Show all messages" : "Filter custom notes"}
-            aria-pressed={filterMode === "notes"}
-            onClick={() => setFilterMode((m) => (m === "notes" ? "all" : "notes"))}
-          >
-            <StickyNote size={14} strokeWidth={1.9} />
-            {notesCount > 0 && <span className="dash-action-dot" aria-hidden="true" />}
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${filterMode === "pinned" ? "is-active" : ""}`}
-            data-tooltip={filterMode === "pinned" ? "Show all" : "Pinned"}
-            aria-label={filterMode === "pinned" ? "Show all messages" : "Filter pinned messages"}
-            aria-pressed={filterMode === "pinned"}
-            onClick={() => setFilterMode((m) => (m === "pinned" ? "all" : "pinned"))}
-          >
-            <Pin size={14} strokeWidth={1.9} />
-            {pinnedCount > 0 && <span className="dash-action-dot" aria-hidden="true" />}
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${searchOpen ? "is-active" : ""}`}
-            data-tooltip="Search"
-            aria-label="Search messages"
-            aria-expanded={searchOpen}
-            onClick={() => {
-              setSearchOpen((prev) => {
-                if (prev) setSearchQuery("");
-                return !prev;
-              });
-            }}
-          >
-            <Search size={14} strokeWidth={1.9} />
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${savedSpaceOpen ? "is-active" : ""}`}
-            data-tooltip={savedSpaceOpen ? "Hide Saved Space" : "Show Saved Space"}
-            aria-label={savedSpaceOpen ? "Hide Saved Space panel" : "Show Saved Space panel"}
-            aria-expanded={savedSpaceOpen}
-            onClick={onToggleSavedSpace}
-          >
-            {savedSpaceOpen ? (
-              <PanelRightClose size={14} strokeWidth={1.9} />
-            ) : (
-              <PanelRightOpen size={14} strokeWidth={1.9} />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Collapsible In-Chat Search Strip */}
-      {searchOpen && (
-        <div className="dash-dm-search-strip">
-          <div className="dash-input-box">
-            <Search size={14} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+          <div className={`dash-expand-search ${searchOpen ? "is-open" : ""}`}>
+            <button
+              type="button"
+              className="dash-expand-search-toggle"
+              aria-label="Search saved space"
+              aria-expanded={searchOpen}
+              onClick={() => {
+                setSearchOpen((prev) => {
+                  if (prev) setSearchQuery("");
+                  return !prev;
+                });
+              }}
+            >
+              <Search size={15} strokeWidth={1.9} />
+            </button>
             <input
               ref={searchInputRef}
               type="search"
+              tabIndex={searchOpen ? 0 : -1}
               aria-label="Search messages, notes, or filenames"
-              placeholder="Search messages, notes, or filenames..."
+              placeholder="Search messages…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -1050,22 +984,39 @@ export function SelfDmView({
                 }
               }}
             />
-            {searchQuery && (
+            {searchOpen && (
               <button
                 type="button"
-                className="dash-input-clear"
-                aria-label="Clear search"
-                onClick={() => setSearchQuery("")}
+                className="dash-expand-search-close"
+                aria-label="Close search"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchOpen(false);
+                }}
               >
-                <X size={13} strokeWidth={2} />
+                <X size={13.5} strokeWidth={2} />
               </button>
             )}
           </div>
-          <span className="dash-count-pill">
-            {filteredMessages.length} {filteredMessages.length === 1 ? "MATCH" : "MATCHES"}
-          </span>
+
+          <span className="dash-header-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`dash-dock-toggle-btn dash-tooltip-btn ${savedSpaceOpen ? "is-active" : ""}`}
+            data-tooltip={savedSpaceOpen ? "Hide Saved Space" : "Saved Space"}
+            aria-label={savedSpaceOpen ? "Hide Saved Space panel" : "Show Saved Space panel"}
+            aria-pressed={savedSpaceOpen}
+            onClick={onToggleSavedSpace}
+          >
+            {savedSpaceOpen ? (
+              <PanelRightClose size={15.5} strokeWidth={1.9} />
+            ) : (
+              <PanelRightOpen size={15.5} strokeWidth={1.9} />
+            )}
+          </button>
         </div>
-      )}
+      </div>
 
       {/* Main Content: Smooth Trusted-Device Vault Gate OR Live Encrypted Timeline */}
       {vaultStatus === "checking" ? (
@@ -1335,32 +1286,14 @@ export function SelfDmView({
                 {isFiltered ? (
                   <article className="dash-empty-card">
                     <div className="dash-empty-icon-well">
-                      {filterMode === "pinned" ? (
-                        <Pin size={18} strokeWidth={1.8} />
-                      ) : filterMode === "notes" ? (
-                        <StickyNote size={18} strokeWidth={1.8} />
-                      ) : (
-                        <Search size={18} strokeWidth={1.8} />
-                      )}
+                      <Search size={18} strokeWidth={1.8} />
                     </div>
                     <div className="dash-empty-copy">
-                      <h2>
-                        {filterMode === "pinned" && !searchQuery.trim()
-                          ? "No pinned messages yet."
-                          : filterMode === "notes" && !searchQuery.trim()
-                            ? "No custom notes yet."
-                            : "No matching messages."}
-                      </h2>
-                      <p>
-                        {filterMode === "pinned" && !searchQuery.trim()
-                          ? "Hover, right-click, or long-press any message to pin it."
-                          : filterMode === "notes" && !searchQuery.trim()
-                            ? "Attach personal encrypted notes to any message."
-                            : "Try a different search term or clear active filters."}
-                      </p>
+                      <h2>No matching messages.</h2>
+                      <p>Try a different search term or clear search.</p>
                     </div>
                     <button type="button" className="dash-pill-secondary" onClick={clearFilters}>
-                      Clear filters
+                      Clear search
                     </button>
                   </article>
                 ) : (
@@ -1417,7 +1350,7 @@ export function SelfDmView({
                     <div key={msg.id} className="dash-dm-entry-wrap">
                       {dateLabel && (
                         <div className="dash-dm-date-divider" role="separator">
-                          <span>{dateLabel}</span>
+                          <span>· {dateLabel} ·</span>
                         </div>
                       )}
 
@@ -1457,9 +1390,7 @@ export function SelfDmView({
 
                         <div className="dash-dm-row-main">
                           {isGrouped ? (
-                            <span className="dash-dm-gutter-time" aria-hidden="true">
-                              {msg.timestamp}
-                            </span>
+                            <span className="dash-dm-avatar-spacer" aria-hidden="true" />
                           ) : (
                             <Avatar
                               label={displayName || initial}
@@ -1570,23 +1501,30 @@ export function SelfDmView({
                               </div>
                             ) : (
                               msg.text && (
-                                <div className="dash-dm-text-wrap">
-                                  <RichMessageBody text={msg.text} />
-                                  {isGrouped && msg.editedAt && (
-                                    <span className="dash-dm-edited" title={editedTooltip}>
-                                      (edited)
-                                    </span>
-                                  )}
-                                  {isGrouped && status !== "synced" && (
-                                    <span
-                                      className={`dash-msg-status dash-msg-status--${status} dash-msg-status--inline`}
-                                      title={status === "sending" ? "Syncing..." : "Failed to sync"}
-                                    >
-                                      {status === "sending" ? (
-                                        <Clock size={10} strokeWidth={2.1} />
-                                      ) : (
-                                        <AlertCircle size={10.5} strokeWidth={2.2} />
-                                      )}
+                                <div className="dash-fdm-body-line">
+                                  <div className="dash-dm-text-wrap">
+                                    <RichMessageBody text={msg.text} />
+                                    {isGrouped && msg.editedAt && (
+                                      <span className="dash-dm-edited" title={editedTooltip}>
+                                        (edited)
+                                      </span>
+                                    )}
+                                    {isGrouped && status !== "synced" && (
+                                      <span
+                                        className={`dash-msg-status dash-msg-status--${status} dash-msg-status--inline`}
+                                        title={status === "sending" ? "Syncing..." : "Failed to sync"}
+                                      >
+                                        {status === "sending" ? (
+                                          <Clock size={10} strokeWidth={2.1} />
+                                        ) : (
+                                          <AlertCircle size={10.5} strokeWidth={2.2} />
+                                        )}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {isGrouped && (
+                                    <span className="dash-dm-gutter-time" aria-hidden="true">
+                                      {msg.timestamp}
                                     </span>
                                   )}
                                 </div>
@@ -1690,8 +1628,7 @@ export function SelfDmView({
                                   onClick={() => startNoteEditing(msg)}
                                   title="Click to edit note"
                                 >
-                                  <StickyNote size={11} strokeWidth={2} />
-                                  <span className="dash-msg-note-label">Note</span>
+                                  <FileText size={12} strokeWidth={1.9} />
                                   <span className="dash-msg-note-text">{msg.note}</span>
                                 </button>
                               )
@@ -1767,6 +1704,39 @@ export function SelfDmView({
                           </div>
                         )}
                       </MessageGestureItem>
+
+                      {pendingDelete?.id === msg.id && (
+                        <div className="dash-inline-delete-bar" role="alertdialog" aria-label="Confirm delete message">
+                          <span className="dash-inline-delete-label">
+                            <span className="dash-inline-delete-dot" aria-hidden="true" />
+                            <span>
+                              Delete &ldquo;
+                              {(pendingDelete.text || pendingDelete.attachments?.[0]?.name || "message").slice(0, 36)}
+                              &rdquo;?
+                            </span>
+                          </span>
+                          <div className="dash-inline-delete-actions">
+                            <button
+                              type="button"
+                              className="dash-inline-delete-keep"
+                              onClick={() => {
+                                setPendingDelete(null);
+                                setDontShowAgain(false);
+                              }}
+                            >
+                              Keep
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-inline-delete-btn"
+                              autoFocus
+                              onClick={() => void handleConfirmDelete()}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1981,72 +1951,6 @@ export function SelfDmView({
             {renderMenuItems(menuState.msg, false)}
           </div>
         ))}
-
-      {/* Delete Message Confirmation Modal */}
-      {pendingDelete && (
-        <div
-          className="modal-backdrop"
-          role="presentation"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) {
-              setPendingDelete(null);
-              setDontShowAgain(false);
-            }
-          }}
-        >
-          <div
-            className="modal-card dash-confirm-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="del-msg-title"
-          >
-            <div className="dash-confirm-head">
-              <h2 id="del-msg-title">Delete message?</h2>
-              <p>
-                Are you sure you want to delete this message? It will be removed from all synced
-                devices.
-              </p>
-            </div>
-
-            <div className="dash-confirm-preview">
-              {pendingDelete.text || pendingDelete.attachments?.map((a) => a.name).join(", ")}
-            </div>
-
-            <label className="dash-confirm-check">
-              <input
-                type="checkbox"
-                checked={dontShowAgain}
-                onChange={(e) => setDontShowAgain(e.target.checked)}
-              />
-              <span className={`checkbox-box dash-confirm-box ${dontShowAgain ? "is-checked" : ""}`}>
-                {dontShowAgain && <Check size={11} strokeWidth={3} />}
-              </span>
-              <span>Don&apos;t show this again</span>
-            </label>
-
-            <div className="modal-actions dash-confirm-actions">
-              <button
-                type="button"
-                className="modal-secondary-btn dash-confirm-btn"
-                onClick={() => {
-                  setPendingDelete(null);
-                  setDontShowAgain(false);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="danger-btn dash-confirm-btn"
-                autoFocus
-                onClick={() => void handleConfirmDelete()}
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -2072,6 +1976,16 @@ export function SelfDmInfoPanel({
   const [nickDraft, setNickDraft] = useState(displayName);
   const [nickBusy, setNickBusy] = useState(false);
   const [copiedKeyId, setCopiedKeyId] = useState(false);
+  const [avatarPreviewOpen, setAvatarPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    if (!avatarPreviewOpen) return;
+    const onEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setAvatarPreviewOpen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [avatarPreviewOpen]);
 
   const pinnedMessages = useMemo(
     () => messages.filter((msg) => msg.pinned).slice().reverse(),
@@ -2138,8 +2052,8 @@ export function SelfDmInfoPanel({
                 src={avatarDataUrl}
                 className="dash-ci-avatar"
                 online
-                ariaLabel={onEditAvatar ? "Change profile picture" : `${displayName} avatar`}
-                onClick={onEditAvatar}
+                ariaLabel={avatarDataUrl ? "Preview profile picture" : onEditAvatar ? "Change profile picture" : `${displayName} avatar`}
+                onClick={avatarDataUrl ? () => setAvatarPreviewOpen(true) : onEditAvatar}
               />
               <div className="dash-info-identity-copy">
                 <span className="dash-ci-kicker">YOUR SPACE</span>
@@ -2332,6 +2246,46 @@ export function SelfDmInfoPanel({
         <ShieldCheck size={12.5} strokeWidth={1.9} aria-hidden="true" />
         <span>Trusted device · Save key to restore.</span>
       </div>
+
+      {avatarPreviewOpen && avatarDataUrl && (
+        <div
+          className="att-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${displayName} profile picture`}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
+          }}
+        >
+          <div className="att-lightbox-bar">
+            <span className="att-lightbox-title">{displayName}</span>
+            <div className="att-lightbox-actions">
+              {onEditAvatar && (
+                <button
+                  type="button"
+                  className="att-lightbox-btn"
+                  onClick={() => {
+                    setAvatarPreviewOpen(false);
+                    onEditAvatar();
+                  }}
+                >
+                  <Pencil size={13} strokeWidth={2} />
+                  <span>Change photo</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="att-lightbox-btn"
+                aria-label="Close preview"
+                onClick={() => setAvatarPreviewOpen(false)}
+              >
+                <X size={15} strokeWidth={2} />
+              </button>
+            </div>
+          </div>
+          <img src={avatarDataUrl} alt={displayName} className="att-lightbox-img nx-pfp-zoom-img" />
+        </div>
+      )}
     </aside>
   );
 }

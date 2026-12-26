@@ -104,7 +104,12 @@ type OtpPurpose = "register" | "delete" | "recover";
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-function isRateLimited(scope: string, ip: string, maxRequests: number): boolean {
+function isRateLimited(
+  scope: string,
+  ip: string,
+  maxRequests: number,
+  windowMs: number = RATE_WINDOW_MS
+): boolean {
   const now = Date.now();
   if (rateBuckets.size > 1000) {
     for (const [k, v] of rateBuckets.entries()) {
@@ -114,7 +119,7 @@ function isRateLimited(scope: string, ip: string, maxRequests: number): boolean 
   const key = `${scope}:${ip}`;
   const entry = rateBuckets.get(key);
   if (!entry || now > entry.resetAt) {
-    rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return false;
   }
   if (entry.count >= maxRequests) {
@@ -2285,7 +2290,8 @@ app.post("/api/auth/password-reset", async (req, res) => {
 
 const QR_SESSIONS_COLLECTION = "qr_login_sessions";
 const USER_SESSIONS_SUBCOLLECTION = "sessions";
-const QR_SESSION_TTL_MS = 35_000;
+const QR_SESSION_TTL_MS = 120_000;
+const QR_RATE_WINDOW_MS = 60_000;
 const QR_SESSION_ID_RE = /^[a-f0-9]{32}$/;
 const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
 
@@ -2296,7 +2302,7 @@ function hashQrSecret(secret: string): string {
 app.post("/api/auth/qr/create", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-create", clientIp, 60)) {
+  if (isRateLimited("qr-create", clientIp, 30, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many QR requests. Please wait a moment." });
     return;
   }
@@ -2327,7 +2333,7 @@ app.post("/api/auth/qr/create", async (req, res) => {
       secret,
       qrPayload: `nexus://qr?s=${sessionId}&k=${secret}`,
       expiresAtMs,
-      expiresInSecs: 30,
+      expiresInSecs: Math.round(QR_SESSION_TTL_MS / 1000),
     });
   } catch (err) {
     logServerError("qr-create", err);
@@ -2338,7 +2344,7 @@ app.post("/api/auth/qr/create", async (req, res) => {
 app.post("/api/auth/qr/approve", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-approve", clientIp, 40)) {
+  if (isRateLimited("qr-approve", clientIp, 20, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many approval attempts." });
     return;
   }
@@ -2423,7 +2429,7 @@ app.post("/api/auth/qr/approve", async (req, res) => {
 app.post("/api/auth/qr/claim", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-claim", clientIp, 300)) {
+  if (isRateLimited("qr-claim", clientIp, 120, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Polling too fast." });
     return;
   }
@@ -2440,6 +2446,24 @@ app.post("/api/auth/qr/claim", async (req, res) => {
   try {
     const db = admin.firestore();
     const sessionRef = db.collection(QR_SESSIONS_COLLECTION).doc(sessionId);
+    // Cheap read first: avoid transaction lock overhead while session is still pending
+    const fastSnap = await sessionRef.get();
+    if (!fastSnap.exists) {
+      res.status(410).json({ status: "expired" });
+      return;
+    }
+    const fastData = fastSnap.data() || {};
+    const fastHash = typeof fastData.secretHash === "string" ? fastData.secretHash : "";
+    if (!safeEqualHex(expectedHash, fastHash)) {
+      res.status(403).json({ error: "Invalid QR session." });
+      return;
+    }
+    const fastExpires = typeof fastData.expiresAtMs === "number" ? fastData.expiresAtMs : 0;
+    if (Date.now() <= fastExpires && fastData.status === "pending") {
+      res.json({ status: "pending" });
+      return;
+    }
+
     const result = await db.runTransaction(async (tx) => {
       const snap = await tx.get(sessionRef);
       if (!snap.exists) return { status: "expired" as const };
@@ -2468,6 +2492,10 @@ app.post("/api/auth/qr/claim", async (req, res) => {
 
     if (result.status === "invalid") {
       res.status(403).json({ error: "Invalid QR session." });
+      return;
+    }
+    if (result.status === "expired") {
+      res.status(410).json(result);
       return;
     }
     res.json(result);

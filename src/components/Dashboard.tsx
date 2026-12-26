@@ -56,6 +56,7 @@ import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
 import {
+  createOrRotateRecoveryKey,
   deleteEncryptedSelfMessage,
   editSelfMessage,
   ensureVaultIdentityKeyPair,
@@ -120,8 +121,8 @@ import {
 import { startPushTokenRegistration } from "../services/pushService";
 import {
   APP_VERSION_FALLBACK,
-  checkForAppUpdate,
   getCurrentAppVersion,
+  startBackgroundUpdateWatcher,
   type UpdateCheckResult,
 } from "../services/updaterService";
 
@@ -593,6 +594,10 @@ export function Dashboard({
     const handleOpenConv = (convId: string) => {
       if (!convId) return;
       const tab = currentNavRef.current.tab;
+      if (convId === "app:update") {
+        setUpdateModalOpen(true);
+        return;
+      }
       if (convId === "me") {
         navigate({ view: "me", tab });
       } else if (convId === "friends:requests") {
@@ -651,20 +656,10 @@ export function Dashboard({
     void getCurrentAppVersion().then((v) => {
       if (!cancelled) setAppVersion(v);
     });
-    // Non-intrusive background update check 5s after boot (never slows startup).
-    const timer = window.setTimeout(() => {
-      void checkForAppUpdate()
-        .then((res) => {
-          if (!cancelled && res.updateAvailable) {
-            setAvailableUpdate(res);
-          }
-        })
-        .catch(() => undefined);
-    }, 5000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    // Non-intrusive periodic background update watcher (also notifies when minimized to tray).
+    return startBackgroundUpdateWatcher((res) => {
+      if (!cancelled) setAvailableUpdate(res);
+    });
   }, []);
 
   const handleSetupVault = useCallback(
@@ -737,9 +732,12 @@ export function Dashboard({
       if (!vaultMeta) {
         throw new Error("Vault metadata not loaded yet.");
       }
-      const { recoveryKey, recovery, keyWrap } = await (
-        await import("../services/chatSync")
-      ).createOrRotateRecoveryKey(profile.uid, currentPassphrase, vaultMeta, vaultKeyWrap);
+      const { recoveryKey, recovery, keyWrap } = await createOrRotateRecoveryKey(
+        profile.uid,
+        currentPassphrase,
+        vaultMeta,
+        vaultKeyWrap
+      );
       setVaultRecovery(recovery);
       setVaultKeyWrap(keyWrap);
       return { recoveryKey, keyId: recovery.keyId };
@@ -859,8 +857,13 @@ export function Dashboard({
     if (!cleanConvoQuery) return visibleConversations;
     return visibleConversations.filter((c) => {
       const uname = c.peerProfile?.usernameLower || "";
+      const nick = (c.nickname || "").toLowerCase();
       const preview = (c.lastMessagePreviewText || "").toLowerCase();
-      return uname.includes(cleanConvoQuery) || preview.includes(cleanConvoQuery);
+      return (
+        uname.includes(cleanConvoQuery) ||
+        nick.includes(cleanConvoQuery) ||
+        preview.includes(cleanConvoQuery)
+      );
     });
   }, [visibleConversations, cleanConvoQuery]);
 
@@ -1350,12 +1353,15 @@ export function Dashboard({
           <div className="dash-topbar-util-group">
             <button
               type="button"
-              className="dash-icon-btn dash-icon-btn--sq"
+              className="dash-icon-btn dash-icon-btn--sq dash-topbar-inbox-btn"
               aria-label="Message requests"
               title="Message Requests"
               onClick={() => navigate({ view: "friends", tab: "requests" })}
             >
               <Inbox size={15} strokeWidth={1.9} />
+              {incomingRequests.length > 0 && (
+                <span className="dash-action-dot" aria-hidden="true" />
+              )}
             </button>
             <span className="dash-topbar-util-sep" aria-hidden="true" />
             <button type="button" className="dash-icon-btn dash-icon-btn--sq" aria-label="Help" title="Help">
@@ -1662,6 +1668,7 @@ export function Dashboard({
             <div className="dash-user-card-wrap" ref={popoverRef}>
               {settingsOpen && (
                 <div className="dash-settings-popover" role="dialog" aria-label="Account & preferences">
+                  <span className="dash-popover-cat">Account</span>
                   <button
                     type="button"
                     className="dash-popover-btn dash-popover-btn--left"
@@ -1702,6 +1709,9 @@ export function Dashboard({
                     <KeyRound size={14} strokeWidth={2} />
                     <span>Vault &amp; Recovery Key</span>
                   </button>
+
+                  <div className="dash-popover-divider" />
+                  <span className="dash-popover-cat">Preferences</span>
 
                   <button
                     type="button"
@@ -1904,6 +1914,8 @@ export function Dashboard({
                     </>
                   )}
 
+                  <div className="dash-popover-divider" />
+                  <span className="dash-popover-cat">App</span>
                   <button
                     type="button"
                     className="dash-popover-btn dash-popover-btn--left"
@@ -2074,12 +2086,12 @@ export function Dashboard({
                     </button>
                     <button
                       type="button"
-                      className="dash-circle-action dash-tooltip-btn"
+                      className="dash-plain-icon-btn dash-tooltip-btn"
                       data-tooltip="New DM"
                       aria-label="New direct message"
                       onClick={() => navigate({ view: "friends", tab: "add" })}
                     >
-                      <MessageSquarePlus size={14.5} strokeWidth={1.9} />
+                      <MessageSquarePlus size={16} strokeWidth={1.9} />
                     </button>
                     <button
                       type="button"
@@ -2749,8 +2761,19 @@ export function Dashboard({
             navigate({ view: "dm", tab: friendsTab, conversationId: convId });
           }}
           onCreateGroup={async (memberUids, groupName) => {
-            const gid = await createEncryptedGroup(profile.uid, vaultKey, memberUids, groupName);
-            navigate({ view: "group", tab: friendsTab, groupId: gid });
+            const knownProfiles: Record<string, PublicProfile> = {};
+            for (const c of conversations) {
+              if (c.peerProfile) knownProfiles[c.peerUid] = c.peerProfile;
+            }
+            const { id, summary } = await createEncryptedGroup(
+              profile.uid,
+              vaultKey,
+              memberUids,
+              groupName,
+              knownProfiles
+            );
+            setGroups((prev) => [summary, ...prev.filter((g) => g.id !== id)]);
+            navigate({ view: "group", tab: friendsTab, groupId: id });
           }}
         />
       )}

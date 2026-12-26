@@ -24,13 +24,39 @@ function parseQrPayload(raw: string): { sessionId: string; secret: string } | nu
   return null;
 }
 
+type NativeBarcodeDetector = {
+  detect: (src: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
+};
+
+async function createWorkingNativeDetector(): Promise<NativeBarcodeDetector | null> {
+  const Ctor = (
+    window as unknown as {
+      BarcodeDetector?: {
+        new (opts: { formats: string[] }): NativeBarcodeDetector;
+        getSupportedFormats?: () => Promise<string[]>;
+      };
+    }
+  ).BarcodeDetector;
+  if (!Ctor) return null;
+  try {
+    if (typeof Ctor.getSupportedFormats === "function") {
+      const formats = await Ctor.getSupportedFormats();
+      if (!formats.includes("qr_code")) return null;
+    }
+    return new Ctor({ formats: ["qr_code"] });
+  } catch {
+    return null;
+  }
+}
+
 export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
+  const [retrySeq, setRetrySeq] = useState(0);
   const [status, setStatus] = useState<"scanning" | "approving" | "approved" | "error">("scanning");
   const [statusText, setStatusText] = useState("Scan QR code");
-  const [camUnavailable, setCamUnavailable] = useState(false);
+  const [camUnavailable, setCamUnavailable] = useState<string | null>(null);
   const [manualInputOpen, setManualInputOpen] = useState(false);
   const [manualPayload, setManualPayload] = useState("");
 
@@ -87,7 +113,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
             setStatus("scanning");
             setStatusText("Scan QR code");
           }
-        }, 2000);
+        }, 2200);
       }
     },
     [onApproved, stopStream]
@@ -97,18 +123,54 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
     closedRef.current = false;
     let scanTimer: number | null = null;
     let cancelled = false;
+    let nativeBroken = false;
+    let nativeBusy = false;
+    let tickCount = 0;
+
+    const decodeWithJsQr = (v: HTMLVideoElement, c: HTMLCanvasElement): string | null => {
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+
+      // Alternate between crisp center crop (better for small/distant QR) and full scaled frame
+      if (tickCount % 2 === 0) {
+        const side = Math.min(v.videoWidth, v.videoHeight);
+        const sx = Math.round((v.videoWidth - side) / 2);
+        const sy = Math.round((v.videoHeight - side) / 2);
+        const out = Math.min(640, side);
+        c.width = out;
+        c.height = out;
+        ctx.drawImage(v, sx, sy, side, side, 0, 0, out, out);
+      } else {
+        const targetW = Math.min(720, v.videoWidth);
+        const scale = targetW / v.videoWidth;
+        c.width = targetW;
+        c.height = Math.round(v.videoHeight * scale);
+        ctx.drawImage(v, 0, 0, c.width, c.height);
+      }
+
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      const code = jsQR(img.data, img.width, img.height, {
+        inversionAttempts: "attemptBoth",
+      });
+      return code?.data || null;
+    };
 
     const startCamera = async () => {
       stopStream();
       setTorchOn(false);
       setTorchSupported(false);
+      setCamUnavailable(null);
       if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-        setCamUnavailable(true);
+        setCamUnavailable("Camera unavailable — scan from photo");
         return;
       }
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
           audio: false,
         });
         if (cancelled) {
@@ -116,7 +178,6 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
           return;
         }
         streamRef.current = stream;
-        setCamUnavailable(false);
         const video = videoRef.current;
         if (video) {
           video.srcObject = stream;
@@ -126,47 +187,51 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         const caps = (track?.getCapabilities?.() ?? {}) as { torch?: boolean };
         setTorchSupported(Boolean(caps.torch));
 
-        const NativeDetector = (
-          window as unknown as {
-            BarcodeDetector?: new (opts: { formats: string[] }) => {
-              detect: (src: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
-            };
-          }
-        ).BarcodeDetector;
-        const detector = NativeDetector ? new NativeDetector({ formats: ["qr_code"] }) : null;
+        // Verify native BarcodeDetector truly supports qr_code; always fall back to jsQR cleanly
+        const detector = await createWorkingNativeDetector();
+        if (cancelled) return;
 
         scanTimer = window.setInterval(() => {
           if (cancelled || handlingRef.current) return;
           const v = videoRef.current;
           const c = canvasRef.current;
           if (!v || !c || v.readyState < 2 || v.videoWidth === 0) return;
+          tickCount += 1;
 
-          if (detector) {
+          // Run jsQR reliably every tick (works offline without Google Play Services module).
+          const jsQrText = decodeWithJsQr(v, c);
+          if (jsQrText) {
+            void handleDecoded(jsQrText);
+            return;
+          }
+
+          // Opportunistically try native BarcodeDetector in parallel if supported & healthy.
+          if (detector && !nativeBroken && !nativeBusy) {
+            nativeBusy = true;
             void detector
               .detect(v)
               .then((codes) => {
                 const raw = codes?.[0]?.rawValue;
                 if (raw) void handleDecoded(raw);
               })
-              .catch(() => undefined);
-            return;
+              .catch(() => {
+                nativeBroken = true;
+              })
+              .finally(() => {
+                nativeBusy = false;
+              });
           }
-
-          const targetW = Math.min(640, v.videoWidth);
-          const scale = targetW / v.videoWidth;
-          c.width = targetW;
-          c.height = Math.round(v.videoHeight * scale);
-          const ctx = c.getContext("2d", { willReadFrequently: true });
-          if (!ctx) return;
-          ctx.drawImage(v, 0, 0, c.width, c.height);
-          const img = ctx.getImageData(0, 0, c.width, c.height);
-          const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
-          if (code?.data) {
-            void handleDecoded(code.data);
-          }
-        }, 120);
-      } catch {
-        if (!cancelled) setCamUnavailable(true);
+        }, 160);
+      } catch (err) {
+        if (cancelled) return;
+        const name = err instanceof DOMException ? err.name : "";
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          setCamUnavailable("Camera permission denied — allow in Settings or scan from photo");
+        } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+          setCamUnavailable("No camera found — scan from photo");
+        } else {
+          setCamUnavailable("Camera unavailable — scan from photo");
+        }
       }
     };
 
@@ -178,7 +243,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
       if (scanTimer !== null) window.clearInterval(scanTimer);
       stopStream();
     };
-  }, [facingMode, handleDecoded, stopStream]);
+  }, [facingMode, retrySeq, handleDecoded, stopStream]);
 
   const toggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -209,7 +274,9 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         if (!ctx) return;
         ctx.drawImage(img, 0, 0, c.width, c.height);
         const data = ctx.getImageData(0, 0, c.width, c.height);
-        const code = jsQR(data.data, data.width, data.height);
+        const code = jsQR(data.data, data.width, data.height, {
+          inversionAttempts: "attemptBoth",
+        });
         if (code?.data) {
           void handleDecoded(code.data);
         } else {
@@ -239,7 +306,6 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
 
       <div className="qrscan-backdrop" aria-hidden="true" />
 
-      {/* Top Controls (exact Image 6 layout: X left, flash + settings right) */}
       <div className="qrscan-topbar">
         <button type="button" className="qrscan-icon-btn" aria-label="Close scanner" onClick={onClose}>
           <X size={22} strokeWidth={2} />
@@ -268,7 +334,6 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         </div>
       </div>
 
-      {/* Center Reticle + Status */}
       <div className="qrscan-center">
         <div className={`qrscan-reticle ${status === "approved" ? "is-approved" : ""}`}>
           <span className="qrscan-corner qrscan-corner--tl" />
@@ -280,9 +345,17 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
           {status === "approved" && <Check size={40} strokeWidth={2.5} className="qrscan-mid-icon" />}
         </div>
 
-        <p className="qrscan-label">
-          {camUnavailable ? "Camera unavailable — scan from photo" : statusText}
-        </p>
+        <p className="qrscan-label">{camUnavailable || statusText}</p>
+
+        {camUnavailable && (
+          <button
+            type="button"
+            className="dash-pill-secondary dash-pill-secondary--sm"
+            onClick={() => setRetrySeq((n) => n + 1)}
+          >
+            Retry camera
+          </button>
+        )}
 
         {manualInputOpen && (
           <form
@@ -305,7 +378,6 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         )}
       </div>
 
-      {/* Bottom Pill ("Scan from photo") */}
       <div className="qrscan-bottom">
         <input
           ref={fileRef}

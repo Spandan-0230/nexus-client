@@ -431,9 +431,9 @@
     margin-left: 4px;
   }
 
-  /* ---- Mobile Dashboard Shell (from Downloads/nexus-client) ---- */
+  /* ---- Mobile Dashboard Shell — Unified Seamless Monochrome (Desktop Parity) ---- */
   .dash-shell {
-    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding: 0;
     gap: 0;
     background: #000000;
     position: relative;
@@ -441,13 +441,13 @@
   }
 
   .dash-topbar {
-    height: auto;
-    min-height: clamp(46px, 6.2vh, 54px);
-    padding: 6px clamp(8px, 3vw, 14px);
+    height: 44px;
+    min-height: 44px;
+    padding: 0 12px;
     gap: 8px;
     background: #000000;
     border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid rgba(34, 34, 37, 0.55);
     border-radius: 0;
     box-shadow: none;
   }
@@ -459,13 +459,13 @@
   }
 
   .dash-mobile-menu-btn {
-    width: 36px;
-    height: 36px;
+    width: 32px;
+    height: 32px;
     flex-shrink: 0;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
     background: #0b0b0d;
-    color: #f7f7f8;
+    color: #f4f4f5;
     display: grid;
     place-items: center;
     cursor: pointer;
@@ -477,8 +477,11 @@
     min-width: 0;
     justify-content: center;
     gap: 7px;
-    font-size: clamp(0.86rem, 3.6vw, 0.96rem);
-    font-weight: 600;
+  }
+
+  .dash-brand-wordmark {
+    width: 68px;
+    height: 16px;
   }
 
   .dash-topbar-dot-initial {
@@ -488,7 +491,8 @@
     width: 19px;
     height: 19px;
     border-radius: 999px;
-    background: var(--android-avatar-bg, #2563eb);
+    background: #1c1c1f;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     color: #ffffff;
     font-size: 10px;
     font-weight: 700;
@@ -510,6 +514,10 @@
     flex: 1;
     min-height: 0;
     gap: 0;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background: #000000;
     overflow: hidden;
   }
 
@@ -517,26 +525,29 @@
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 45;
+    z-index: 85;
     border: none;
     padding: 0;
     background: rgba(0, 0, 0, 0.72);
     cursor: pointer;
   }
 
-  /* Combined Rail + Sidebar Slide-In Drawer */
+  /* Combined Rail + Sidebar Seamless Full-Height Drawer */
   .dash-nav-drawer {
     position: fixed;
-    top: calc(env(safe-area-inset-top) + 48px);
-    bottom: env(safe-area-inset-bottom);
-    left: env(safe-area-inset-left);
-    z-index: 50;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 90;
     display: flex;
-    width: min(328px, 88vw);
+    gap: 0;
+    width: min(326px, 86vw);
+    padding: 0;
     transform: translateX(-104%);
     transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.85);
+    box-shadow: 24px 0 60px rgba(0, 0, 0, 0.88);
     background: #000000;
+    border-right: 1px solid rgba(34, 34, 37, 0.75);
   }
 
   .dash-bento-grid.is-mobile-nav-open .dash-nav-drawer {
@@ -545,52 +556,63 @@
 
   .dash-rail {
     flex-shrink: 0;
-    width: clamp(52px, 15vw, 66px);
-    padding: 10px 0;
+    width: 58px;
+    padding: max(14px, env(safe-area-inset-top)) 0 max(14px, env(safe-area-inset-bottom));
     border-radius: 0;
     border: none;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-    background: #000000;
+    border-right: 1px solid rgba(34, 34, 37, 0.55);
+    background: rgba(17, 17, 19, 0.55);
     box-shadow: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
   }
 
   .dash-rail-home,
-  .dash-rail-add {
-    width: clamp(38px, 11vw, 44px);
-    height: clamp(38px, 11vw, 44px);
-    border-radius: 13px;
+  .dash-rail-add,
+  .dash-rail-explore {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
   }
 
   .dash-rail-home {
     background: #ffffff;
-    color: #0a0a0a;
-    border-color: #ffffff;
-    font-size: clamp(0.95rem, 4vw, 1.1rem);
-    font-weight: 800;
+    color: #000000;
+    border: none;
+    font-size: 13.5px;
+    font-weight: 700;
   }
 
   .dash-rail-indicator {
-    left: -10px;
-    width: 4px;
-    height: 24px;
-    border-radius: 0 4px 4px 0;
+    left: 0;
+    width: 3px;
+    height: 20px;
+    border-radius: 0 9999px 9999px 0;
     background: #ffffff;
   }
 
   .dash-rail-divider {
-    width: 26px;
-    margin: 2px 0;
+    width: 18px;
+    height: 1px;
+    margin: 0;
+    background: #222225;
   }
 
   .dash-rail-add {
-    border-radius: 999px;
-    background: #0b0b0d;
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    color: #a0a0a5;
+    background: #111113;
+    border: 1px solid #222225;
+    color: #a1a1aa;
   }
 
   .dash-rail-explore {
-    display: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    color: #a1a1aa;
   }
 
   .dash-sidebar {
@@ -599,46 +621,50 @@
     min-width: 0;
     border-radius: 0;
     border: none;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-    background: #050507;
+    background: rgba(17, 17, 19, 0.32);
     box-shadow: none;
-    padding: 0;
+    padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
     display: flex;
     flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
   }
 
   .dash-sidebar-top {
-    padding: 10px 8px;
-    gap: 4px;
+    padding: 0;
+    gap: 12px;
     min-width: 0;
   }
 
   .dash-sidebar-search {
     height: auto;
-    min-height: 36px;
-    border-radius: 7px;
-    background: #0e0e11;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    margin-bottom: 6px;
+    min-height: 34px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: #111113;
+    border: 1px solid #222225;
+    margin-bottom: 0;
   }
 
   .dash-sidebar-search input {
-    font-size: max(0.84rem, 13.5px);
+    font-size: max(0.8rem, 12.5px);
   }
 
   .dash-nav-item {
     height: auto;
-    min-height: 40px;
+    min-height: 38px;
     border-radius: 8px;
-    padding: 8px 11px;
-    font-size: clamp(0.84rem, 3.5vw, 0.92rem);
+    padding: 8px 10px;
+    font-size: 12.5px;
+    border: 1px solid transparent;
     background: transparent;
-    color: #a0a0a5;
+    color: #a1a1aa;
   }
 
   .dash-nav-item.is-active {
-    background: #1a1b1f;
-    color: #ffffff;
+    background: #1c1c1f;
+    border-color: #222225;
+    color: #f4f4f5;
     font-weight: 600;
   }
 
@@ -647,19 +673,21 @@
   }
 
   .dash-dm-section-head {
-    padding: 14px 10px 6px;
+    padding: 8px 4px 6px;
   }
 
   .dash-dm-item {
     min-height: 44px;
-    padding: 7px 10px;
+    padding: 7px 9px;
     border-radius: 8px;
+    border: 1px solid transparent;
     background: transparent;
-    color: #a0a0a5;
+    color: #a1a1aa;
   }
 
   .dash-dm-item.is-active {
-    background: #1a1b1f;
+    background: #1c1c1f;
+    border-color: #222225;
     color: #ffffff;
   }
 
@@ -668,31 +696,41 @@
     color: #ffffff;
   }
 
-  /* Colored circular initial avatars matching Downloads/nexus-client */
+  /* Monochrome circular avatars matching Desktop */
   .dash-avatar {
-    background: var(--android-avatar-bg, #2563eb) !important;
-    color: #ffffff !important;
-    border: none !important;
+    background: #1c1c1f !important;
+    color: #f4f4f5 !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
     flex-shrink: 0;
   }
 
+  .dash-avatar--on-high {
+    background: #27272e !important;
+  }
+
+  .dash-avatar--solid-white {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border: none !important;
+  }
+
   .dash-online-dot {
-    background: #23a55a;
-    border-color: #050507;
+    background: #22c55e;
+    border-color: #09090b;
   }
 
   .dash-user-card-wrap {
-    padding: 8px;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    background: #08080a;
+    padding: 0;
+    border-top: none;
+    background: transparent;
     margin: 0;
   }
 
   .dash-user-card {
-    border: none;
-    background: transparent;
-    padding: 2px 0;
-    border-radius: 0;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: #0a0a0c;
+    padding: 8px 9px;
     box-shadow: none;
     gap: 6px;
     min-width: 0;
@@ -739,19 +777,20 @@
     border-radius: 0;
     border: none;
     background: #000000;
+    background-image: radial-gradient(700px circle at 50% 0%, rgba(255, 255, 255, 0.045), transparent 65%);
     box-shadow: none;
     overflow-x: hidden;
   }
 
   .dash-main-header {
     height: auto;
-    min-height: 46px;
-    padding: 8px clamp(10px, 3vw, 16px);
+    min-height: 48px;
+    padding: 9px 14px;
     gap: 8px;
     border-radius: 0;
     border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    background: #000000;
+    border-bottom: 1px solid rgba(34, 34, 37, 0.55);
+    background: transparent;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
@@ -767,117 +806,140 @@
     flex-shrink: 0;
   }
 
-  /* Hide desktop Friends title inside subbar so Online/All/Add Friend fit like reference */
+  /* Keep topbar Inbox as single Requests button (avoid duplicate icon in Friends header) */
+  .dash-mobile-req-btn {
+    display: none !important;
+  }
+
   .dash-title-group {
     display: none;
   }
 
   .dash-segmented {
-    padding: 0;
-    gap: 4px;
-    background: transparent;
-    border: none;
-    border-radius: 0;
+    padding: 3px;
+    gap: 2px;
+    background: #111113;
+    border: 1px solid #222225;
+    border-radius: 9999px;
   }
 
   .dash-seg-tab {
     height: auto;
-    min-height: 30px;
-    padding: 5px clamp(8px, 2.5vw, 12px);
-    border-radius: 6px;
-    font-size: clamp(0.78rem, 3.3vw, 0.86rem);
-    color: #a0a0a5;
+    min-height: 28px;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    color: #a1a1aa;
     white-space: nowrap;
   }
 
   .dash-seg-tab.is-active {
-    background: #1c1d22;
-    color: #ffffff;
+    background: #27272a;
+    color: #f4f4f5;
     font-weight: 600;
   }
 
   .dash-primary-pill {
     height: auto;
     min-height: 30px;
-    padding: 6px clamp(10px, 3vw, 14px);
-    border-radius: 6px;
-    font-size: clamp(0.76rem, 3.2vw, 0.84rem);
-    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
     background: #ffffff;
-    color: #0a0a0a;
+    color: #000000;
+    border: 1px solid #ffffff;
     white-space: nowrap;
   }
 
   .dash-primary-pill.is-active-tab {
-    background: transparent;
+    background: #27272a;
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    border: 1px solid #ffffff;
   }
 
   .dash-friends-panel {
-    padding: clamp(12px, 3.6vw, 18px);
-    background: #000000;
+    padding: 14px;
+    background: transparent;
     min-width: 0;
   }
 
   .dash-search-status-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 14px;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
   }
 
   .dash-friends-search {
+    flex: 1;
+    min-width: 0;
     height: auto;
-    min-height: 40px;
+    min-height: 36px;
     border-radius: 8px;
-    background: #0b0b0d;
-    border: 1px solid rgba(255, 255, 255, 0.13);
+    background: #111113;
+    border: 1px solid #222225;
   }
 
   .dash-friends-search input {
-    font-size: max(0.95rem, 15px);
-    padding-top: 8px;
-    padding-bottom: 8px;
+    font-size: max(0.84rem, 13.5px);
+    padding-top: 6px;
+    padding-bottom: 6px;
   }
 
   .dash-search-status-row .dash-count-pill {
-    border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 0;
-    background: transparent;
-    padding: 0 0 10px;
-    font-size: clamp(0.68rem, 2.9vw, 0.76rem);
-    letter-spacing: 0.04em;
-    color: #6b6b70;
-    width: 100%;
-    text-align: left;
+    width: auto;
+    flex-shrink: 0;
+    border: 1px solid #222225;
+    border-radius: 7px;
+    background: #111113;
+    padding: 6px 10px;
+    font-size: 10.5px;
+    letter-spacing: 0.05em;
+    color: #a1a1aa;
+    text-align: center;
   }
 
   .dash-all-header {
     padding-bottom: 10px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid #222225;
   }
 
   .dash-empty-card {
     background: transparent;
     border: none;
     box-shadow: none;
-    padding: 18px 8px;
+    padding: 28px 20px;
+    max-width: 420px;
+    margin: 0 auto;
   }
 
   .dash-empty-icon-well {
-    display: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 52px;
+    height: 52px;
+    border-radius: 9999px;
+    background: #111113;
+    border: 1px solid rgba(34, 34, 37, 0.7);
+    box-shadow: 0 0 40px rgba(255, 255, 255, 0.06);
+    color: #f4f4f5;
+    margin: 0 auto 4px;
   }
 
   .dash-empty-copy h2 {
-    font-size: clamp(0.84rem, 3.4vw, 0.94rem);
-    font-weight: 500;
-    color: #6b6b70;
-    line-height: 1.45;
+    font-size: 0.96rem;
+    font-weight: 600;
+    color: #f4f4f5;
+    line-height: 1.4;
   }
 
   .dash-empty-copy p {
-    display: none;
+    display: block;
+    font-size: 0.8rem;
+    color: #a1a1aa;
+    line-height: 1.4;
+    margin-top: 2px;
   }
 
   .dash-add-form {
@@ -978,44 +1040,36 @@
   }
 
   .dash-dm-composer-wrap {
-    padding: 8px clamp(10px, 3vw, 14px) max(10px, env(safe-area-inset-bottom));
+    padding: 6px 10px max(10px, env(safe-area-inset-bottom));
     background: #000000;
     border-top: none;
   }
 
-  .dash-dm-composer {
-    border-radius: 10px;
-    background: #0b0b0d;
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    min-height: 48px;
-    padding: 6px 8px;
-  }
-
   .dash-dm-composer-input {
-    font-size: max(1rem, 16px);
+    font-size: max(0.95rem, 15px);
     line-height: 1.4;
   }
 
   .dash-dm-send-btn {
     flex-shrink: 0;
-    border-radius: 7px;
-    background: #ffffff;
-    color: #0a0a0a;
   }
 
-  /* Saved Space drawer opens cleanly as overlay on mobile */
+  /* Saved Space & Contact Info drawers open cleanly as full-height edge-to-edge overlays */
   .dash-context-drawer:not(.is-friends-context).is-open {
     position: fixed;
-    top: calc(env(safe-area-inset-top) + 48px);
-    right: env(safe-area-inset-right);
-    bottom: env(safe-area-inset-bottom);
-    width: min(88vw, 316px);
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(92vw, 340px);
     margin-left: 0;
-    z-index: 52;
+    z-index: 95;
     border-radius: 0;
-    border-left: 1px solid rgba(255, 255, 255, 0.1);
-    box-shadow: -16px 0 40px rgba(0, 0, 0, 0.85);
+    border: none;
+    border-left: 1px solid rgba(34, 34, 37, 0.75);
+    box-shadow: -20px 0 56px rgba(0, 0, 0, 0.88);
     background: #050507;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
   }
 
   .dash-context-drawer-inner {
@@ -1046,12 +1100,11 @@
   }
 
   .msg-gesture-pill {
-    width: 34px;
-    height: 34px;
-    background: linear-gradient(180deg, #1d1d24 0%, #0d0d11 100%);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-top-color: rgba(255, 255, 255, 0.24);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    width: 26px;
+    height: 26px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
   }
 
   .msg-gesture-pill.is-visible {
@@ -1088,6 +1141,11 @@
   .dash-dm-toolbar,
   .dash-fdm-toolbar {
     display: none;
+  }
+
+  .dash-dm-avatar-spacer {
+    width: 26px;
+    flex-shrink: 0;
   }
 
   .dash-dm-gutter-time {
@@ -1225,7 +1283,7 @@
     width: 36px;
     height: 36px;
     font-size: 0.88rem;
-    background: var(--android-avatar-bg, #1f1f26);
+    background: #1c1c1f;
     border: 1px solid rgba(255, 255, 255, 0.14);
   }
 
@@ -1437,11 +1495,11 @@
   }
 
   .dash-fdm-intro-card {
-    padding: 14px;
-    border-radius: 14px;
-    background: linear-gradient(180deg, #141418 0%, #09090b 100%);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-top-color: rgba(255, 255, 255, 0.15);
+    padding: 24px 16px;
+    border-radius: 16px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
     flex-wrap: wrap;
   }
 
@@ -1587,22 +1645,21 @@
   }
 
   .dash-friends-list {
-    gap: 8px;
+    gap: 0;
   }
 
   .dash-friend-row {
-    padding: 10px 12px;
-    min-height: 58px;
-    border-radius: 13px;
-    background: linear-gradient(180deg, #141418 0%, #09090b 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
+    padding: 11px 10px;
+    min-height: 54px;
+    border-radius: 10px;
+    background: transparent;
+    border: 1px solid transparent;
     gap: 10px;
     flex-wrap: wrap;
   }
 
   .dash-friend-row:active {
-    background: #17171c;
+    background: rgba(255, 255, 255, 0.06);
   }
 
   .dash-friend-row-main {
@@ -2111,270 +2168,7 @@
   }
 }
 
-/* ==========================================================================
-   Desktop Bento Dashboard Parity on Android / Mobile (<= 820px)
-   Keeps the 3-dash left DM drawer & right-side toggle drawer exactly as-is,
-   while bringing Desktop's sculpted monochrome bento cards & pills to mobile.
-   ========================================================================== */
-@media (max-width: 820px) {
-  .dash-shell {
-    padding:
-      calc(max(6px, env(safe-area-inset-top)) + 2px)
-      calc(max(6px, env(safe-area-inset-right)) + 2px)
-      calc(max(6px, env(safe-area-inset-bottom)) + 2px)
-      calc(max(6px, env(safe-area-inset-left)) + 2px);
-    gap: 8px;
-    background: #000000;
-  }
-
-  /* Top Floating Bento Header Bar (with 3-dash menu button kept on left) */
-  .dash-topbar {
-    border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
-    background: linear-gradient(180deg, #111115 0%, #070709 100%);
-    padding: 6px 10px;
-    min-height: 46px;
-  }
-
-  .dash-mobile-menu-btn {
-    border-radius: 10px;
-    background: #0b0b0d;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-  }
-
-  .dash-topbar-dot {
-    display: inline-block;
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.85);
-    flex-shrink: 0;
-  }
-
-  /* Left 3-dash drawer styled with Desktop's rounded floating rail + sidebar */
-  .dash-nav-drawer {
-    top: calc(max(6px, env(safe-area-inset-top)) + 56px);
-    bottom: calc(max(6px, env(safe-area-inset-bottom)) + 6px);
-    left: calc(max(6px, env(safe-area-inset-left)) + 4px);
-    gap: 8px;
-    padding: 0;
-    background: transparent;
-    box-shadow: none;
-    width: min(338px, calc(100vw - 18px));
-  }
-
-  .dash-rail {
-    border-radius: 16px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
-    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72);
-    padding: 12px 0;
-  }
-
-  .dash-sidebar {
-    border-radius: 16px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
-    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72);
-    overflow: hidden;
-  }
-
-  .dash-sidebar-search {
-    border-radius: 10px;
-    background: #060608;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-  }
-
-  .dash-nav-item {
-    border-radius: 10px;
-  }
-
-  .dash-nav-item.is-active {
-    background: #17171b;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-  }
-
-  .dash-active-dot {
-    display: inline-block;
-  }
-
-  .dash-dm-item {
-    border-radius: 10px;
-  }
-
-  .dash-dm-item.is-active {
-    background: #17171b;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-  }
-
-  /* Match Desktop monochrome circular avatars cleanly */
-  .dash-avatar {
-    background: #1e1e23 !important;
-    color: #ffffff !important;
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
-  }
-
-  .dash-avatar--on-high {
-    background: #27272e !important;
-  }
-
-  .dash-topbar-dot-initial {
-    background: #1e1e23;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-  }
-
-  .dash-user-card-wrap {
-    background: transparent;
-    border-top: none;
-    padding: 8px;
-  }
-
-  .dash-user-card {
-    border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    background: #0b0b0e;
-    padding: 7px 9px;
-  }
-
-  /* Main Workspace Bento Card matching Desktop */
-  .dash-main {
-    border-radius: 16px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
-    background: #050507;
-  }
-
-  .dash-main-header {
-    border-radius: 16px 16px 0 0;
-    background: #09090c;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    padding: 10px 12px;
-    gap: 8px;
-  }
-
-  /* Desktop segmented capsule tabs & rounded-full white Add Friend pill */
-  .dash-segmented {
-    background: #0d0d11;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 999px;
-    padding: 3px;
-    gap: 2px;
-  }
-
-  .dash-seg-tab {
-    border-radius: 999px;
-    min-height: 28px;
-    padding: 4px 10px;
-  }
-
-  .dash-seg-tab.is-active {
-    background: #222228;
-    color: #ffffff;
-  }
-
-  .dash-primary-pill {
-    border-radius: 999px;
-    min-height: 32px;
-    padding: 6px 13px;
-    background: #ffffff;
-    color: #09090b;
-  }
-
-  .dash-friends-panel {
-    background: transparent;
-  }
-
-  .dash-search-status-row {
-    flex-direction: row;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .dash-friends-search {
-    flex: 1;
-    min-width: 0;
-    border-radius: 11px;
-    background: #0a0a0d;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-  }
-
-  .dash-search-status-row .dash-count-pill {
-    width: auto;
-    flex-shrink: 0;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 999px;
-    background: #0b0b0e;
-    padding: 6px 10px;
-    color: rgba(255, 255, 255, 0.64);
-    text-align: center;
-  }
-
-  /* Desktop rounded Bento Empty Card with icon well */
-  .dash-empty-card {
-    background: linear-gradient(180deg, #101014 0%, #070709 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
-    border-radius: 16px;
-    padding: 24px 18px;
-    max-width: 360px;
-    margin: 0 auto;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  }
-
-  .dash-empty-icon-well {
-    display: grid;
-    place-items: center;
-    width: 42px;
-    height: 42px;
-    border-radius: 12px;
-    background: #17171c;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: rgba(255, 255, 255, 0.85);
-    margin: 0 auto 12px;
-  }
-
-  .dash-empty-copy h2 {
-    font-size: 0.96rem;
-    font-weight: 700;
-    color: #f4f4f6;
-  }
-
-  .dash-empty-copy p {
-    display: block;
-    font-size: 0.8rem;
-    color: rgba(255, 255, 255, 0.56);
-    line-height: 1.45;
-    margin-top: 4px;
-  }
-
-  /* Account Settings modal compact mobile fit */
-  .account-settings-modal {
-    width: 100%;
-    max-width: 440px;
-  }
-
-  .account-settings-tabs {
-    margin: 2px 0 12px;
-  }
-
-  /* Right-side drawer keeps toggle behavior, dressed in rounded Bento chrome */
-  .dash-context-drawer.is-open:not(.is-friends-context) {
-    border-radius: 16px 0 0 16px;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-right: none;
-    background: linear-gradient(180deg, #0d0d11 0%, #040406 100%);
-  }
-
-  .dash-dm-view,
-  .dash-fdm-view {
-    border-radius: 16px;
-    background: #050507;
-  }
-}
-
+/* Mobile Toast Badge & Header Search Alignment */
 @media (max-width: 820px) {
   .nx-toast-cat {
     font-size: 0.56rem;
@@ -2383,5 +2177,18 @@
 
   .nx-toast-time {
     font-size: 0.64rem;
+  }
+
+  .dash-expand-search.is-open {
+    width: min(176px, 44vw);
+  }
+
+  .account-settings-modal {
+    width: 100%;
+    max-width: 440px;
+  }
+
+  .account-settings-tabs {
+    margin: 2px 0 12px;
   }
 }

@@ -46,8 +46,6 @@ pub struct ManifestPlatformEntry {
 pub struct ReleaseManifest {
     pub version: String,
     #[serde(default)]
-    pub tag: Option<String>,
-    #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,

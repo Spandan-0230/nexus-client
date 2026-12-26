@@ -645,6 +645,12 @@ fn setup_desktop_tray(app: &tauri::App) {
 
 #[cfg(target_os = "windows")]
 fn configure_desktop_webview(app: &tauri::App) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    };
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.with_webview(|webview| unsafe {
             if let Ok(core) = webview.controller().CoreWebView2() {
@@ -653,6 +659,37 @@ fn configure_desktop_webview(app: &tauri::App) {
                     let _ = settings.SetIsStatusBarEnabled(false);
                     let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
                 }
+                // Let Windows OS Privacy settings govern mic/camera instead of Edge's browser prompt.
+                let mut token = 0i64;
+                let handler = PermissionRequestedEventHandler::create(Box::new(
+                    |_sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut kind = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                        if args.PermissionKind(&mut kind).is_ok()
+                            && (kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                                || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA)
+                        {
+                            let mut uri_ptr = windows::core::PWSTR::null();
+                            let allowed_origin = if args.Uri(&mut uri_ptr).is_ok() {
+                                let uri = take_pwstr(uri_ptr);
+                                uri.starts_with("http://tauri.localhost")
+                                    || uri.starts_with("https://tauri.localhost")
+                                    || uri.starts_with("tauri://localhost")
+                                    || (cfg!(debug_assertions)
+                                        && uri.starts_with("http://localhost:1420"))
+                            } else {
+                                false
+                            };
+                            if allowed_origin {
+                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = core.add_PermissionRequested(&handler, &mut token);
             }
         });
     }

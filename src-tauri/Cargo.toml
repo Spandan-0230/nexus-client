@@ -1,6 +1,6 @@
 [package]
 name = "nexus-client"
-version = "0.2.4"
+version = "0.2.5"
 description = "Nexus Desktop Client"
 authors = ["Spandan"]
 edition = "2021"
@@ -24,6 +24,7 @@ tauri-plugin-single-instance = "2"
 [target.'cfg(target_os = "windows")'.dependencies]
 png = "0.18"
 sha2 = "0.11"
+webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "Foundation",

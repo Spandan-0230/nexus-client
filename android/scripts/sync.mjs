@@ -51,6 +51,11 @@ function syncGradleDependencies() {
   // Also turn off JNI debuggable overhead (speeds up launch/WebView IPC dramatically)
   content = content.replace(/isJniDebuggable\s*=\s*true/, "isJniDebuggable = false");
 
+  // Upgrade Java/Kotlin compile target from deprecated 1.8 to 17 (avoids JDK 25 deprecation warning)
+  content = content
+    .replace(/JavaVersion\.VERSION_1_8/g, "JavaVersion.VERSION_17")
+    .replace(/JvmTarget\.JVM_1_8/g, "JvmTarget.JVM_17");
+
   // Sign local release builds with debug keystore when no custom keystore.properties exists
   // so developers can test full AOT/R8 release speed with the registered debug SHA-1.
   const keystoreProps = join(repoRoot, "src-tauri", "gen", "android", "keystore.properties");
@@ -126,6 +131,10 @@ export function syncAndroidConfig() {
     [
       join(src, "PackageReplacedReceiver.kt"),
       join(gen, "java", "com", "spandan", "nexus", "PackageReplacedReceiver.kt"),
+    ],
+    [
+      join(src, "NexusUpdateJobService.kt"),
+      join(gen, "java", "com", "spandan", "nexus", "NexusUpdateJobService.kt"),
     ],
     [
       join(src, "google-services.json"),

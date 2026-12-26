@@ -10,9 +10,13 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { generateNotificationBadge } from "./badgeGenerator";
 
 export const APP_VERSION_FALLBACK = "0.2.0";
 export const RELEASES_PAGE_URL = "https://github.com/Spandan-0230/nexus-client/releases/latest";
+const NOTIFIED_UPDATE_VERSION_KEY = "nexus_notified_update_ver_v1";
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const INITIAL_UPDATE_CHECK_DELAY_MS = 6_000;
 
 export interface UpdateCheckResult {
   currentVersion: string;
@@ -266,4 +270,87 @@ export async function downloadAndInstallAppUpdate(info: UpdateCheckResult): Prom
   }
 
   window.open(RELEASES_PAGE_URL, "_blank", "noopener,noreferrer");
+}
+
+function readNotifiedUpdateVersion(): string {
+  try {
+    return localStorage.getItem(NOTIFIED_UPDATE_VERSION_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeNotifiedUpdateVersion(version: string): void {
+  try {
+    localStorage.setItem(NOTIFIED_UPDATE_VERSION_KEY, version);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function notifyDesktopUpdateAvailable(info: UpdateCheckResult): void {
+  if (!isTauriDesktopUpdater() || !info.updateAvailable) return;
+  const cleanVer = info.latestVersion.trim().replace(/^[vV]/, "");
+  if (!cleanVer || readNotifiedUpdateVersion() === cleanVer) return;
+  writeNotifiedUpdateVersion(cleanVer);
+  const badge = generateNotificationBadge({
+    category: "system",
+    senderName: "Nexus",
+  });
+  void invoke("send_desktop_notification", {
+    title: `Nexus v${cleanVer} available`,
+    body: "A new update is ready. Click to download and install.",
+    category: "system",
+    groupName: null,
+    senderName: "Nexus",
+    target: "app:update",
+    sentAtMs: Date.now(),
+    tag: `nexus-update-${cleanVer}`,
+    badgeKey: badge?.key ?? null,
+    badgePngBase64: badge?.pngBase64 ?? null,
+    silent: false,
+  }).catch(() => undefined);
+}
+
+/**
+ * Periodically checks for updates while the app runs (including Desktop minimized to tray).
+ * Fires a single deduplicated native Windows WinRT toast per new version.
+ */
+export function startBackgroundUpdateWatcher(
+  onUpdateFound: (info: UpdateCheckResult) => void
+): () => void {
+  let cancelled = false;
+  let running = false;
+
+  const runCheck = () => {
+    if (cancelled || running) return;
+    running = true;
+    void checkForAppUpdate()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.updateAvailable) {
+          onUpdateFound(res);
+          notifyDesktopUpdateAvailable(res);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        running = false;
+      });
+  };
+
+  const bootTimer = window.setTimeout(runCheck, INITIAL_UPDATE_CHECK_DELAY_MS);
+  const intervalId = window.setInterval(runCheck, UPDATE_CHECK_INTERVAL_MS);
+  const onOnline = () => runCheck();
+  const onResume = () => runCheck();
+  window.addEventListener("online", onOnline);
+  window.addEventListener("nexus-app-resume", onResume);
+
+  return () => {
+    cancelled = true;
+    window.clearTimeout(bootTimer);
+    window.clearInterval(intervalId);
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("nexus-app-resume", onResume);
+  };
 }

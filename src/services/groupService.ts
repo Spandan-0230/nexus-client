@@ -67,6 +67,29 @@ export interface GroupMessage {
 }
 
 const groupKeyCache = new Map<string, CryptoKey>();
+const groupProfileCache = new Map<string, { profile: PublicProfile; fetchedAt: number }>();
+const GROUP_PROFILE_TTL_MS = 5 * 60 * 1000;
+
+async function getCachedGroupProfile(
+  uid: string,
+  knownProfiles?: Record<string, PublicProfile>
+): Promise<PublicProfile | null> {
+  const known = knownProfiles?.[uid];
+  if (known?.identityPubKey) {
+    groupProfileCache.set(uid, { profile: known, fetchedAt: Date.now() });
+    return known;
+  }
+  const cached = groupProfileCache.get(uid);
+  if (cached && Date.now() - cached.fetchedAt < GROUP_PROFILE_TTL_MS) {
+    return cached.profile;
+  }
+  const fetched = await getPublicProfile(uid).catch(() => null);
+  if (fetched) {
+    groupProfileCache.set(uid, { profile: fetched, fetchedAt: Date.now() });
+    return fetched;
+  }
+  return cached?.profile ?? null;
+}
 
 function formatShortTime(ms: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -149,8 +172,9 @@ export async function createEncryptedGroup(
   myUid: string,
   vaultKey: CryptoKey,
   memberUidsInput: string[],
-  customName: string
-): Promise<string> {
+  customName: string,
+  knownProfiles?: Record<string, PublicProfile>
+): Promise<{ id: string; summary: GroupSummary }> {
   const uniqueMembers = Array.from(new Set([myUid, ...memberUidsInput.filter(Boolean)]));
   if (uniqueMembers.length < 2) {
     throw new Error("Select at least one friend to start a group.");
@@ -166,21 +190,26 @@ export async function createEncryptedGroup(
   const rawGroupB64 = bytesToBase64(rawGroupBytes);
 
   const memberKeys: Record<string, WrappedGroupMemberKey> = {};
+  const memberProfiles: Record<string, PublicProfile> = {};
   const memberNames: string[] = [];
 
   try {
-    for (const memberUid of uniqueMembers) {
-      if (memberUid === myUid) {
-        const env = await encryptJsonPayload(vaultKey, { k: rawGroupB64 });
-        memberKeys[memberUid] = { ...env, fromUid: myUid };
-      } else {
-        const profile = await getPublicProfile(memberUid);
-        if (!profile?.identityPubKey) {
-          throw new Error(
-            `@${profile?.username || "user"} hasn't unlocked E2EE yet.`
-          );
+    // Wrap every member key in parallel for near-instant group creation
+    const wrappedResults = await Promise.all(
+      uniqueMembers.map(async (memberUid) => {
+        if (memberUid === myUid) {
+          const env = await encryptJsonPayload(vaultKey, { k: rawGroupB64 });
+          return { memberUid, env: { ...env, fromUid: myUid }, profile: null as PublicProfile | null };
         }
-        memberNames.push(profile.username);
+        const profile = await getCachedGroupProfile(memberUid, knownProfiles);
+        if (!profile?.identityPubKey) {
+          return {
+            memberUid,
+            missingName: profile?.username || "member",
+            env: null as WrappedGroupMemberKey | null,
+            profile: null as PublicProfile | null,
+          };
+        }
         const pairConvId = getConversationId(myUid, memberUid);
         const pairKey = await deriveConversationSharedKey(
           pair.privateKey,
@@ -189,7 +218,24 @@ export async function createEncryptedGroup(
           myKeySig
         );
         const env = await encryptJsonPayload(pairKey, { k: rawGroupB64 });
-        memberKeys[memberUid] = { ...env, fromUid: myUid };
+        return { memberUid, env: { ...env, fromUid: myUid }, profile };
+      })
+    );
+
+    const missingUsers = wrappedResults
+      .filter((r) => !r.env)
+      .map((r) => `@${"missingName" in r ? r.missingName : "user"}`);
+    if (missingUsers.length > 0) {
+      throw new Error(
+        `${missingUsers.join(", ")} ${missingUsers.length === 1 ? "hasn't" : "haven't"} unlocked E2EE yet.`
+      );
+    }
+
+    for (const r of wrappedResults) {
+      if (r.env) memberKeys[r.memberUid] = r.env;
+      if (r.profile) {
+        memberProfiles[r.memberUid] = r.profile;
+        memberNames.push(r.profile.username);
       }
     }
 
@@ -199,6 +245,10 @@ export async function createEncryptedGroup(
       memberNames.slice(0, 3).join(", ") ||
       "New Group"
     ).slice(0, 48);
+    const now = Date.now();
+
+    const imported = await importRawGroupKey(rawGroupBytes);
+    groupKeyCache.set(groupId, imported);
 
     await setDoc(doc(db, "groups", groupId), {
       id: groupId,
@@ -206,7 +256,7 @@ export async function createEncryptedGroup(
       creatorUid: myUid,
       memberUids: uniqueMembers,
       memberKeys,
-      lastMessageAt: Date.now(),
+      lastMessageAt: now,
       lastMessageId: null,
       lastMessageSenderUid: null,
       lastMessagePreview: null,
@@ -214,9 +264,21 @@ export async function createEncryptedGroup(
       updatedAt: serverTimestamp(),
     });
 
-    const imported = await importRawGroupKey(rawGroupBytes);
-    groupKeyCache.set(groupId, imported);
-    return groupId;
+    return {
+      id: groupId,
+      summary: {
+        id: groupId,
+        name: groupName,
+        creatorUid: myUid,
+        memberUids: uniqueMembers,
+        memberProfiles,
+        lastMessageAt: now,
+        lastMessageId: null,
+        lastMessageSenderUid: null,
+        lastMessagePreviewText: null,
+        myWrappedKey: memberKeys[myUid] ?? null,
+      },
+    };
   } finally {
     rawGroupBytes.fill(0);
   }
@@ -231,70 +293,62 @@ export function subscribeGroups(
     collection(db, "groups"),
     where("memberUids", "array-contains", myUid)
   );
-  const profileCache = new Map<string, PublicProfile>();
   let disposed = false;
   let seq = 0;
 
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     async (snap) => {
       const mySeq = (seq += 1);
-      const list: GroupSummary[] = [];
+      const list = await Promise.all(
+        snap.docs.map(async (dSnap): Promise<GroupSummary> => {
+          const d = dSnap.data();
+          const memberUids = Array.isArray(d.memberUids)
+            ? (d.memberUids as string[])
+            : [];
+          const rawKeys = (d.memberKeys && typeof d.memberKeys === "object"
+            ? d.memberKeys
+            : {}) as Record<string, WrappedGroupMemberKey>;
+          const myWrappedKey = rawKeys[myUid] ?? null;
 
-      for (const dSnap of snap.docs) {
-        const d = dSnap.data();
-        const memberUids = Array.isArray(d.memberUids)
-          ? (d.memberUids as string[])
-          : [];
-        const rawKeys = (d.memberKeys && typeof d.memberKeys === "object"
-          ? d.memberKeys
-          : {}) as Record<string, WrappedGroupMemberKey>;
-        const myWrappedKey = rawKeys[myUid] ?? null;
+          const memberProfiles: Record<string, PublicProfile> = {};
+          const [_, previewText] = await Promise.all([
+            Promise.all(
+              memberUids.map(async (uid) => {
+                if (uid === myUid) return;
+                const p = await getCachedGroupProfile(uid);
+                if (p) memberProfiles[uid] = p;
+              })
+            ),
+            (async (): Promise<string | null> => {
+              if (!isEncryptedEnvelope(d.lastMessagePreview) || !myWrappedKey) return null;
+              try {
+                const gKey = await resolveMyGroupKey(myUid, vaultKey, dSnap.id, myWrappedKey);
+                if (!gKey) return null;
+                const p = await decryptJsonPayload<{ text?: string }>(gKey, d.lastMessagePreview);
+                return typeof p.text === "string" ? p.text : null;
+              } catch {
+                return "Encrypted message";
+              }
+            })(),
+          ]);
 
-        const memberProfiles: Record<string, PublicProfile> = {};
-        await Promise.all(
-          memberUids.map(async (uid) => {
-            if (uid === myUid) return;
-            const cached = profileCache.get(uid);
-            if (cached) {
-              memberProfiles[uid] = cached;
-              return;
-            }
-            const fetched = await getPublicProfile(uid).catch(() => null);
-            if (fetched) {
-              profileCache.set(uid, fetched);
-              memberProfiles[uid] = fetched;
-            }
-          })
-        );
-
-        let previewText: string | null = null;
-        if (isEncryptedEnvelope(d.lastMessagePreview) && myWrappedKey) {
-          try {
-            const gKey = await resolveMyGroupKey(myUid, vaultKey, dSnap.id, myWrappedKey);
-            if (gKey) {
-              const p = await decryptJsonPayload<{ text?: string }>(gKey, d.lastMessagePreview);
-              previewText = typeof p.text === "string" ? p.text : null;
-            }
-          } catch {
-            previewText = "Encrypted message";
-          }
-        }
-
-        list.push({
-          id: dSnap.id,
-          name: typeof d.name === "string" && d.name.trim() ? d.name : "Group",
-          creatorUid: typeof d.creatorUid === "string" ? d.creatorUid : "",
-          memberUids,
-          memberProfiles,
-          lastMessageAt: typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0,
-          lastMessageId: typeof d.lastMessageId === "string" ? d.lastMessageId : null,
-          lastMessageSenderUid:
-            typeof d.lastMessageSenderUid === "string" ? d.lastMessageSenderUid : null,
-          lastMessagePreviewText: previewText,
-          myWrappedKey,
-        });
-      }
+          return {
+            id: dSnap.id,
+            name: typeof d.name === "string" && d.name.trim() ? d.name : "Group",
+            creatorUid: typeof d.creatorUid === "string" ? d.creatorUid : "",
+            memberUids,
+            memberProfiles,
+            lastMessageAt: typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0,
+            lastMessageId: typeof d.lastMessageId === "string" ? d.lastMessageId : null,
+            lastMessageSenderUid:
+              typeof d.lastMessageSenderUid === "string" ? d.lastMessageSenderUid : null,
+            lastMessagePreviewText: previewText,
+            myWrappedKey,
+          };
+        })
+      );
 
       if (disposed || mySeq !== seq) return;
       list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
@@ -381,7 +435,8 @@ export async function sendGroupMessage(
   vaultKey: CryptoKey,
   group: GroupSummary,
   text: string,
-  replyTo?: ReplyRef
+  replyTo?: ReplyRef,
+  onOptimistic?: (msg: GroupMessage) => void
 ): Promise<void> {
   const trimmed = text.trim();
   if (!trimmed) return;
@@ -390,11 +445,22 @@ export async function sendGroupMessage(
 
   const now = Math.floor(Date.now());
   const msgId = `${now}-${crypto.randomUUID().slice(0, 8)}`;
+  const timestamp = formatShortTime(now);
+  onOptimistic?.({
+    id: msgId,
+    groupId: group.id,
+    authorUid: myUid,
+    text: trimmed,
+    timestamp,
+    createdAtMs: now,
+    replyTo,
+    deliveryStatus: "sending",
+  });
   const [msgEnv, prevEnv]: [EncryptedEnvelope, EncryptedEnvelope] = await Promise.all([
     encryptJsonPayload(gKey, {
       id: msgId,
       text: trimmed,
-      timestamp: formatShortTime(now),
+      timestamp,
       createdAtMs: now,
       ...(replyTo ? { replyTo } : {}),
     }),

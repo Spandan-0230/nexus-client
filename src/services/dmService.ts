@@ -211,11 +211,29 @@ const DELIVERY_ACK_COOLDOWN_MS = 250;
 
 const syncedAndroidNotifKeys = new Set<string>();
 const syncedAndroidAvatars = new Map<string, string>();
+const syncedAndroidChannels = new Map<string, string>();
 
 interface AndroidCryptoNotifBridge {
   syncConversationKey?: (convId: string, rawKeyBase64: string) => void;
   syncConversationAvatar?: (convId: string, avatarDataUrl: string) => void;
+  syncConversationChannel?: (convId: string, displayName: string) => void;
   consumeDeliveredNotifIds?: () => string;
+}
+
+function maybeSyncConversationChannelToAndroid(
+  conversationId: string,
+  displayName: string
+): void {
+  const bridge = getAndroidCryptoNotifBridge();
+  if (!bridge?.syncConversationChannel || !conversationId) return;
+  const clean = displayName.trim().slice(0, 48);
+  if (!clean || syncedAndroidChannels.get(conversationId) === clean) return;
+  syncedAndroidChannels.set(conversationId, clean);
+  try {
+    bridge.syncConversationChannel(conversationId, clean);
+  } catch {
+    syncedAndroidChannels.delete(conversationId);
+  }
 }
 
 function maybeSyncConversationAvatarToAndroid(
@@ -1421,6 +1439,7 @@ export function subscribeConversations(
               conversationId: convId,
               senderUid: peerUid,
               senderUsername: senderName,
+              senderNickname: prefsByConv.get(convId)?.nickname ?? null,
               senderAvatarUrl: peerProfileCache.get(peerUid)?.avatarDataUrl ?? null,
               currentUid: myUid,
               previewText: item.text,
@@ -1447,6 +1466,7 @@ export function subscribeConversations(
             conversationId: convId,
             senderUid: peerUid,
             senderUsername: senderName,
+            senderNickname: prefsByConv.get(convId)?.nickname ?? null,
             senderAvatarUrl: peerProfileCache.get(peerUid)?.avatarDataUrl ?? null,
             currentUid: myUid,
             previewText: fallbackPreview || "New encrypted message",
@@ -1601,6 +1621,14 @@ export function subscribeConversations(
 
         const peerTypingTs = typeof typingMap[peerUid] === "number" ? (typingMap[peerUid] as number) : 0;
         const prefs = prefsByConv.get(entry.id) ?? { muted: false, pinned: false, hidden: false };
+        if (profile) {
+          const chanName = prefs.nickname?.trim()
+            ? prefs.nickname.trim()
+            : profile.username
+              ? `@${profile.username}`
+              : "Direct Message";
+          maybeSyncConversationChannelToAndroid(entry.id, chanName);
+        }
         const presence = peerPresence.get(peerUid) ?? { online: false, lastSeenAt: null };
         const peerLastReadAt = typeof readMap[peerUid] === "number" ? (readMap[peerUid] as number) : 0;
         const myLastReadAt = typeof readMap[myUid] === "number" ? (readMap[myUid] as number) : 0;
@@ -1941,6 +1969,7 @@ export function subscribeConversations(
                 conversationId: item.convId,
                 senderUid: item.lastMessageSenderUid,
                 senderUsername: senderName,
+                senderNickname: prefsByConv.get(item.convId)?.nickname ?? null,
                 senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
                 currentUid: myUid,
                 previewText: item.previewText || "New encrypted message",

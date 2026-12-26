@@ -35,6 +35,7 @@ export function GroupDmView({
   onBack,
 }: GroupDmViewProps) {
   const [messages, setMessages] = useState<GroupMessage[]>([]);
+  const [optimisticMsgs, setOptimisticMsgs] = useState<GroupMessage[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -52,14 +53,29 @@ export function GroupDmView({
       myUid,
       vaultKey,
       group,
-      (list) => setMessages(list),
+      (list) => {
+        setMessages(list);
+        const confirmed = new Set(list.map((m) => m.id));
+        setOptimisticMsgs((prev) =>
+          prev.filter((o) => o.deliveryStatus === "error" || !confirmed.has(o.id))
+        );
+      },
       (err) => setError(err)
     );
   }, [myUid, vaultKey, group.id]);
 
+  const mergedMessages = useMemo(() => {
+    const map = new Map<string, GroupMessage>();
+    for (const m of messages) map.set(m.id, m);
+    for (const o of optimisticMsgs) {
+      if (!map.has(o.id)) map.set(o.id, o);
+    }
+    return Array.from(map.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+  }, [messages, optimisticMsgs]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+  }, [mergedMessages.length]);
 
   const memberName = (uid: string): string => {
     if (uid === myUid) return myDisplayName;
@@ -73,9 +89,9 @@ export function GroupDmView({
 
   const authorByMsgId = useMemo(() => {
     const map = new Map<string, string>();
-    for (const m of messages) map.set(m.id, m.authorUid);
+    for (const m of mergedMessages) map.set(m.id, m.authorUid);
     return map;
-  }, [messages]);
+  }, [mergedMessages]);
 
   const submit = async () => {
     const trimmed = draft.trim();
@@ -84,9 +100,16 @@ export function GroupDmView({
     setDraft("");
     setReplyTarget(null);
     setEmojiOpen(false);
+    let tempId = "";
     try {
-      await sendGroupMessage(myUid, vaultKey, group, trimmed, reply);
+      await sendGroupMessage(myUid, vaultKey, group, trimmed, reply, (opt) => {
+        tempId = opt.id;
+        setOptimisticMsgs((prev) => [...prev.filter((x) => x.id !== opt.id), opt]);
+      });
     } catch (err) {
+      if (tempId) {
+        setOptimisticMsgs((prev) => prev.filter((x) => x.id !== tempId));
+      }
       setDraft(trimmed);
       emitUiHint("Send failed", err instanceof Error ? err.message : "Could not send message.", "warning");
     }
@@ -155,7 +178,7 @@ export function GroupDmView({
 
       <div className="dash-dm-timeline dash-fdm-timeline" role="log" aria-label={group.name}>
         {error && <div className="dash-inline-notice">{error}</div>}
-        {messages.length === 0 ? (
+        {mergedMessages.length === 0 ? (
           <div className="dash-empty-center">
             <div className="dash-empty-card">
               <div className="dash-empty-icon-well">
@@ -169,8 +192,8 @@ export function GroupDmView({
           </div>
         ) : (
           <div className="dash-fdm-list">
-            {messages.map((msg, idx) => {
-              const prev = idx > 0 ? messages[idx - 1] : null;
+            {mergedMessages.map((msg, idx) => {
+              const prev = idx > 0 ? mergedMessages[idx - 1] : null;
               const isMine = msg.authorUid === myUid;
               const isGrouped =
                 prev !== null &&
@@ -196,7 +219,7 @@ export function GroupDmView({
 
                   <div className="dash-dm-row-main">
                     {isGrouped ? (
-                      <span className="dash-dm-gutter-time">{msg.timestamp}</span>
+                      <span className="dash-dm-avatar-spacer" aria-hidden="true" />
                     ) : (
                       <Avatar
                         label={memberName(msg.authorUid)}
@@ -240,8 +263,15 @@ export function GroupDmView({
                           />
                         </div>
                       ) : (
-                        <div className="dash-dm-text-wrap">
-                          <RichMessageBody text={msg.text} />
+                        <div className="dash-fdm-body-line">
+                          <div className="dash-dm-text-wrap">
+                            <RichMessageBody text={msg.text} />
+                          </div>
+                          {isGrouped && (
+                            <span className="dash-dm-gutter-time" aria-hidden="true">
+                              {msg.timestamp}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>

@@ -302,38 +302,29 @@ async function retryOnNetworkError<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function createQrSession(): Promise<QrSessionResponse> {
-  if (AUTH_API_URL) {
-    try {
-      const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/create`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          deviceLabel:
-            typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
-              ? "Windows Desktop"
-              : typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent)
-                ? "Mac Desktop"
-                : "Nexus Desktop",
-          platform: isTauriRuntime() ? "desktop" : "web",
-        }),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as QrSessionResponse;
-        if (data?.sessionId && data?.qrPayload) return data;
-      }
-    } catch {
-      // Fall through to local stub if offline
-    }
+  if (!AUTH_API_URL) {
+    throw new Error("QR login server is not configured.");
   }
-  if (isTauriRuntime()) {
-    return invoke<QrSessionResponse>("create_qr_session");
+  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/create`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      deviceLabel:
+        typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
+          ? "Windows Desktop"
+          : typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent)
+            ? "Mac Desktop"
+            : "Nexus Desktop",
+      platform: isTauriRuntime() ? "desktop" : "web",
+    }),
+  });
+  const data = (await resp.json().catch(() => null)) as
+    | (QrSessionResponse & { error?: string })
+    | null;
+  if (!resp.ok || !data?.sessionId || !data?.qrPayload) {
+    throw new Error(data?.error || `QR service unavailable (${resp.status}).`);
   }
-  const randomCode = Math.random().toString(16).slice(2, 10).toUpperCase();
-  return {
-    sessionId: `NX-${randomCode}`,
-    qrPayload: `https://nexus.app/auth/qr?token=NX-${randomCode}`,
-    expiresInSecs: 30,
-  };
+  return data;
 }
 
 export async function claimQrSession(
@@ -342,15 +333,24 @@ export async function claimQrSession(
 ): Promise<
   | { status: "pending" }
   | { status: "expired" }
+  | { status: "rate_limited" }
+  | { status: "error" }
   | { status: "approved"; customToken: string; uid: string; username: string }
 > {
   if (!AUTH_API_URL || !sessionId || !secret) return { status: "expired" };
-  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/claim`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sessionId, secret }),
-  });
-  if (!resp.ok) return { status: "expired" };
+  let resp: Response;
+  try {
+    resp = await fetch(`${AUTH_API_URL}/api/auth/qr/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, secret }),
+    });
+  } catch {
+    return { status: "error" };
+  }
+  if (resp.status === 429) return { status: "rate_limited" };
+  if (resp.status === 404 || resp.status === 410) return { status: "expired" };
+  if (!resp.ok) return { status: "error" };
   const data = (await resp.json().catch(() => null)) as
     | { status?: string; customToken?: string; uid?: string; username?: string }
     | null;
@@ -363,7 +363,8 @@ export async function claimQrSession(
     };
   }
   if (data?.status === "pending") return { status: "pending" };
-  return { status: "expired" };
+  if (data?.status === "expired") return { status: "expired" };
+  return { status: "error" };
 }
 
 export async function approveQrSession(
