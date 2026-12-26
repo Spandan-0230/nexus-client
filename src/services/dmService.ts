@@ -20,15 +20,16 @@ import {
   enableNetwork,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   orderBy,
   query,
-  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
@@ -181,9 +182,11 @@ interface RawConversationDoc {
 // Live in-memory cache of public profiles (including ECDH public keys) so send/receive
 // skips redundant Firestore getDoc round-trips once a peer has been observed.
 const peerProfileCache = new Map<string, PublicProfile>();
+const safetyFpCache = new Map<string, string>();
 const lastDeliveredWritten = new Map<string, number>();
+const lastDeliveredSentAt = new Map<string, number>();
 const pendingDeliveredTimers = new Map<string, number>();
-const DELIVERY_ACK_DEBOUNCE_MS = 220;
+const DELIVERY_ACK_COOLDOWN_MS = 250;
 
 const syncedAndroidNotifKeys = new Set<string>();
 
@@ -251,7 +254,9 @@ function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
 
 export function clearDmRuntimeCaches(): void {
   peerProfileCache.clear();
+  safetyFpCache.clear();
   lastDeliveredWritten.clear();
+  lastDeliveredSentAt.clear();
   syncedAndroidNotifKeys.clear();
   for (const timer of pendingDeliveredTimers.values()) {
     window.clearTimeout(timer);
@@ -302,11 +307,21 @@ function scheduleDeliveryAck(myUid: string, conversationId: string, deliveredAtM
   const safeMs = Math.floor(deliveredAtMs);
   const key = `${myUid}:${conversationId}`;
   if ((lastDeliveredWritten.get(key) ?? 0) >= safeMs) return;
+  const now = Date.now();
+  const prevSentAt = lastDeliveredSentAt.get(key) ?? 0;
+  // Leading-edge immediate ack (0ms) for instant double grey ticks; coalesce rapid bursts only.
+  if (now - prevSentAt >= DELIVERY_ACK_COOLDOWN_MS && !pendingDeliveredTimers.has(key)) {
+    lastDeliveredSentAt.set(key, now);
+    void markConversationDelivered(myUid, conversationId, safeMs);
+    return;
+  }
   cancelPendingDeliveryAck(myUid, conversationId);
+  const wait = Math.max(40, DELIVERY_ACK_COOLDOWN_MS - (now - prevSentAt));
   const timer = window.setTimeout(() => {
     pendingDeliveredTimers.delete(key);
+    lastDeliveredSentAt.set(key, Date.now());
     void markConversationDelivered(myUid, conversationId, safeMs);
-  }, DELIVERY_ACK_DEBOUNCE_MS);
+  }, wait);
   pendingDeliveredTimers.set(key, timer);
 }
 
@@ -503,10 +518,26 @@ async function resolveConversationCrypto(
   }
 
   const myKeySig = `${myPublicJwk.x}:${myPublicJwk.y}`;
-  const [sharedKey, safetyFingerprint] = await Promise.all([
-    deriveConversationSharedKey(pair.privateKey, peerPublicJwk, conversationId, myKeySig),
-    computeSafetyFingerprint(myPublicJwk, peerPublicJwk),
-  ]);
+  const fpCacheKey = `${myKeySig}|${peerPublicJwk.x}:${peerPublicJwk.y}`;
+  const cachedFp = safetyFpCache.get(fpCacheKey);
+  const sharedKeyPromise = deriveConversationSharedKey(
+    pair.privateKey,
+    peerPublicJwk,
+    conversationId,
+    myKeySig
+  );
+  let sharedKey: CryptoKey;
+  let safetyFingerprint: string;
+  if (cachedFp) {
+    sharedKey = await sharedKeyPromise;
+    safetyFingerprint = cachedFp;
+  } else {
+    [sharedKey, safetyFingerprint] = await Promise.all([
+      sharedKeyPromise,
+      computeSafetyFingerprint(myPublicJwk, peerPublicJwk),
+    ]);
+    safetyFpCache.set(fpCacheKey, safetyFingerprint);
+  }
 
   maybeSyncConversationKeyToAndroid(conversationId, pair.privateKey, peerPublicJwk, myKeySig);
 
@@ -2207,52 +2238,34 @@ export async function sendDmMessage(
       updatedAt: serverTimestamp(),
     };
 
-    // Single atomic transaction reads fresh peer unreadCount and commits message + preview.
-    const runSendTx = async () =>
-      runTransaction(db, async (tx) => {
-        const freshSnap = await tx.get(convRef);
-        if (!freshSnap.exists()) {
-          return false;
-        }
-        const freshData = freshSnap.data();
-        const freshStatus = parseDmStatus(freshData?.status);
-        if (freshStatus === "blocked") {
-          throw new Error("Cannot send messages in a blocked conversation.");
-        }
-        if (freshStatus === "declined") {
-          throw new Error("This message request was declined.");
-        }
-        const unreadMap =
-          freshData?.unreadCounts && typeof freshData.unreadCounts === "object"
-            ? (freshData.unreadCounts as Record<string, unknown>)
-            : {};
-        const rawPeerUnread = unreadMap[peerUid];
-        const existingUnreadPeer =
-          typeof rawPeerUnread === "number" && Number.isFinite(rawPeerUnread) && rawPeerUnread >= 0
-            ? Math.floor(rawPeerUnread)
-            : 0;
-        const nextPeerUnread = existingUnreadPeer + 1;
-        const keysCount = Object.keys(freshData ?? {}).length;
-        const prevId = typeof freshData?.lastMessageId === "string" ? freshData.lastMessageId : "null";
-        diag = `status=${freshStatus},keys=${keysCount},oldUnread=${String(rawPeerUnread)},nextUnread=${nextPeerUnread},prevId=${prevId.slice(0, 14)},previewCt=${previewEnvelope.ct.length}`;
-
-        tx.set(msgRef, msgDocData);
-        tx.update(convRef, {
-          ...baseConvPatch,
-          [`unreadCounts.${peerUid}`]: nextPeerUnread,
-        });
-        return true;
+    // Single atomic writeBatch (1 network round-trip, zero transaction contention aborts,
+    // instant 0ms local latency compensation across chat + sidebar listeners).
+    const runSendBatch = async () => {
+      diag = `mode=batch,previewCt=${previewEnvelope.ct.length}`;
+      const batch = writeBatch(db);
+      batch.set(msgRef, msgDocData);
+      batch.update(convRef, {
+        ...baseConvPatch,
+        [`unreadCounts.${peerUid}`]: increment(1),
       });
+      await batch.commit();
+    };
 
-    stage = "tx_commit";
-    const committed = await runSendTx();
-    if (!committed) {
-      stage = "create_conversation";
-      await createConversationDoc(myUid, peerUid, "pending");
-      stage = "tx_commit";
-      const retried = await runSendTx();
-      if (!retried) {
-        throw new Error("Conversation was removed before sending.");
+    stage = "batch_commit";
+    try {
+      await runSendBatch();
+    } catch (batchErr) {
+      const batchCode =
+        typeof batchErr === "object" && batchErr !== null && "code" in batchErr
+          ? String((batchErr as { code?: unknown }).code || "")
+          : "";
+      if (batchCode === "not-found") {
+        stage = "create_conversation";
+        await createConversationDoc(myUid, peerUid, "pending");
+        stage = "batch_commit";
+        await runSendBatch();
+      } else {
+        throw batchErr;
       }
     }
 

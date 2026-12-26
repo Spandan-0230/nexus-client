@@ -525,7 +525,6 @@ export function FriendDmView({
 
     setSendingCount((c) => c + 1);
     setComposerError(null);
-    setTypingState(myUid, conversation.id, false);
     let optimisticAdded = Boolean(retryId);
 
     try {

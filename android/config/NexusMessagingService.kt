@@ -13,6 +13,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
@@ -24,6 +25,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.content.LocusIdCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -75,12 +79,12 @@ class NexusMessagingService : FirebaseMessagingService() {
     private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,128}$")
 
     private val AVATAR_PALETTES = arrayOf(
-      intArrayOf(0xFF24242B.toInt(), 0xFF141418.toInt(), 0xFF52525B.toInt()),
-      intArrayOf(0xFF1F2429.toInt(), 0xFF111519.toInt(), 0xFF4A5562.toInt()),
-      intArrayOf(0xFF26232A.toInt(), 0xFF141217.toInt(), 0xFF5C5368.toInt()),
-      intArrayOf(0xFF212625.toInt(), 0xFF111514.toInt(), 0xFF4B5C58.toInt()),
-      intArrayOf(0xFF272521.toInt(), 0xFF151411.toInt(), 0xFF615B4D.toInt()),
-      intArrayOf(0xFF23232E.toInt(), 0xFF121218.toInt(), 0xFF53536B.toInt())
+      intArrayOf(0xFF3E424D.toInt(), 0xFF1E2026.toInt()),
+      intArrayOf(0xFF313D4E.toInt(), 0xFF19202A.toInt()),
+      intArrayOf(0xFF42364B.toInt(), 0xFF201A26.toInt()),
+      intArrayOf(0xFF30423E.toInt(), 0xFF182220.toInt()),
+      intArrayOf(0xFF473F34.toInt(), 0xFF221E18.toInt()),
+      intArrayOf(0xFF363850.toInt(), 0xFF1A1B28.toInt())
     )
 
     fun resolveSubText(category: String): String = when (category) {
@@ -101,38 +105,47 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     /**
-     * Renders a crisp 192×192 circular dark-monochrome initial badge matching Nexus Desktop
-     * WinRT Toast notifications (pixel-centered via tight glyph bounds — no corner human icon).
+     * Renders a crisp 256×256 full-bleed dark-monochrome initial avatar so Android 12–15's
+     * Conversation template masks it edge-to-edge into the exact squircle/circle PFP shape
+     * (matching WhatsApp/Telegram/Instagram conversation notifications), with tight glyph centering.
      */
     fun renderAvatarBitmap(label: String, category: String): Bitmap {
-      val size = 192
+      val size = 256
       val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
       val canvas = Canvas(bmp)
       val half = size * 0.5f
-      val radius = size * 0.46f
 
       val clean = label.trim().removePrefix("@")
       val initial = (clean.firstOrNull() ?: 'N').uppercaseChar().toString()
       val palette = AVATAR_PALETTES[hashSeed(clean.lowercase().ifEmpty { "nexus" }) % AVATAR_PALETTES.size]
 
+      val cornerRadius = size * 0.16f
+      val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
       val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = if (category == "system") {
-          LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), 0xFF141418.toInt(), 0xFF060608.toInt(), Shader.TileMode.CLAMP)
+          LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), 0xFF23242B.toInt(), 0xFF0A0A0D.toInt(), Shader.TileMode.CLAMP)
         } else {
           LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), palette[0], palette[1], Shader.TileMode.CLAMP)
         }
       }
-      canvas.drawCircle(half, half, radius, fillPaint)
+      canvas.drawRoundRect(rect, cornerRadius, cornerRadius, fillPaint)
 
-      val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      val borderStroke = size * 0.014f
+      val borderHalf = borderStroke * 0.5f
+      val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = size * 0.028f
-        color = if (category == "system") 0x38FFFFFF else palette[2]
+        strokeWidth = borderStroke
+        color = 0x28FFFFFF
       }
-      canvas.drawCircle(half, half, radius, ringPaint)
+      canvas.drawRoundRect(
+        RectF(borderHalf, borderHalf, size - borderHalf, size - borderHalf),
+        cornerRadius - borderHalf,
+        cornerRadius - borderHalf,
+        borderPaint
+      )
 
       if (category == "system") {
-        val inset = size * 0.31f
+        val inset = size * 0.28f
         val markPath = Path().apply {
           moveTo(inset, size - inset)
           lineTo(inset, inset)
@@ -142,7 +155,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
           style = Paint.Style.STROKE
           color = 0xFFF7F7FA.toInt()
-          strokeWidth = size * 0.095f
+          strokeWidth = size * 0.105f
           strokeCap = Paint.Cap.ROUND
           strokeJoin = Paint.Join.ROUND
         }
@@ -154,7 +167,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         color = 0xFFF7F7FA.toInt()
         textAlign = Paint.Align.LEFT
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        textSize = size * 0.44f
+        textSize = size * 0.48f
       }
       val bounds = Rect()
       textPaint.getTextBounds(initial, 0, initial.length, bounds)
@@ -168,11 +181,12 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     /**
-     * Applies MessagingStyle for chat/request notifications so the circular avatar sits cleanly
-     * aligned beside the message content on Android 12–15 (matching WhatsApp/Telegram/Discord),
-     * instead of floating awkwardly in the top-right corner beside the expand chevron.
+     * Promotes message/request notifications to true Android 11–15 Conversation notifications
+     * via a long-lived dynamic shortcut + MessagingStyle + LocusId, rendering the sender's large
+     * avatar on the left in BOTH collapsed and expanded states (matching WhatsApp/Messages UI).
      */
     fun applyNotificationStyle(
+      context: Context,
       builder: NotificationCompat.Builder,
       category: String,
       title: String,
@@ -180,7 +194,8 @@ class NexusMessagingService : FirebaseMessagingService() {
       senderName: String,
       target: String,
       sentAtMs: Long,
-      avatarBmp: Bitmap
+      avatarBmp: Bitmap,
+      openIntent: Intent
     ) {
       if (category == "system") {
         if (body.isNotEmpty()) {
@@ -190,18 +205,47 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
       val isGroup = category == "group_message"
       val displaySender = (if (isGroup) senderName else title).ifBlank { "Nexus" }
+      val safeKey = target.ifEmpty {
+        displaySender.lowercase().replace(Regex("[^a-z0-9_:-]"), "_").ifEmpty { "general" }
+      }
+      val shortcutId = "nexus_conv_${safeKey}".take(64)
+      val avatarIcon = IconCompat.createWithBitmap(avatarBmp)
       val senderPerson = Person.Builder()
         .setName(displaySender)
-        .setKey(target.ifEmpty { displaySender })
-        .setIcon(IconCompat.createWithBitmap(avatarBmp))
+        .setKey(shortcutId)
+        .setIcon(avatarIcon)
+        .setImportant(true)
         .build()
+
+      try {
+        val shortcutIntent = Intent(openIntent).apply {
+          if (action.isNullOrEmpty()) action = ACTION_OPEN_CONVERSATION
+        }
+        val shortcut = ShortcutInfoCompat.Builder(context, shortcutId)
+          .setShortLabel(if (isGroup) title.ifBlank { displaySender } else displaySender)
+          .setLongLived(true)
+          .setCategories(setOf("android.shortcut.conversation"))
+          .setPerson(senderPerson)
+          .setIcon(avatarIcon)
+          .setIntent(shortcutIntent)
+          .build()
+        ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+        builder
+          .setShortcutId(shortcutId)
+          .setLocusId(LocusIdCompat(shortcutId))
+      } catch (e: Exception) {
+        Log.w(TAG, "Dynamic conversation shortcut skipped: ${e.message}")
+      }
+
       val selfPerson = Person.Builder().setName("You").build()
       val style = NotificationCompat.MessagingStyle(selfPerson)
         .addMessage(body.ifEmpty { "New notification" }, sentAtMs, senderPerson)
       if (isGroup) {
         style.setConversationTitle(title).setGroupConversation(true)
       }
-      builder.setStyle(style)
+      builder
+        .addPerson(senderPerson)
+        .setStyle(style)
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey? {
@@ -256,6 +300,11 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
+      try {
+        ShortcutManagerCompat.removeAllDynamicShortcuts(context)
+      } catch (_: Exception) {
+        // Non-fatal
+      }
     }
 
     private fun decryptPreviewLocally(context: Context, convId: String, ivB64: String, ctB64: String): String? {
@@ -657,18 +706,21 @@ class NexusMessagingService : FirebaseMessagingService() {
       .setSmallIcon(smallIcon)
       .setContentTitle(title)
       .setContentText(body)
-      .setSubText(resolveSubText(category))
       .setColor(NOTIFICATION_ACCENT_COLOR)
       .setCategory(notifCategory)
       .setPriority(priority)
       .setWhen(sentAtMs)
       .setShowWhen(true)
-      .setGroup(groupKey)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setAutoCancel(true)
       .setContentIntent(pendingIntent)
 
+    if (category != "message" && category != "group_message") {
+      builder.setSubText(resolveSubText(category)).setGroup(groupKey)
+    }
+
     applyNotificationStyle(
+      context = applicationContext,
       builder = builder,
       category = category,
       title = title,
@@ -676,23 +728,26 @@ class NexusMessagingService : FirebaseMessagingService() {
       senderName = senderName,
       target = safeTarget,
       sentAtMs = sentAtMs,
-      avatarBmp = avatarBmp
+      avatarBmp = avatarBmp,
+      openIntent = openIntent
     )
 
     try {
       val manager = NotificationManagerCompat.from(applicationContext)
       manager.notify(notificationId, builder.build())
-      postGroupSummary(
-        context = applicationContext,
-        manager = manager,
-        channelId = channelId,
-        groupKey = groupKey,
-        safeTarget = safeTarget,
-        notifCategory = notifCategory,
-        smallIcon = smallIcon,
-        title = title,
-        timestampMs = sentAtMs
-      )
+      if (category != "message" && category != "group_message") {
+        postGroupSummary(
+          context = applicationContext,
+          manager = manager,
+          channelId = channelId,
+          groupKey = groupKey,
+          safeTarget = safeTarget,
+          notifCategory = notifCategory,
+          smallIcon = smallIcon,
+          title = title,
+          timestampMs = sentAtMs
+        )
+      }
       Log.i(TAG, "Posted background FCM notification (category=$category, id=$notificationId)")
     } catch (e: SecurityException) {
       Log.w(TAG, "FCM notify denied: ${e.message}")

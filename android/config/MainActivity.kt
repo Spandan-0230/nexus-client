@@ -879,18 +879,21 @@ class MainActivity : TauriActivity() {
         .setSmallIcon(smallIcon)
         .setContentTitle(safeTitle)
         .setContentText(safeBody)
-        .setSubText(NexusMessagingService.resolveSubText(normCat))
         .setColor(NOTIFICATION_ACCENT_COLOR)
         .setCategory(notifCategory)
         .setPriority(priority)
         .setWhen(safeWhen)
         .setShowWhen(true)
-        .setGroup(groupKey)
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
 
+      if (normCat != "message" && normCat != "group_message") {
+        builder.setSubText(NexusMessagingService.resolveSubText(normCat)).setGroup(groupKey)
+      }
+
       NexusMessagingService.applyNotificationStyle(
+        context = this@MainActivity,
         builder = builder,
         category = normCat,
         title = safeTitle,
@@ -898,23 +901,26 @@ class MainActivity : TauriActivity() {
         senderName = safeTitle,
         target = safeTarget,
         sentAtMs = safeWhen,
-        avatarBmp = avatarBmp
+        avatarBmp = avatarBmp,
+        openIntent = openIntent
       )
 
       try {
         val manager = NotificationManagerCompat.from(this@MainActivity)
         manager.notify(notificationId, builder.build())
-        NexusMessagingService.postGroupSummary(
-          context = this@MainActivity,
-          manager = manager,
-          channelId = channelId,
-          groupKey = groupKey,
-          safeTarget = safeTarget,
-          notifCategory = notifCategory,
-          smallIcon = smallIcon,
-          title = safeTitle,
-          timestampMs = safeWhen
-        )
+        if (normCat != "message" && normCat != "group_message") {
+          NexusMessagingService.postGroupSummary(
+            context = this@MainActivity,
+            manager = manager,
+            channelId = channelId,
+            groupKey = groupKey,
+            safeTarget = safeTarget,
+            notifCategory = notifCategory,
+            smallIcon = smallIcon,
+            title = safeTitle,
+            timestampMs = safeWhen
+          )
+        }
       } catch (e: SecurityException) {
         Log.w(TAG, "showNotificationEx denied: ${e.message}")
       } catch (e: Exception) {
