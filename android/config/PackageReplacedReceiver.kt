@@ -42,7 +42,7 @@ class PackageReplacedReceiver : BroadcastReceiver() {
           "latest"
         }
         val notif = NotificationCompat.Builder(context, "nexus_social")
-          .setSmallIcon(android.R.drawable.stat_sys_download_done)
+          .setSmallIcon(R.drawable.ic_stat_nexus)
           .setContentTitle("Nexus updated to v$versionName")
           .setContentText("Tap to open the updated app.")
           .setAutoCancel(true)

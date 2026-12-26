@@ -11,6 +11,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
@@ -20,7 +22,9 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import java.io.OutputStreamWriter
@@ -97,11 +101,11 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     /**
-     * Renders a crisp 128×128 circular dark-monochrome initial badge matching Nexus Desktop
-     * WinRT Toast notifications (clean disc, subtle ring, bold white initial — no corner human icon).
+     * Renders a crisp 192×192 circular dark-monochrome initial badge matching Nexus Desktop
+     * WinRT Toast notifications (pixel-centered via tight glyph bounds — no corner human icon).
      */
     fun renderAvatarBitmap(label: String, category: String): Bitmap {
-      val size = 128
+      val size = 192
       val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
       val canvas = Canvas(bmp)
       val half = size * 0.5f
@@ -127,16 +131,77 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
       canvas.drawCircle(half, half, radius, ringPaint)
 
+      if (category == "system") {
+        val inset = size * 0.31f
+        val markPath = Path().apply {
+          moveTo(inset, size - inset)
+          lineTo(inset, inset)
+          lineTo(size - inset, size - inset)
+          lineTo(size - inset, inset)
+        }
+        val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+          style = Paint.Style.STROKE
+          color = 0xFFF7F7FA.toInt()
+          strokeWidth = size * 0.095f
+          strokeCap = Paint.Cap.ROUND
+          strokeJoin = Paint.Join.ROUND
+        }
+        canvas.drawPath(markPath, markPaint)
+        return bmp
+      }
+
       val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFF7F7FA.toInt()
-        textAlign = Paint.Align.CENTER
+        textAlign = Paint.Align.LEFT
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textSize = size * 0.44f
       }
-      val metrics = textPaint.fontMetrics
-      val baseline = half - (metrics.ascent + metrics.descent) * 0.5f
-      canvas.drawText(if (category == "system") "N" else initial, half, baseline, textPaint)
+      val bounds = Rect()
+      textPaint.getTextBounds(initial, 0, initial.length, bounds)
+      canvas.drawText(
+        initial,
+        half - bounds.exactCenterX(),
+        half - bounds.exactCenterY(),
+        textPaint
+      )
       return bmp
+    }
+
+    /**
+     * Applies MessagingStyle for chat/request notifications so the circular avatar sits cleanly
+     * aligned beside the message content on Android 12–15 (matching WhatsApp/Telegram/Discord),
+     * instead of floating awkwardly in the top-right corner beside the expand chevron.
+     */
+    fun applyNotificationStyle(
+      builder: NotificationCompat.Builder,
+      category: String,
+      title: String,
+      body: String,
+      senderName: String,
+      target: String,
+      sentAtMs: Long,
+      avatarBmp: Bitmap
+    ) {
+      if (category == "system") {
+        if (body.isNotEmpty()) {
+          builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        }
+        return
+      }
+      val isGroup = category == "group_message"
+      val displaySender = (if (isGroup) senderName else title).ifBlank { "Nexus" }
+      val senderPerson = Person.Builder()
+        .setName(displaySender)
+        .setKey(target.ifEmpty { displaySender })
+        .setIcon(IconCompat.createWithBitmap(avatarBmp))
+        .build()
+      val selfPerson = Person.Builder().setName("You").build()
+      val style = NotificationCompat.MessagingStyle(selfPerson)
+        .addMessage(body.ifEmpty { "New notification" }, sentAtMs, senderPerson)
+      if (isGroup) {
+        style.setConversationTitle(title).setGroupConversation(true)
+      }
+      builder.setStyle(style)
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey? {
@@ -567,11 +632,7 @@ class NexusMessagingService : FirebaseMessagingService() {
     } else {
       NotificationCompat.PRIORITY_HIGH
     }
-    val smallIcon = if (category.startsWith("friend_request")) {
-      android.R.drawable.ic_menu_add
-    } else {
-      android.R.drawable.stat_notify_chat
-    }
+    val smallIcon = R.drawable.ic_stat_nexus
 
     val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
     val groupKey = "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
@@ -594,7 +655,6 @@ class NexusMessagingService : FirebaseMessagingService() {
     val avatarBmp = renderAvatarBitmap(senderName, category)
     val builder = NotificationCompat.Builder(applicationContext, channelId)
       .setSmallIcon(smallIcon)
-      .setLargeIcon(avatarBmp)
       .setContentTitle(title)
       .setContentText(body)
       .setSubText(resolveSubText(category))
@@ -608,9 +668,16 @@ class NexusMessagingService : FirebaseMessagingService() {
       .setAutoCancel(true)
       .setContentIntent(pendingIntent)
 
-    if (body.isNotEmpty()) {
-      builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
-    }
+    applyNotificationStyle(
+      builder = builder,
+      category = category,
+      title = title,
+      body = body,
+      senderName = senderName,
+      target = safeTarget,
+      sentAtMs = sentAtMs,
+      avatarBmp = avatarBmp
+    )
 
     try {
       val manager = NotificationManagerCompat.from(applicationContext)

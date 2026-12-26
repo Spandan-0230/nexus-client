@@ -49,7 +49,7 @@
             android:value="nexus_messages" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
-            android:resource="@android:drawable/stat_notify_chat" />
+            android:resource="@drawable/ic_stat_nexus" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_color"
             android:resource="@android:color/white" />

@@ -848,11 +848,7 @@ class MainActivity : TauriActivity() {
       } else {
         NotificationCompat.PRIORITY_HIGH
       }
-      val smallIcon = if (normCat.startsWith("friend_request")) {
-        android.R.drawable.ic_menu_add
-      } else {
-        android.R.drawable.stat_notify_chat
-      }
+      val smallIcon = R.drawable.ic_stat_nexus
       val safeWhen = if (timestampMs.isFinite() && timestampMs > 1_600_000_000_000.0) {
         timestampMs.toLong()
       } else {
@@ -881,7 +877,6 @@ class MainActivity : TauriActivity() {
       val avatarBmp = NexusMessagingService.renderAvatarBitmap(safeTitle, normCat)
       val builder = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(smallIcon)
-        .setLargeIcon(avatarBmp)
         .setContentTitle(safeTitle)
         .setContentText(safeBody)
         .setSubText(NexusMessagingService.resolveSubText(normCat))
@@ -895,9 +890,16 @@ class MainActivity : TauriActivity() {
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
 
-      if (safeBody.isNotEmpty()) {
-        builder.setStyle(NotificationCompat.BigTextStyle().bigText(safeBody))
-      }
+      NexusMessagingService.applyNotificationStyle(
+        builder = builder,
+        category = normCat,
+        title = safeTitle,
+        body = safeBody,
+        senderName = safeTitle,
+        target = safeTarget,
+        sentAtMs = safeWhen,
+        avatarBmp = avatarBmp
+      )
 
       try {
         val manager = NotificationManagerCompat.from(this@MainActivity)
