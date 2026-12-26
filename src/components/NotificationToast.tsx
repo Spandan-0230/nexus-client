@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Info, Lock, Send, UserCheck, UserPlus, UserX, X } from "lucide-react";
+import { Info, Lock, Send, UserCheck, UserPlus, Users, UserX, X } from "lucide-react";
 import {
   dismissToast as dismissServiceToast,
   formatNotificationTime,
@@ -20,6 +20,8 @@ interface DisplayToast {
   source: "service" | "hint";
   category: NotificationCategory;
   actionTarget?: string;
+  senderUsername?: string;
+  groupName?: string;
   title: string;
   body: string;
   sentAtMs?: number;
@@ -39,8 +41,12 @@ export function emitUiHint(title: string, body: string, kind: "info" | "warning"
   );
 }
 
-function getCategoryLabel(category: NotificationCategory): string | null {
+function getCategoryLabel(category: NotificationCategory, groupName?: string): string | null {
   switch (category) {
+    case "message":
+      return "FRIENDS";
+    case "group_message":
+      return groupName ? "GROUP" : "GROUPS";
     case "friend_request_received":
       return "REQUEST";
     case "friend_request_sent":
@@ -106,11 +112,17 @@ function ToastCard({
 
   const isClickable = Boolean(item.actionTarget && onOpen);
   const initial = (item.title.replace(/^@/, "").trim().charAt(0) || "N").toUpperCase();
-  const catLabel = getCategoryLabel(item.category);
+  const catLabel = getCategoryLabel(item.category, item.groupName);
   const timeLabel = item.sentAtMs ? formatNotificationTime(item.sentAtMs) : "";
+  const previewText =
+    item.category === "group_message" && item.senderUsername
+      ? `@${item.senderUsername}: ${item.body}`
+      : item.body;
 
   const renderAvatar = () => {
     switch (item.category) {
+      case "group_message":
+        return <Users size={14} strokeWidth={2.1} />;
       case "friend_request_received":
         return <UserPlus size={14} strokeWidth={2.1} />;
       case "friend_request_accepted":
@@ -157,7 +169,7 @@ function ToastCard({
           {catLabel && <span className="nx-toast-cat">{catLabel}</span>}
           {timeLabel && <span className="nx-toast-time">{timeLabel}</span>}
         </div>
-        <span className="nx-toast-preview">{item.body}</span>
+        <span className="nx-toast-preview">{previewText}</span>
       </div>
 
       <button
@@ -229,10 +241,12 @@ export function NotificationToast({
       source: "service" as const,
       category: t.category,
       actionTarget: t.actionTarget || t.conversationId,
+      senderUsername: t.senderUsername || undefined,
+      groupName: t.groupName,
       title: t.title || t.senderUsername,
       body: t.body,
       sentAtMs: t.sentAtMs,
-      encrypted: t.category === "message",
+      encrypted: t.category === "message" || t.category === "group_message",
       kind: "message" as const,
     })),
   ];

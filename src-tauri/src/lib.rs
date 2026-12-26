@@ -10,6 +10,9 @@ use tauri::{AppHandle, Manager, State};
 #[cfg(target_os = "android")]
 use tauri::Emitter;
 
+#[cfg(target_os = "windows")]
+mod win_notifications;
+
 struct OAuthSessionState {
     session_seq: Arc<AtomicU64>,
 }
@@ -501,27 +504,43 @@ fn create_qr_session() -> QrSessionResponse {
 }
 
 /// Shows a real native OS notification bar / Windows Action Center toast on desktop.
+/// On Windows, posts a structured WinRT Toast with Nexus AUMID (zero PowerShell),
+/// category attribution ("Friends" / "Groups" / "System"), circular sender/group badge,
+/// original send timestamp, and click-to-open conversation routing.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn send_desktop_notification(
     #[allow(unused_variables)] app: AppHandle,
     #[allow(unused_variables)] title: String,
     #[allow(unused_variables)] body: String,
+    #[allow(unused_variables)] category: Option<String>,
+    #[allow(unused_variables)] group_name: Option<String>,
+    #[allow(unused_variables)] sender_name: Option<String>,
+    #[allow(unused_variables)] target: Option<String>,
+    #[allow(unused_variables)] sent_at_ms: Option<i64>,
+    #[allow(unused_variables)] tag: Option<String>,
+    #[allow(unused_variables)] badge_key: Option<String>,
+    #[allow(unused_variables)] badge_png_base64: Option<String>,
+    #[allow(unused_variables)] silent: Option<bool>,
 ) -> Result<(), String> {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(target_os = "windows")]
     {
-        use tauri_plugin_notification::NotificationExt;
-        let safe_title: String = title.trim().chars().take(120).collect();
-        let safe_body: String = body.trim().chars().take(400).collect();
-        app.notification()
-            .builder()
-            .title(if safe_title.is_empty() {
-                "Nexus".to_string()
-            } else {
-                safe_title
-            })
-            .body(safe_body)
-            .show()
-            .map_err(|e| format!("Notification failed: {e}"))?;
+        win_notifications::show_windows_toast(
+            &app,
+            win_notifications::DesktopNotificationPayload {
+                title,
+                body,
+                category,
+                group_name,
+                sender_name,
+                target,
+                sent_at_ms,
+                tag,
+                badge_key,
+                badge_png_base64,
+                silent,
+            },
+        )?;
     }
     Ok(())
 }
@@ -612,17 +631,15 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_opener::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder
-        .plugin(tauri_plugin_notification::init())
-        .on_window_event(|window, event| {
-            // Hide to system tray on close so live notifications keep firing in the background
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    let _ = window.hide();
-                    api.prevent_close();
-                }
+    let builder = builder.on_window_event(|window, event| {
+        // Hide to system tray on close so live notifications keep firing in the background
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() == "main" {
+                let _ = window.hide();
+                api.prevent_close();
             }
-        });
+        }
+    });
 
     builder
         .manage(OAuthSessionState {
@@ -630,7 +647,12 @@ pub fn run() {
         })
         .setup(|_app| {
             #[cfg(target_os = "windows")]
-            configure_desktop_webview(_app);
+            {
+                configure_desktop_webview(_app);
+                if let Err(err) = win_notifications::ensure_identity() {
+                    eprintln!("[Nexus] Windows notification identity setup warning: {err}");
+                }
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             setup_desktop_tray(_app);
             Ok(())

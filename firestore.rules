@@ -147,6 +147,7 @@ service cloud.firestore {
     //   - lastMessageSenderUid: string | null (required, participant UID when non-null)
     //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
     //   - lastReadAt: map<uid, int >= 0> (required, keys subset of participants)
+    //   - lastDeliveredAt: map<uid, int >= 0> (optional for legacy 15-field docs, keys subset of participants)
     //   - unreadCounts: map<uid, int >= 0> (required, keys subset of participants)
     //   - typing: map<uid, int >= 0> (required, keys subset of participants)
     //   - createdAt: timestamp (required, immutable on update)
@@ -637,14 +638,16 @@ service cloud.firestore {
         'lastMessageSenderUid',
         'lastMessagePreview',
         'lastReadAt',
+        'lastDeliveredAt',
         'unreadCounts',
         'typing',
         'createdAt',
         'updatedAt'
       ];
       let parts = data.participants;
-      return data.size() == 15 &&
-             data.keys().hasOnly(allowedFields) &&
+      return data.keys().hasOnly(allowedFields) &&
+             ((data.size() == 15 && !('lastDeliveredAt' in data)) ||
+              (data.size() == 16 && 'lastDeliveredAt' in data)) &&
              data.id is string &&
              data.id == convId &&
              parts is list &&
@@ -685,6 +688,8 @@ service cloud.firestore {
              (data.lastMessagePreview == null ||
               isValidPreviewEnvelope(data.lastMessagePreview)) &&
              isValidParticipantIntMap(data.lastReadAt, parts, p0, p1) &&
+             (!('lastDeliveredAt' in data) ||
+              isValidParticipantIntMap(data.lastDeliveredAt, parts, p0, p1)) &&
              isValidParticipantIntMap(data.unreadCounts, parts, p0, p1) &&
              isValidParticipantIntMap(data.typing, parts, p0, p1) &&
              data.createdAt is timestamp &&
@@ -702,6 +707,8 @@ service cloud.firestore {
              (data.lastMessageSenderUid == null ||
               data.lastMessageSenderUid == request.auth.uid) &&
              data.lastReadAt[data.recipientUid] == 0 &&
+             (!('lastDeliveredAt' in data) ||
+              data.lastDeliveredAt[data.recipientUid] == 0) &&
              data.unreadCounts[data.initiatorUid] == 0 &&
              data.unreadCounts[data.recipientUid] == 0 &&
              data.typing[data.recipientUid] == 0;
@@ -791,6 +798,18 @@ service cloud.firestore {
              isValidParticipantMapSelfDiff(newMap, oldMap, uid);
     }
 
+    // Allows upgrading a legacy 15-field doc (no lastDeliveredAt) by adding only the caller's own key.
+    function isValidDeliveredMapUpdate(data, prev, uid) {
+      return ('lastDeliveredAt' in data) &&
+             (('lastDeliveredAt' in prev)
+               ? isValidParticipantMapSelfUpdate(data.lastDeliveredAt, prev.lastDeliveredAt, uid)
+               : (data.lastDeliveredAt is map &&
+                  data.lastDeliveredAt.size() == 1 &&
+                  data.lastDeliveredAt.keys().hasOnly([uid]) &&
+                  data.lastDeliveredAt[uid] is int &&
+                  data.lastDeliveredAt[uid] >= 0));
+    }
+
     function isValidConversationUnreadDiff(data, prev, uid, peerUid) {
       let oldCounts = prev.unreadCounts;
       let newCounts = data.unreadCounts;
@@ -842,6 +861,7 @@ service cloud.firestore {
         'lastMessageSenderUid',
         'lastMessagePreview',
         'lastReadAt',
+        'lastDeliveredAt',
         'unreadCounts',
         'typing',
         'createdAt',
@@ -855,6 +875,7 @@ service cloud.firestore {
         'lastMessageSenderUid',
         'lastMessagePreview',
         'lastReadAt',
+        'lastDeliveredAt',
         'unreadCounts',
         'typing',
         'updatedAt'
@@ -864,7 +885,8 @@ service cloud.firestore {
       let statusChanged = affected.hasAny(['status', 'blockedBy']);
       let metaChanged = affected.hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
       let unreadChanged = 'unreadCounts' in affected;
-      return data.size() == 15 &&
+      return ((data.size() == 15 && !('lastDeliveredAt' in data)) ||
+              (data.size() == 16 && 'lastDeliveredAt' in data)) &&
              data.keys().hasOnly(allFields) &&
              affected.hasOnly(mutableFields) &&
              data.createdAt == prev.createdAt &&
@@ -873,6 +895,7 @@ service cloud.firestore {
              isValidConversationFieldsUpdate(data, parts, affected) &&
              (!metaChanged || isValidConversationMetaCheck(convId, data, prev, parts, uid, unreadChanged)) &&
              (!('lastReadAt' in affected) || isValidParticipantMapSelfUpdate(data.lastReadAt, prev.lastReadAt, uid)) &&
+             (!('lastDeliveredAt' in affected) || isValidDeliveredMapUpdate(data, prev, uid)) &&
              (!('typing' in affected) || isValidParticipantMapSelfUpdate(data.typing, prev.typing, uid)) &&
              (!unreadChanged || isValidConversationUnreadUpdate(data, prev, uid, peerUid));
     }

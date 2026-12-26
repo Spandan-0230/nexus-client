@@ -190,12 +190,15 @@ export function FriendDmView({
   );
   const [peerTyping, setPeerTyping] = useState<boolean>(conversation.peerTyping);
   const [peerLastReadAt, setPeerLastReadAt] = useState<number>(conversation.peerLastReadAt);
+  const [peerLastDeliveredAt, setPeerLastDeliveredAt] = useState<number>(
+    Math.max(conversation.peerLastDeliveredAt, conversation.peerLastReadAt)
+  );
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [loading, setLoading] = useState(true);
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [sendingCount, setSendingCount] = useState(0);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null);
 
@@ -223,6 +226,7 @@ export function FriendDmView({
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const inFlightRetryRef = useRef<Set<string>>(new Set());
   const prevCountRef = useRef(0);
   const lastMarkedKeyRef = useRef<string | null>(null);
   const lastMarkedAtRef = useRef<number>(0);
@@ -280,6 +284,17 @@ export function FriendDmView({
     };
   }, [myUid, conversation.id]);
 
+  const initialPeerPubKeyRef = useRef(conversation.peerProfile?.identityPubKey ?? null);
+  initialPeerPubKeyRef.current = conversation.peerProfile?.identityPubKey ?? null;
+
+  // Keep peer tick cursors synced promptly even when summary updates arrive first.
+  useEffect(() => {
+    setPeerLastReadAt((prev) => Math.max(prev, conversation.peerLastReadAt));
+    setPeerLastDeliveredAt((prev) =>
+      Math.max(prev, conversation.peerLastDeliveredAt, conversation.peerLastReadAt)
+    );
+  }, [conversation.peerLastReadAt, conversation.peerLastDeliveredAt]);
+
   // Live E2EE message subscription
   useEffect(() => {
     setLoading(true);
@@ -297,6 +312,7 @@ export function FriendDmView({
         setSafetyFingerprint(meta.safetyFingerprint);
         setPeerTyping(meta.peerTyping);
         setPeerLastReadAt(meta.peerLastReadAt);
+        setPeerLastDeliveredAt(Math.max(meta.peerLastDeliveredAt, meta.peerLastReadAt));
         setDecryptFailures(meta.decryptFailures);
         if (meta.peerHasKey && meta.safetyFingerprint) {
           setStreamError(null);
@@ -350,7 +366,8 @@ export function FriendDmView({
       (errMsg) => {
         setStreamError(errMsg);
         setLoading(false);
-      }
+      },
+      initialPeerPubKeyRef.current
     );
 
     return () => unsub();
@@ -485,7 +502,15 @@ export function FriendDmView({
     }
 
     const clientMessageId = retryId || `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-    setSending(true);
+    if (retryId) {
+      if (inFlightRetryRef.current.has(retryId)) return;
+      inFlightRetryRef.current.add(retryId);
+      setOptimisticMsgs((prev) =>
+        prev.map((m) => (m.id === retryId ? { ...m, deliveryStatus: "sending" } : m))
+      );
+    }
+
+    setSendingCount((c) => c + 1);
     setComposerError(null);
     setTypingState(myUid, conversation.id, false);
     let optimisticAdded = Boolean(retryId);
@@ -495,6 +520,8 @@ export function FriendDmView({
         replyTo,
         clientMessageId,
         isRetry: Boolean(retryId),
+        peerPubKey: conversation.peerProfile?.identityPubKey ?? undefined,
+        conversationKnownOpen: conversation.status === "accepted" || conversation.status === "pending",
         onOptimistic: (optMsg) => {
           optimisticAdded = true;
           setOptimisticMsgs((prev) => {
@@ -503,6 +530,9 @@ export function FriendDmView({
           });
         },
       });
+      setOptimisticMsgs((prev) =>
+        prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "synced" } : m))
+      );
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "Could not send encrypted message.";
       setComposerError(errMsg);
@@ -515,13 +545,14 @@ export function FriendDmView({
         );
       }
     } finally {
-      setSending(false);
+      if (retryId) inFlightRetryRef.current.delete(retryId);
+      setSendingCount((c) => Math.max(0, c - 1));
     }
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!canSend || !draft.trim() || sending) return;
+    if (!canSend || !draft.trim()) return;
     const textToSend = draft;
     const replyToSend = replyTarget;
     setDraft("");
@@ -540,7 +571,7 @@ export function FriendDmView({
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!canSend || !draft.trim() || sending) return;
+      if (!canSend || !draft.trim()) return;
       const textToSend = draft;
       const replyToSend = replyTarget;
       setDraft("");
@@ -1147,6 +1178,28 @@ export function FriendDmView({
               const editedTooltip = msg.editedAt ? `Edited ${formatEditedTime(msg.editedAt)}` : undefined;
               const status = msg.deliveryStatus ?? "synced";
               const isRead = isMine && status === "synced" && peerLastReadAt >= msg.createdAtMs;
+              const isDelivered =
+                isMine &&
+                status === "synced" &&
+                !isRead &&
+                peerLastDeliveredAt >= msg.createdAtMs;
+              const tickStateClass = isRead
+                ? "is-read"
+                : isDelivered
+                  ? "is-delivered"
+                  : status === "synced"
+                    ? "is-sent"
+                    : "";
+              const tickTitle =
+                status === "sending"
+                  ? "Sending..."
+                  : status === "error"
+                    ? "Failed to send"
+                    : isRead
+                      ? "Read"
+                      : isDelivered
+                        ? "Delivered"
+                        : "Sent";
 
               return (
                 <div key={msg.id} className="dash-dm-entry-wrap">
@@ -1338,23 +1391,16 @@ export function FriendDmView({
                           )}
                           {isMine && (
                             <span
-                              className={`dash-msg-status dash-msg-status--${status} ${isRead ? "is-read" : ""}`}
-                              title={
-                                status === "sending"
-                                  ? "Sending..."
-                                  : status === "error"
-                                    ? "Failed to send"
-                                    : isRead
-                                      ? "Read"
-                                      : "Delivered"
-                              }
+                              className={`dash-msg-status dash-msg-status--${status} ${tickStateClass}`}
+                              title={tickTitle}
+                              aria-label={tickTitle}
                             >
                               {status === "sending" ? (
                                 <Clock size={10.5} strokeWidth={2.1} />
                               ) : status === "error" ? (
                                 <AlertCircle size={11} strokeWidth={2.2} />
-                              ) : isRead ? (
-                                <CheckCheck size={12.5} strokeWidth={2.2} />
+                              ) : isRead || isDelivered ? (
+                                <CheckCheck size={13} strokeWidth={2.25} />
                               ) : (
                                 <Check size={11.5} strokeWidth={2.2} />
                               )}
@@ -1515,15 +1561,11 @@ export function FriendDmView({
           <button
             type="submit"
             className="dash-dm-send-btn"
-            disabled={!canSend || sending || !draft.trim()}
+            disabled={!canSend || !draft.trim()}
             aria-label="Send message"
-            title="Send (Enter)"
+            title={sendingCount > 0 ? "Sending... (Enter to send another)" : "Send (Enter)"}
           >
-            {sending ? (
-              <Loader2 size={14} strokeWidth={2.2} className="is-spinning" />
-            ) : (
-              <ArrowUp size={15} strokeWidth={2.4} />
-            )}
+            <ArrowUp size={15} strokeWidth={2.4} />
           </button>
         </form>
 

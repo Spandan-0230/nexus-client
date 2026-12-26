@@ -4561,14 +4561,36 @@ input {
   justify-content: center;
   color: #7c7c85;
   flex-shrink: 0;
+  transition: color 0.16s ease;
 }
 
-.dash-msg-status--synced {
-  color: #a0a0a8;
+.dash-msg-status--synced,
+.dash-msg-status.is-sent {
+  color: #8c8c96;
+}
+
+.dash-msg-status.is-delivered {
+  color: #b4b4be;
 }
 
 .dash-msg-status.is-read {
-  color: #ffffff;
+  color: #53bdeb;
+}
+
+.dash-dm-sidebar-tick {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-right: 3px;
+  color: #8c8c96;
+}
+
+.dash-dm-sidebar-tick.is-delivered {
+  color: #b4b4be;
+}
+
+.dash-dm-sidebar-tick.is-read {
+  color: #53bdeb;
 }
 
 .dash-msg-status--error {

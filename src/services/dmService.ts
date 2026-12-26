@@ -32,6 +32,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
+import { registerLogoutHook } from "./authBridge";
 import {
   canEditMessage,
   EDIT_WINDOW_MS,
@@ -125,6 +126,8 @@ export interface ConversationSummary {
   unreadCount: number;
   peerLastReadAt: number;
   myLastReadAt: number;
+  peerLastDeliveredAt: number;
+  myLastDeliveredAt: number;
   peerTyping: boolean;
   muted: boolean;
   pinned: boolean;
@@ -168,8 +171,76 @@ interface RawConversationDoc {
   lastMessageSenderUid?: unknown;
   lastMessagePreview?: unknown;
   lastReadAt?: unknown;
+  lastDeliveredAt?: unknown;
   unreadCounts?: unknown;
   typing?: unknown;
+}
+
+// Live in-memory cache of public profiles (including ECDH public keys) so send/receive
+// skips redundant Firestore getDoc round-trips once a peer has been observed.
+const peerProfileCache = new Map<string, PublicProfile>();
+const lastDeliveredWritten = new Map<string, number>();
+const pendingDeliveredTimers = new Map<string, number>();
+const DELIVERY_ACK_DEBOUNCE_MS = 220;
+
+export function clearDmRuntimeCaches(): void {
+  peerProfileCache.clear();
+  lastDeliveredWritten.clear();
+  for (const timer of pendingDeliveredTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pendingDeliveredTimers.clear();
+}
+
+registerLogoutHook(async () => {
+  clearDmRuntimeCaches();
+});
+
+function cancelPendingDeliveryAck(myUid: string, conversationId: string): void {
+  const key = `${myUid}:${conversationId}`;
+  const timer = pendingDeliveredTimers.get(key);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    pendingDeliveredTimers.delete(key);
+  }
+}
+
+export async function markConversationDelivered(
+  myUid: string,
+  conversationId: string,
+  deliveredAtMs: number
+): Promise<void> {
+  if (!myUid || !conversationId) return;
+  const safeMs =
+    Number.isFinite(deliveredAtMs) && deliveredAtMs > 0
+      ? Math.floor(deliveredAtMs)
+      : Math.floor(Date.now());
+  const key = `${myUid}:${conversationId}`;
+  if ((lastDeliveredWritten.get(key) ?? 0) >= safeMs) return;
+  lastDeliveredWritten.set(key, safeMs);
+  try {
+    await updateDoc(doc(db, "conversations", conversationId), {
+      [`lastDeliveredAt.${myUid}`]: safeMs,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    if (lastDeliveredWritten.get(key) === safeMs) {
+      lastDeliveredWritten.delete(key);
+    }
+  }
+}
+
+function scheduleDeliveryAck(myUid: string, conversationId: string, deliveredAtMs: number): void {
+  if (!myUid || !conversationId || !Number.isFinite(deliveredAtMs) || deliveredAtMs <= 0) return;
+  const safeMs = Math.floor(deliveredAtMs);
+  const key = `${myUid}:${conversationId}`;
+  if ((lastDeliveredWritten.get(key) ?? 0) >= safeMs) return;
+  cancelPendingDeliveryAck(myUid, conversationId);
+  const timer = window.setTimeout(() => {
+    pendingDeliveredTimers.delete(key);
+    void markConversationDelivered(myUid, conversationId, safeMs);
+  }, DELIVERY_ACK_DEBOUNCE_MS);
+  pendingDeliveredTimers.set(key, timer);
 }
 
 function formatShortTime(epochMs: number): string {
@@ -274,7 +345,11 @@ export async function getPublicProfile(uid: string): Promise<PublicProfile | nul
   if (!trimmed) return null;
   const snap = await getDoc(doc(db, "public_profiles", trimmed));
   if (!snap.exists()) return null;
-  return parsePublicProfile(trimmed, snap.data());
+  const parsed = parsePublicProfile(trimmed, snap.data());
+  if (parsed) {
+    peerProfileCache.set(parsed.uid, parsed);
+  }
+  return parsed;
 }
 
 /**
@@ -342,8 +417,13 @@ async function resolveConversationCrypto(
       : null;
 
   if (!peerPublicJwk && peerPubKeyOverride === undefined) {
-    const profile = await getPublicProfile(peerUid);
-    peerPublicJwk = profile?.identityPubKey ?? null;
+    const cachedProfile = peerProfileCache.get(peerUid);
+    if (cachedProfile?.identityPubKey) {
+      peerPublicJwk = cachedProfile.identityPubKey;
+    } else {
+      const profile = await getPublicProfile(peerUid);
+      peerPublicJwk = profile?.identityPubKey ?? null;
+    }
   }
 
   if (!peerPublicJwk) {
@@ -485,6 +565,7 @@ async function createConversationDoc(
     lastMessageSenderUid: null,
     lastMessagePreview: null,
     lastReadAt: { [myUid]: Date.now(), [peerUid]: 0 },
+    lastDeliveredAt: { [myUid]: Date.now(), [peerUid]: 0 },
     unreadCounts: { [myUid]: 0, [peerUid]: 0 },
     typing: { [myUid]: 0, [peerUid]: 0 },
     createdAt: serverTimestamp(),
@@ -983,7 +1064,9 @@ export function subscribeConversations(
       const unsub = onSnapshot(
         doc(db, "public_profiles", peerUid),
         (snap) => {
-          peerProfiles.set(peerUid, snap.exists() ? parsePublicProfile(peerUid, snap.data()) : null);
+          const parsed = snap.exists() ? parsePublicProfile(peerUid, snap.data()) : null;
+          peerProfiles.set(peerUid, parsed);
+          if (parsed) peerProfileCache.set(peerUid, parsed);
           void emitSummaries(false);
         },
         () => {
@@ -1064,151 +1147,188 @@ export function subscribeConversations(
       muted: boolean;
     }> = [];
 
-    for (const entry of latestDocs) {
-      const d = entry.data;
-      const peerUid = getPeerUidFromParticipants(myUid, d.participants);
-      if (!peerUid) continue;
-      activePeers.add(peerUid);
-      ensurePeerWatchers(peerUid);
+    const prepared = await Promise.all(
+      latestDocs.map(async (entry) => {
+        const d = entry.data;
+        const peerUid = getPeerUidFromParticipants(myUid, d.participants);
+        if (!peerUid) return null;
+        activePeers.add(peerUid);
+        ensurePeerWatchers(peerUid);
 
-      const profile = peerProfiles.get(peerUid) ?? null;
-      const peerPubKey = profile?.identityPubKey ?? null;
-      const status = parseDmStatus(d.status);
-      const lastMessageAt = typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0;
-      const lastMessageId = typeof d.lastMessageId === "string" ? d.lastMessageId : null;
-      const lastMessageSenderUid =
-        typeof d.lastMessageSenderUid === "string" ? d.lastMessageSenderUid : null;
-      const readMap = (d.lastReadAt && typeof d.lastReadAt === "object"
-        ? d.lastReadAt
-        : {}) as Record<string, unknown>;
-      const unreadMap = (d.unreadCounts && typeof d.unreadCounts === "object"
-        ? d.unreadCounts
-        : {}) as Record<string, unknown>;
-      const typingMap = (d.typing && typeof d.typing === "object"
-        ? d.typing
-        : {}) as Record<string, unknown>;
+        const profile = peerProfiles.get(peerUid) ?? peerProfileCache.get(peerUid) ?? null;
+        if (profile) peerProfileCache.set(peerUid, profile);
+        const peerPubKey = profile?.identityPubKey ?? null;
+        const status = parseDmStatus(d.status);
+        const lastMessageAt = typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0;
+        const lastMessageId = typeof d.lastMessageId === "string" ? d.lastMessageId : null;
+        const lastMessageSenderUid =
+          typeof d.lastMessageSenderUid === "string" ? d.lastMessageSenderUid : null;
+        const readMap = (d.lastReadAt && typeof d.lastReadAt === "object"
+          ? d.lastReadAt
+          : {}) as Record<string, unknown>;
+        const deliveredMap = (d.lastDeliveredAt && typeof d.lastDeliveredAt === "object"
+          ? d.lastDeliveredAt
+          : {}) as Record<string, unknown>;
+        const unreadMap = (d.unreadCounts && typeof d.unreadCounts === "object"
+          ? d.unreadCounts
+          : {}) as Record<string, unknown>;
+        const typingMap = (d.typing && typeof d.typing === "object"
+          ? d.typing
+          : {}) as Record<string, unknown>;
 
-      const peerTypingTs = typeof typingMap[peerUid] === "number" ? (typingMap[peerUid] as number) : 0;
-      const prefs = prefsByConv.get(entry.id) ?? { muted: false, pinned: false, hidden: false };
-      const presence = peerPresence.get(peerUid) ?? { online: false, lastSeenAt: null };
+        const peerTypingTs = typeof typingMap[peerUid] === "number" ? (typingMap[peerUid] as number) : 0;
+        const prefs = prefsByConv.get(entry.id) ?? { muted: false, pinned: false, hidden: false };
+        const presence = peerPresence.get(peerUid) ?? { online: false, lastSeenAt: null };
+        const peerLastReadAt = typeof readMap[peerUid] === "number" ? (readMap[peerUid] as number) : 0;
+        const myLastReadAt = typeof readMap[myUid] === "number" ? (readMap[myUid] as number) : 0;
+        const rawPeerDelivered =
+          typeof deliveredMap[peerUid] === "number" ? (deliveredMap[peerUid] as number) : 0;
+        const rawMyDelivered =
+          typeof deliveredMap[myUid] === "number" ? (deliveredMap[myUid] as number) : 0;
+        const peerLastDeliveredAt = Math.max(rawPeerDelivered, peerLastReadAt);
+        const myLastDeliveredAt = Math.max(rawMyDelivered, myLastReadAt);
 
-      let previewText: string | null = null;
-      let lastMessageEncrypted = false;
-      let safetyFingerprint: string | undefined;
-      let resolvedSharedKey: CryptoKey | null = null;
+        let previewText: string | null = null;
+        let lastMessageEncrypted = false;
+        let safetyFingerprint: string | undefined;
+        let resolvedSharedKey: CryptoKey | null = null;
 
-      if (peerPubKey) {
-        const keySig = `${peerPubKey.x}:${peerPubKey.y}`;
-        const cachedFp = fingerprintCache.get(entry.id);
-        const cachedPrev = isEncryptedEnvelope(d.lastMessagePreview)
-          ? previewCache.get(entry.id)
-          : undefined;
-        const prevSig = isEncryptedEnvelope(d.lastMessagePreview)
-          ? `${d.lastMessagePreview.iv}:${d.lastMessagePreview.ct}:${keySig}`
-          : "";
-        const needCrypto =
-          !(cachedFp && cachedFp.sig === keySig) ||
-          (isEncryptedEnvelope(d.lastMessagePreview) && (!cachedPrev || cachedPrev.sig !== prevSig));
+        if (peerPubKey) {
+          const keySig = `${peerPubKey.x}:${peerPubKey.y}`;
+          const cachedFp = fingerprintCache.get(entry.id);
+          const cachedPrev = isEncryptedEnvelope(d.lastMessagePreview)
+            ? previewCache.get(entry.id)
+            : undefined;
+          const prevSig = isEncryptedEnvelope(d.lastMessagePreview)
+            ? `${d.lastMessagePreview.iv}:${d.lastMessagePreview.ct}:${keySig}`
+            : "";
+          const needCrypto =
+            !(cachedFp && cachedFp.sig === keySig) ||
+            (isEncryptedEnvelope(d.lastMessagePreview) && (!cachedPrev || cachedPrev.sig !== prevSig));
 
-        if (cachedFp && cachedFp.sig === keySig) {
-          safetyFingerprint = cachedFp.fp;
-        }
-        if (isEncryptedEnvelope(d.lastMessagePreview)) {
-          lastMessageEncrypted = true;
-          if (cachedPrev && cachedPrev.sig === prevSig) {
-            previewText = cachedPrev.text;
+          if (cachedFp && cachedFp.sig === keySig) {
+            safetyFingerprint = cachedFp.fp;
           }
-        }
-
-        if (needCrypto) {
-          try {
-            const cryptoRes = await resolveConversationCrypto(
-              myUid,
-              vaultKey,
-              entry.id,
-              peerUid,
-              peerPubKey
-            );
-            resolvedSharedKey = cryptoRes.sharedKey;
-            if (cryptoRes.safetyFingerprint) {
-              fingerprintCache.set(entry.id, { sig: keySig, fp: cryptoRes.safetyFingerprint });
-              safetyFingerprint = cryptoRes.safetyFingerprint;
+          if (isEncryptedEnvelope(d.lastMessagePreview)) {
+            lastMessageEncrypted = true;
+            if (cachedPrev && cachedPrev.sig === prevSig) {
+              previewText = cachedPrev.text;
             }
-            if (
-              isEncryptedEnvelope(d.lastMessagePreview) &&
-              cryptoRes.sharedKey &&
-              (!cachedPrev || cachedPrev.sig !== prevSig)
-            ) {
-              try {
-                const payload = await decryptJsonPayload<DecryptedPreviewPayload>(
-                  cryptoRes.sharedKey,
-                  d.lastMessagePreview
-                );
-                previewText = typeof payload.text === "string" ? payload.text : null;
-                previewCache.set(entry.id, { sig: prevSig, text: previewText });
-              } catch {
-                previewText = "Encrypted message";
+          }
+
+          if (needCrypto) {
+            try {
+              const cryptoRes = await resolveConversationCrypto(
+                myUid,
+                vaultKey,
+                entry.id,
+                peerUid,
+                peerPubKey
+              );
+              resolvedSharedKey = cryptoRes.sharedKey;
+              if (cryptoRes.safetyFingerprint) {
+                fingerprintCache.set(entry.id, { sig: keySig, fp: cryptoRes.safetyFingerprint });
+                safetyFingerprint = cryptoRes.safetyFingerprint;
               }
+              if (
+                isEncryptedEnvelope(d.lastMessagePreview) &&
+                cryptoRes.sharedKey &&
+                (!cachedPrev || cachedPrev.sig !== prevSig)
+              ) {
+                try {
+                  const payload = await decryptJsonPayload<DecryptedPreviewPayload>(
+                    cryptoRes.sharedKey,
+                    d.lastMessagePreview
+                  );
+                  previewText = typeof payload.text === "string" ? payload.text : null;
+                  previewCache.set(entry.id, { sig: prevSig, text: previewText });
+                } catch {
+                  previewText = "Encrypted message";
+                }
+              }
+            } catch {
+              if (lastMessageEncrypted && !previewText) previewText = "Encrypted message";
             }
-          } catch {
-            if (lastMessageEncrypted && !previewText) previewText = "Encrypted message";
           }
+        } else if (isEncryptedEnvelope(d.lastMessagePreview)) {
+          lastMessageEncrypted = true;
+          previewText = "Encrypted message";
         }
-      } else if (isEncryptedEnvelope(d.lastMessagePreview)) {
-        lastMessageEncrypted = true;
-        previewText = "Encrypted message";
-      }
 
-      if (allowNotifications) {
         const initiatorUid = typeof d.initiatorUid === "string" ? d.initiatorUid : "";
         const recipientUid = typeof d.recipientUid === "string" ? d.recipientUid : "";
         const eventTs =
           lastMessageAt > 0
             ? lastMessageAt
             : toEpochMs((d as Record<string, unknown>).updatedAt) ?? Date.now();
-        notifCandidates.push({
-          convId: entry.id,
-          peerUid,
-          profile,
-          peerPubKey,
-          status,
-          initiatorUid,
-          recipientUid,
-          eventTs,
-          lastMessageAt,
-          lastMessageId,
-          lastMessageSenderUid,
-          previewText,
-          resolvedSharedKey,
-          muted: prefs.muted,
-        });
-      }
 
-      summaries.push({
-        id: entry.id,
-        peerUid,
-        peerProfile: profile,
-        status,
-        initiatorUid: typeof d.initiatorUid === "string" ? d.initiatorUid : "",
-        recipientUid: typeof d.recipientUid === "string" ? d.recipientUid : "",
-        blockedBy: typeof d.blockedBy === "string" ? d.blockedBy : null,
-        lastMessageAt,
-        lastMessageId,
-        lastMessageSenderUid,
-        lastMessagePreviewText: previewText,
-        lastMessageEncrypted,
-        unreadCount: typeof unreadMap[myUid] === "number" ? Math.max(0, unreadMap[myUid] as number) : 0,
-        peerLastReadAt: typeof readMap[peerUid] === "number" ? (readMap[peerUid] as number) : 0,
-        myLastReadAt: typeof readMap[myUid] === "number" ? (readMap[myUid] as number) : 0,
-        peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
-        muted: prefs.muted,
-        pinned: prefs.pinned,
-        hidden: prefs.hidden,
-        peerOnline: presence.online,
-        peerLastSeenAt: presence.lastSeenAt,
-        peerHasKey: Boolean(peerPubKey),
-        safetyFingerprint,
-      });
+        return {
+          notif: allowNotifications
+            ? {
+                convId: entry.id,
+                peerUid,
+                profile,
+                peerPubKey,
+                status,
+                initiatorUid,
+                recipientUid,
+                eventTs,
+                lastMessageAt,
+                lastMessageId,
+                lastMessageSenderUid,
+                previewText,
+                resolvedSharedKey,
+                muted: prefs.muted,
+              }
+            : null,
+          summary: {
+            id: entry.id,
+            peerUid,
+            peerProfile: profile,
+            status,
+            initiatorUid,
+            recipientUid,
+            blockedBy: typeof d.blockedBy === "string" ? d.blockedBy : null,
+            lastMessageAt,
+            lastMessageId,
+            lastMessageSenderUid,
+            lastMessagePreviewText: previewText,
+            lastMessageEncrypted,
+            unreadCount: typeof unreadMap[myUid] === "number" ? Math.max(0, unreadMap[myUid] as number) : 0,
+            peerLastReadAt,
+            myLastReadAt,
+            peerLastDeliveredAt,
+            myLastDeliveredAt,
+            peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
+            muted: prefs.muted,
+            pinned: prefs.pinned,
+            hidden: prefs.hidden,
+            peerOnline: presence.online,
+            peerLastSeenAt: presence.lastSeenAt,
+            peerHasKey: Boolean(peerPubKey),
+            safetyFingerprint,
+          } satisfies ConversationSummary,
+        };
+      })
+    );
+
+    for (const item of prepared) {
+      if (!item) continue;
+      if (item.notif) notifCandidates.push(item.notif);
+      summaries.push(item.summary);
+      // Acknowledge delivery (double grey tick for sender) whenever our client receives
+      // an incoming encrypted message while online — even before we open the thread.
+      const s = item.summary;
+      if (
+        s.status !== "blocked" &&
+        s.status !== "declined" &&
+        s.lastMessageAt > 0 &&
+        s.lastMessageSenderUid &&
+        s.lastMessageSenderUid !== myUid &&
+        s.lastMessageAt > s.myLastDeliveredAt
+      ) {
+        scheduleDeliveryAck(myUid, s.id, s.lastMessageAt);
+      }
     }
 
     // Abort BEFORE mutating notifState or dispatching any notifications when superseded.
@@ -1500,10 +1620,12 @@ export function subscribeConversationMessages(
       safetyFingerprint: string | null;
       peerTyping: boolean;
       peerLastReadAt: number;
+      peerLastDeliveredAt: number;
       decryptFailures: number;
     }
   ) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  initialPeerPubKey?: IdentityPublicKeyJwk | null
 ): Unsubscribe {
   const convRef = doc(db, "conversations", conversationId);
   const peerRef = doc(db, "public_profiles", peerUid);
@@ -1516,12 +1638,17 @@ export function subscribeConversationMessages(
     where("convId", "==", conversationId)
   );
 
-  let peerLoaded = false;
+  const cachedPubKey =
+    initialPeerPubKey && isValidIdentityPublicKeyJwk(initialPeerPubKey)
+      ? initialPeerPubKey
+      : peerProfileCache.get(peerUid)?.identityPubKey ?? null;
+  let peerLoaded = Boolean(cachedPubKey);
   let msgsLoaded = false;
-  let peerPubKey: IdentityPublicKeyJwk | null = null;
+  let peerPubKey: IdentityPublicKeyJwk | null = cachedPubKey;
   let safetyFingerprint: string | null = null;
   let peerTypingTs = 0;
   let peerLastReadAt = 0;
+  let peerLastDeliveredAt = 0;
   let typingExpiryTimer: number | null = null;
   let disposed = false;
   let decryptSeq = 0;
@@ -1544,6 +1671,7 @@ export function subscribeConversationMessages(
     safetyFingerprint: fp,
     peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
     peerLastReadAt,
+    peerLastDeliveredAt: Math.max(peerLastDeliveredAt, peerLastReadAt),
     decryptFailures: failures,
   });
 
@@ -1641,75 +1769,82 @@ export function subscribeConversationMessages(
     }
 
     const keySig = `${myKeySig}|${currentPeerKey.x}:${currentPeerKey.y}`;
-    const messages: DmMessage[] = [];
-    let failures = 0;
     const liveIds = new Set<string>();
 
-    for (const entry of rawDocs) {
-      liveIds.add(entry.id);
-      const data = entry.data;
-      const authorUid = typeof data.authorUid === "string" ? data.authorUid : "";
-      const pinned = Boolean(data.pinned);
-      const editedAtDoc =
-        typeof data.editedAt === "number" && Number.isFinite(data.editedAt)
-          ? data.editedAt
-          : undefined;
-      const serverCreatedMs = toEpochMs(data.createdAt);
-      const deliveryStatus: MessageDeliveryStatus = entry.hasPendingWrites ? "sending" : "synced";
+    const decodedEntries = await Promise.all(
+      rawDocs.map(async (entry) => {
+        liveIds.add(entry.id);
+        const data = entry.data;
+        const authorUid = typeof data.authorUid === "string" ? data.authorUid : "";
+        const pinned = Boolean(data.pinned);
+        const editedAtDoc =
+          typeof data.editedAt === "number" && Number.isFinite(data.editedAt)
+            ? data.editedAt
+            : undefined;
+        const serverCreatedMs = toEpochMs(data.createdAt);
+        const deliveryStatus: MessageDeliveryStatus = entry.hasPendingWrites ? "sending" : "synced";
 
-      const envelope = { v: data.v, alg: data.alg, iv: data.iv, ct: data.ct };
-      if (!isEncryptedEnvelope(envelope)) {
-        failures += 1;
-        continue;
-      }
-
-      const sig = `${envelope.iv}:${envelope.ct}:${keySig}`;
-      const cached = decryptCache.get(entry.id);
-      let baseMsg: DmMessage;
-
-      if (cached && cached.sig === sig) {
-        baseMsg = cached.msg;
-      } else {
-        try {
-          const payload = await decryptJsonPayload<DecryptedDmPayload>(sharedKey, envelope);
-          if (typeof payload.text !== "string") {
-            failures += 1;
-            continue;
-          }
-          const createdAtMs =
-            getMessageCreatedMs({
-              createdAtMs: payload.createdAtMs,
-              id: entry.id,
-            }) ??
-            serverCreatedMs ??
-            Date.now();
-          baseMsg = {
-            id: entry.id,
-            conversationId,
-            authorUid,
-            text: payload.text,
-            timestamp:
-              typeof payload.timestamp === "string" && payload.timestamp
-                ? payload.timestamp
-                : formatShortTime(createdAtMs),
-            createdAtMs,
-            ...(typeof payload.editedAt === "number" ? { editedAt: payload.editedAt } : {}),
-            ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
-            ...(Array.isArray(payload.attachments) ? { attachments: payload.attachments } : {}),
-          };
-          decryptCache.set(entry.id, { sig, msg: baseMsg });
-        } catch {
-          failures += 1;
-          continue;
+        const envelope = { v: data.v, alg: data.alg, iv: data.iv, ct: data.ct };
+        if (!isEncryptedEnvelope(envelope)) {
+          return null;
         }
-      }
 
-      messages.push({
-        ...baseMsg,
-        pinned,
-        ...(editedAtDoc !== undefined ? { editedAt: editedAtDoc } : {}),
-        deliveryStatus,
-      });
+        const sig = `${envelope.iv}:${envelope.ct}:${keySig}`;
+        const cached = decryptCache.get(entry.id);
+        let baseMsg: DmMessage;
+
+        if (cached && cached.sig === sig) {
+          baseMsg = cached.msg;
+        } else {
+          try {
+            const payload = await decryptJsonPayload<DecryptedDmPayload>(sharedKey, envelope);
+            if (typeof payload.text !== "string") {
+              return null;
+            }
+            const createdAtMs =
+              getMessageCreatedMs({
+                createdAtMs: payload.createdAtMs,
+                id: entry.id,
+              }) ??
+              serverCreatedMs ??
+              Date.now();
+            baseMsg = {
+              id: entry.id,
+              conversationId,
+              authorUid,
+              text: payload.text,
+              timestamp:
+                typeof payload.timestamp === "string" && payload.timestamp
+                  ? payload.timestamp
+                  : formatShortTime(createdAtMs),
+              createdAtMs,
+              ...(typeof payload.editedAt === "number" ? { editedAt: payload.editedAt } : {}),
+              ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+              ...(Array.isArray(payload.attachments) ? { attachments: payload.attachments } : {}),
+            };
+            decryptCache.set(entry.id, { sig, msg: baseMsg });
+          } catch {
+            return null;
+          }
+        }
+
+        return {
+          ...baseMsg,
+          pinned,
+          ...(editedAtDoc !== undefined ? { editedAt: editedAtDoc } : {}),
+          deliveryStatus,
+        } satisfies DmMessage;
+      })
+    );
+
+    const messages: DmMessage[] = [];
+    let failures = 0;
+    for (const item of decodedEntries) {
+      if (item) {
+        messages.push(item);
+      } else {
+        failures += 1;
+      }
     }
 
     for (const cachedId of Array.from(decryptCache.keys())) {
@@ -1730,6 +1865,7 @@ export function subscribeConversationMessages(
     (snap) => {
       let nextTypingTs = 0;
       let nextLastReadAt = 0;
+      let nextLastDeliveredAt = 0;
       if (snap.exists()) {
         const d = snap.data();
         const typingMap = (d.typing && typeof d.typing === "object"
@@ -1738,12 +1874,21 @@ export function subscribeConversationMessages(
         const readMap = (d.lastReadAt && typeof d.lastReadAt === "object"
           ? d.lastReadAt
           : {}) as Record<string, unknown>;
+        const deliveredMap = (d.lastDeliveredAt && typeof d.lastDeliveredAt === "object"
+          ? d.lastDeliveredAt
+          : {}) as Record<string, unknown>;
         nextTypingTs = typeof typingMap[peerUid] === "number" ? (typingMap[peerUid] as number) : 0;
         nextLastReadAt = typeof readMap[peerUid] === "number" ? (readMap[peerUid] as number) : 0;
+        nextLastDeliveredAt =
+          typeof deliveredMap[peerUid] === "number" ? (deliveredMap[peerUid] as number) : 0;
       }
-      const metaChanged = nextTypingTs !== peerTypingTs || nextLastReadAt !== peerLastReadAt;
+      const metaChanged =
+        nextTypingTs !== peerTypingTs ||
+        nextLastReadAt !== peerLastReadAt ||
+        nextLastDeliveredAt !== peerLastDeliveredAt;
       peerTypingTs = nextTypingTs;
       peerLastReadAt = nextLastReadAt;
+      peerLastDeliveredAt = nextLastDeliveredAt;
       scheduleTypingExpiry();
       if (metaChanged) {
         deliverMetaOnly();
@@ -1759,6 +1904,7 @@ export function subscribeConversationMessages(
     peerRef,
     (snap) => {
       const profile = snap.exists() ? parsePublicProfile(peerUid, snap.data()) : null;
+      if (profile) peerProfileCache.set(peerUid, profile);
       const nextKey = profile?.identityPubKey ?? null;
       const keyChanged =
         !peerLoaded ||
@@ -1855,6 +2001,8 @@ export async function sendDmMessage(
     replyTo?: ReplyRef;
     clientMessageId?: string;
     isRetry?: boolean;
+    peerPubKey?: IdentityPublicKeyJwk | null;
+    conversationKnownOpen?: boolean;
     onOptimistic?: (msg: DmMessage) => void;
   }
 ): Promise<DmMessage> {
@@ -1869,50 +2017,60 @@ export async function sendDmMessage(
     throw new Error("Use Saved Space for messages to yourself.");
   }
 
+  const now = Math.floor(Date.now());
   const convId = getConversationId(myUid, peerUid);
-  const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, convId, peerUid);
+  const msgId = opts?.clientMessageId || `${now}-${crypto.randomUUID().slice(0, 8)}`;
+  const replyTo = sanitizeReplyTo(opts?.replyTo);
+
+  const optimisticMsg: DmMessage = {
+    id: msgId,
+    conversationId: convId,
+    authorUid: myUid,
+    text: trimmed,
+    timestamp: formatShortTime(now),
+    createdAtMs: now,
+    ...(replyTo ? { replyTo } : {}),
+    deliveryStatus: "sending",
+  };
+
+  // Emit optimistic bubble immediately at 0ms before any crypto or network work.
+  opts?.onOptimistic?.(optimisticMsg);
+
+  const cryptoCtx = await resolveConversationCrypto(
+    myUid,
+    vaultKey,
+    convId,
+    peerUid,
+    opts?.peerPubKey ?? undefined
+  );
   if (!cryptoCtx.sharedKey) {
     throw new Error(
       "Cannot send encrypted message yet: this user hasn't enabled their Nexus E2EE vault on any device. Ask them to open Nexus once to publish their encryption key."
     );
   }
 
-  // Single getDoc round trip to check existence & status before writing ciphertext.
   const convRef = doc(db, "conversations", convId);
   let stage = "check_conversation";
   let diag = "";
   try {
-    const convSnap = await getDoc(convRef);
-    if (!convSnap.exists()) {
-      stage = "create_conversation";
-      await createConversationDoc(myUid, peerUid, "pending");
-    } else {
-      const data = convSnap.data();
-      const status = parseDmStatus(data?.status);
-      if (status === "blocked") {
-        throw new Error("Cannot send messages in a blocked conversation.");
-      }
-      if (status === "declined") {
-        throw new Error("This message request was declined.");
+    // Only pre-check conversation existence when caller doesn't already know it exists,
+    // eliminating an extra sequential network round-trip on every normal DM send.
+    if (!opts?.conversationKnownOpen) {
+      const convSnap = await getDoc(convRef);
+      if (!convSnap.exists()) {
+        stage = "create_conversation";
+        await createConversationDoc(myUid, peerUid, "pending");
+      } else {
+        const data = convSnap.data();
+        const status = parseDmStatus(data?.status);
+        if (status === "blocked") {
+          throw new Error("Cannot send messages in a blocked conversation.");
+        }
+        if (status === "declined") {
+          throw new Error("This message request was declined.");
+        }
       }
     }
-
-    const now = Math.floor(Date.now());
-    const msgId = opts?.clientMessageId || `${now}-${crypto.randomUUID().slice(0, 8)}`;
-    const replyTo = sanitizeReplyTo(opts?.replyTo);
-
-    const optimisticMsg: DmMessage = {
-      id: msgId,
-      conversationId: convId,
-      authorUid: myUid,
-      text: trimmed,
-      timestamp: formatShortTime(now),
-      createdAtMs: now,
-      ...(replyTo ? { replyTo } : {}),
-      deliveryStatus: "sending",
-    };
-
-    opts?.onOptimistic?.(optimisticMsg);
 
     const msgRef = doc(db, "conversations", convId, "messages", msgId);
     // Guard retries so an already-created clientMessageId is never overwritten via setDoc.
@@ -1943,7 +2101,7 @@ export async function sendDmMessage(
       encryptJsonPayload(cryptoCtx.sharedKey, previewPayload),
     ]);
 
-    // Cancel any pending throttled typing=true write before committing the message batch.
+    // Cancel any pending throttled typing=true write before committing the message transaction.
     const typingKey = `${myUid}:${convId}`;
     const pendingTimer = pendingTypingTimers.get(typingKey);
     if (pendingTimer !== undefined) {
@@ -1975,43 +2133,54 @@ export async function sendDmMessage(
       updatedAt: serverTimestamp(),
     };
 
-    // Atomic transaction reads fresh peer unreadCount and writes a plain integer
-    // (avoids FieldValue.increment sentinel issues with nested-map Firestore rules
-    // AND eliminates TOCTOU races when the peer reads concurrently).
+    // Single atomic transaction reads fresh peer unreadCount and commits message + preview.
+    const runSendTx = async () =>
+      runTransaction(db, async (tx) => {
+        const freshSnap = await tx.get(convRef);
+        if (!freshSnap.exists()) {
+          return false;
+        }
+        const freshData = freshSnap.data();
+        const freshStatus = parseDmStatus(freshData?.status);
+        if (freshStatus === "blocked") {
+          throw new Error("Cannot send messages in a blocked conversation.");
+        }
+        if (freshStatus === "declined") {
+          throw new Error("This message request was declined.");
+        }
+        const unreadMap =
+          freshData?.unreadCounts && typeof freshData.unreadCounts === "object"
+            ? (freshData.unreadCounts as Record<string, unknown>)
+            : {};
+        const rawPeerUnread = unreadMap[peerUid];
+        const existingUnreadPeer =
+          typeof rawPeerUnread === "number" && Number.isFinite(rawPeerUnread) && rawPeerUnread >= 0
+            ? Math.floor(rawPeerUnread)
+            : 0;
+        const nextPeerUnread = existingUnreadPeer + 1;
+        const keysCount = Object.keys(freshData ?? {}).length;
+        const prevId = typeof freshData?.lastMessageId === "string" ? freshData.lastMessageId : "null";
+        diag = `status=${freshStatus},keys=${keysCount},oldUnread=${String(rawPeerUnread)},nextUnread=${nextPeerUnread},prevId=${prevId.slice(0, 14)},previewCt=${previewEnvelope.ct.length}`;
+
+        tx.set(msgRef, msgDocData);
+        tx.update(convRef, {
+          ...baseConvPatch,
+          [`unreadCounts.${peerUid}`]: nextPeerUnread,
+        });
+        return true;
+      });
+
     stage = "tx_commit";
-    await runTransaction(db, async (tx) => {
-      const freshSnap = await tx.get(convRef);
-      if (!freshSnap.exists()) {
+    const committed = await runSendTx();
+    if (!committed) {
+      stage = "create_conversation";
+      await createConversationDoc(myUid, peerUid, "pending");
+      stage = "tx_commit";
+      const retried = await runSendTx();
+      if (!retried) {
         throw new Error("Conversation was removed before sending.");
       }
-      const freshData = freshSnap.data();
-      const freshStatus = parseDmStatus(freshData?.status);
-      if (freshStatus === "blocked") {
-        throw new Error("Cannot send messages in a blocked conversation.");
-      }
-      if (freshStatus === "declined") {
-        throw new Error("This message request was declined.");
-      }
-      const unreadMap =
-        freshData?.unreadCounts && typeof freshData.unreadCounts === "object"
-          ? (freshData.unreadCounts as Record<string, unknown>)
-          : {};
-      const rawPeerUnread = unreadMap[peerUid];
-      const existingUnreadPeer =
-        typeof rawPeerUnread === "number" && Number.isFinite(rawPeerUnread) && rawPeerUnread >= 0
-          ? Math.floor(rawPeerUnread)
-          : 0;
-      const nextPeerUnread = existingUnreadPeer + 1;
-      const keysCount = Object.keys(freshData ?? {}).length;
-      const prevId = typeof freshData?.lastMessageId === "string" ? freshData.lastMessageId : "null";
-      diag = `status=${freshStatus},keys=${keysCount},oldUnread=${String(rawPeerUnread)},nextUnread=${nextPeerUnread},prevId=${prevId.slice(0, 14)},previewCt=${previewEnvelope.ct.length}`;
-
-      tx.set(msgRef, msgDocData);
-      tx.update(convRef, {
-        ...baseConvPatch,
-        [`unreadCounts.${peerUid}`]: nextPeerUnread,
-      });
-    });
+    }
 
     // Wake recipient's phone/device even if Nexus is closed or locked (privacy-safe metadata only)
     triggerRemotePush({
@@ -2303,8 +2472,15 @@ export async function markConversationRead(
   if (!myUid || !conversationId) return;
   const safeReadAtMs =
     Number.isFinite(readAtMs) && readAtMs > 0 ? Math.floor(readAtMs) : Math.floor(Date.now());
+  // Cancel any queued delivery-only ack and write delivered + read + unread=0 in ONE call.
+  cancelPendingDeliveryAck(myUid, conversationId);
+  const key = `${myUid}:${conversationId}`;
+  if ((lastDeliveredWritten.get(key) ?? 0) < safeReadAtMs) {
+    lastDeliveredWritten.set(key, safeReadAtMs);
+  }
   await updateDoc(doc(db, "conversations", conversationId), {
     [`lastReadAt.${myUid}`]: safeReadAtMs,
+    [`lastDeliveredAt.${myUid}`]: safeReadAtMs,
     [`unreadCounts.${myUid}`]: 0,
     updatedAt: serverTimestamp(),
   });

@@ -2,7 +2,8 @@
  * Lightweight per-device notification manager for Nexus events.
  *
  * Categories:
- * - "message"                 — Incoming encrypted direct message
+ * - "message"                 — Incoming encrypted direct message (Friends)
+ * - "group_message"           — Incoming encrypted group chat message (future-ready)
  * - "friend_request_received" — Incoming friend / message request
  * - "friend_request_sent"     — Outgoing friend request confirmation
  * - "friend_request_accepted" — Peer accepted your friend request
@@ -12,14 +13,17 @@
  * Privacy & sync guarantees:
  * - Masks message preview to "New encrypted message" when `showPreview` is false.
  * - Preserves original sender `sentAtMs` timestamp across offline->online catch-up.
- * - Dispatches in-app toast, Web Notification API (Desktop), and native multi-channel
- *   Android notifications (`window.NexusAndroidAuth.showNotificationEx`).
+ * - Dispatches in-app toast, native Windows WinRT Toast (zero PowerShell, Nexus AUMID,
+ *   category attribution, circular sender/group badge, click-to-open target), Web Notification
+ *   API fallback, and native multi-channel Android notifications.
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { generateNotificationBadge } from "./badgeGenerator";
 
 export type NotificationCategory =
   | "message"
+  | "group_message"
   | "friend_request_received"
   | "friend_request_sent"
   | "friend_request_accepted"
@@ -43,6 +47,7 @@ export interface ToastNotification {
   actionTarget: string;
   senderUid: string;
   senderUsername: string;
+  groupName?: string;
   title: string;
   body: string;
   sentAtMs: number;
@@ -61,6 +66,19 @@ export interface IncomingMessageNotificationInput {
   messageId?: string;
 }
 
+export interface IncomingGroupMessageNotificationInput {
+  groupId: string;
+  groupName: string;
+  senderUid: string;
+  senderUsername: string;
+  currentUid: string;
+  previewText: string;
+  sentAtMs?: number;
+  isInitialSnapshot?: boolean;
+  isGroupMutedRemote?: boolean;
+  messageId?: string;
+}
+
 export interface NotificationEventInput {
   id?: string;
   category: NotificationCategory;
@@ -70,6 +88,7 @@ export interface NotificationEventInput {
   actionTarget?: string;
   senderUid?: string;
   senderUsername?: string;
+  groupName?: string;
   sentAtMs?: number;
   isConversationMutedRemote?: boolean;
   isInitialSnapshot?: boolean;
@@ -237,6 +256,7 @@ function isCategoryEnabled(prefs: NotificationPreferences, category: Notificatio
   if (!prefs.enabled) return false;
   switch (category) {
     case "message":
+    case "group_message":
       return prefs.messagesEnabled;
     case "friend_request_received":
       return prefs.friendRequestsEnabled;
@@ -407,9 +427,22 @@ export function showTestSystemNotification(): boolean {
     }
   }
   if (isTauriDesktop()) {
+    const sentAtMs = Date.now();
+    const badge = generateNotificationBadge({
+      category: "system",
+      senderName: "Nexus",
+    });
     void invoke("send_desktop_notification", {
       title: "Nexus",
-      body: "Windows notification bar alerts are active.",
+      body: "Native Windows notifications are active.",
+      category: "system",
+      senderName: "Nexus",
+      target: "me",
+      sentAtMs,
+      tag: "nexus-test",
+      badgeKey: badge?.key ?? null,
+      badgePngBase64: badge?.pngBase64 ?? null,
+      silent: false,
     }).catch(() => undefined);
     return true;
   }
@@ -470,6 +503,9 @@ export async function requestNotificationPermission(): Promise<
         }
       }
     });
+  }
+  if (isTauriDesktop()) {
+    return "granted";
   }
   if (typeof window === "undefined" || !("Notification" in window)) {
     return "unsupported";
@@ -586,12 +622,20 @@ function dispatchOsNotification(
   body: string,
   target: string,
   sentAtMs: number,
-  dedupeTag: string
+  dedupeTag: string,
+  senderName?: string,
+  groupName?: string
 ): void {
   const androidBridge = getAndroidBridge();
   if (androidBridge?.showNotificationEx) {
     try {
-      androidBridge.showNotificationEx(title, body, target, category, sentAtMs);
+      const androidTitle =
+        category === "group_message" && groupName ? `${groupName}` : title;
+      const androidBody =
+        category === "group_message" && senderName
+          ? `@${senderName.replace(/^@+/, "")}: ${body}`
+          : body;
+      androidBridge.showNotificationEx(androidTitle, androidBody, target, category, sentAtMs);
       return;
     } catch {
       // Fallback to 3-arg bridge
@@ -606,9 +650,26 @@ function dispatchOsNotification(
     }
   }
 
-  // Native Desktop OS notification bar (Windows Action Center / macOS / Linux)
+  // Native Desktop OS notification bar (Windows WinRT Toast with Nexus AUMID — zero PowerShell)
   if (isTauriDesktop()) {
-    void invoke("send_desktop_notification", { title, body }).catch(() => undefined);
+    const badge = generateNotificationBadge({
+      category,
+      senderName: senderName || title,
+      groupName,
+    });
+    void invoke("send_desktop_notification", {
+      title,
+      body,
+      category,
+      groupName: groupName || null,
+      senderName: senderName || null,
+      target,
+      sentAtMs: Math.round(sentAtMs),
+      tag: dedupeTag,
+      badgeKey: badge?.key ?? null,
+      badgePngBase64: badge?.pngBase64 ?? null,
+      silent: true,
+    }).catch(() => undefined);
     return;
   }
 
@@ -645,7 +706,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
 
   const convId = input.conversationId || "";
   if (
-    input.category === "message" &&
+    (input.category === "message" || input.category === "group_message") &&
     convId &&
     (input.isConversationMutedRemote || prefs.mutedConversationIds.includes(convId))
   ) {
@@ -654,7 +715,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
 
   const hidden = isAppHiddenOrUnfocused();
   if (
-    input.category === "message" &&
+    (input.category === "message" || input.category === "group_message") &&
     !hidden &&
     convId &&
     activeConversationId === convId
@@ -672,7 +733,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
       : Date.now();
 
   const body =
-    input.category === "message" && !prefs.showPreview
+    (input.category === "message" || input.category === "group_message") && !prefs.showPreview
       ? "New encrypted message"
       : truncatePreview(input.body);
 
@@ -688,13 +749,17 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
     playNotificationChime(input.category);
   }
 
+  const cleanSender = (input.senderUsername || "").replace(/^@+/, "").trim();
+  const cleanGroup = (input.groupName || "").trim() || undefined;
+
   const toast: ToastNotification = {
     id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     category: input.category,
     conversationId: convId,
     actionTarget,
     senderUid: input.senderUid || "",
-    senderUsername: (input.senderUsername || "").replace(/^@+/, "").trim(),
+    senderUsername: cleanSender,
+    ...(cleanGroup ? { groupName: cleanGroup } : {}),
     title: input.title,
     body,
     sentAtMs,
@@ -711,7 +776,16 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
   );
   if (!input.skipOsAlert && (hidden || hasAndroidBridge)) {
     const tag = input.id ? `nexus-${input.category}-${input.id}` : `nexus-${input.category}-${convId || actionTarget}`;
-    dispatchOsNotification(input.category, input.title, body, actionTarget, sentAtMs, tag);
+    dispatchOsNotification(
+      input.category,
+      input.title,
+      body,
+      actionTarget,
+      sentAtMs,
+      tag,
+      cleanSender || undefined,
+      cleanGroup
+    );
   }
 
   return toast;
@@ -735,5 +809,32 @@ export function notifyIncomingMessage(
     sentAtMs: input.sentAtMs,
     isInitialSnapshot: input.isInitialSnapshot,
     isConversationMutedRemote: input.isConversationMutedRemote,
+  });
+}
+
+/**
+ * Future-ready group chat notification dispatcher: displays the Group Chat name on top,
+ * `@sender: preview` below, and a circular group/sender badge logo on Windows & in-app.
+ */
+export function notifyIncomingGroupMessage(
+  input: IncomingGroupMessageNotificationInput
+): ToastNotification | null {
+  if (!input.senderUid || input.senderUid === input.currentUid) return null;
+  const cleanGroup = input.groupName.trim() || "Group Chat";
+  const cleanUsername = input.senderUsername.replace(/^@+/, "").trim() || "nexus_user";
+
+  return notifyEvent({
+    id: input.messageId ? `${input.groupId}:${input.messageId}` : undefined,
+    category: "group_message",
+    title: cleanGroup,
+    body: input.previewText || "New encrypted message",
+    conversationId: input.groupId,
+    actionTarget: `group:${input.groupId}`,
+    senderUid: input.senderUid,
+    senderUsername: cleanUsername,
+    groupName: cleanGroup,
+    sentAtMs: input.sentAtMs,
+    isInitialSnapshot: input.isInitialSnapshot,
+    isConversationMutedRemote: input.isGroupMutedRemote,
   });
 }

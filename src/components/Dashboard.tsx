@@ -7,6 +7,7 @@ import {
   Bell,
   BellOff,
   Check,
+  CheckCheck,
   Compass,
   HeadphoneOff,
   Headphones,
@@ -499,7 +500,33 @@ export function Dashboard({
     };
 
     window.addEventListener("nexus-open-conversation", listener);
-    return () => window.removeEventListener("nexus-open-conversation", listener);
+
+    let unlistenNative: (() => void) | null = null;
+    let cancelled = false;
+    if ("__TAURI_INTERNALS__" in window) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<string>("nexus-open-conversation-native", (event) => {
+            if (typeof event.payload === "string" && event.payload) {
+              handleOpenConv(event.payload);
+            }
+          })
+        )
+        .then((fn) => {
+          if (cancelled) {
+            fn();
+          } else {
+            unlistenNative = fn;
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("nexus-open-conversation", listener);
+      unlistenNative?.();
+    };
   }, [navigate]);
 
   const handleSetupVault = useCallback(
@@ -1353,6 +1380,32 @@ export function Dashboard({
                             )}
                           </div>
                           <div className="dash-dm-item-bottom">
+                            {conv.lastMessageAt > 0 &&
+                              conv.lastMessageSenderUid === profile.uid && (
+                                <span
+                                  className={`dash-dm-sidebar-tick ${
+                                    conv.peerLastReadAt >= conv.lastMessageAt
+                                      ? "is-read"
+                                      : conv.peerLastDeliveredAt >= conv.lastMessageAt
+                                        ? "is-delivered"
+                                        : "is-sent"
+                                  }`}
+                                  aria-label={
+                                    conv.peerLastReadAt >= conv.lastMessageAt
+                                      ? "Read"
+                                      : conv.peerLastDeliveredAt >= conv.lastMessageAt
+                                        ? "Delivered"
+                                        : "Sent"
+                                  }
+                                >
+                                  {conv.peerLastReadAt >= conv.lastMessageAt ||
+                                  conv.peerLastDeliveredAt >= conv.lastMessageAt ? (
+                                    <CheckCheck size={12} strokeWidth={2.2} />
+                                  ) : (
+                                    <Check size={11.5} strokeWidth={2.2} />
+                                  )}
+                                </span>
+                              )}
                             <span className="dash-dm-item-preview">{preview}</span>
                             {conv.muted && (
                               <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />

@@ -491,17 +491,18 @@ export function SelfDmView({
   };
 
   const submitDraft = async () => {
-    if (sending || vaultStatus !== "unlocked") return;
+    if (vaultStatus !== "unlocked") return;
     const trimmed = draft.trim();
     if (!trimmed && pendingFiles.length === 0) return;
+    const filesToSend = pendingFiles.map((p) => p.file);
+    const wasTextOnly = filesToSend.length === 0;
+    if (sending && !wasTextOnly) return;
 
     setSending(true);
     setComposerError(null);
-    const filesToSend = pendingFiles.map((p) => p.file);
     const replyToSend = replyTarget ?? undefined;
 
     // Clear input immediately for snappy optimistic messaging when sending text-only
-    const wasTextOnly = filesToSend.length === 0;
     const prevDraft = draft;
     const prevReply = replyTarget;
     if (wasTextOnly) {
