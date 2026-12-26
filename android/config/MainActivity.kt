@@ -1,31 +1,42 @@
 package com.spandan.nexus
 
 import android.Manifest
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.MediaStore
+import android.util.Base64
 import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
@@ -66,7 +77,122 @@ class MainActivity : TauriActivity() {
   @Volatile private var cachedGoogleRequest: GetCredentialRequest? = null
   @Volatile private var pendingConversationId: String? = null
   @Volatile private var pendingUpdateApkPath: String? = null
+  @Volatile private var pendingCameraFile: java.io.File? = null
+  @Volatile private var pendingCameraUri: Uri? = null
   private val updateInProgress = AtomicBoolean(false)
+
+  private val cameraPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    if (granted) {
+      launchNativeCamera()
+    } else {
+      dispatchCameraPhotoError("Camera permission was denied.")
+    }
+  }
+
+  private val takePictureLauncher = registerForActivityResult(
+    ActivityResultContracts.TakePicture()
+  ) { success ->
+    val file = pendingCameraFile
+    pendingCameraFile = null
+    pendingCameraUri = null
+    if (!success || file == null || !file.exists() || file.length() <= 0L) {
+      try { file?.delete() } catch (_: Exception) {}
+      return@registerForActivityResult
+    }
+    lifecycleScope.launch(Dispatchers.IO) {
+      try {
+        val encoded = readAndResizeCameraJpeg(file)
+        val payload = JSONObject()
+          .put("name", "camera-${System.currentTimeMillis()}.jpg")
+          .put("mimeType", "image/jpeg")
+          .put("base64", encoded)
+        evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
+      } catch (e: Exception) {
+        Log.w(TAG, "Camera photo read failed: ${e.message}")
+        dispatchCameraPhotoError("Could not process captured photo.")
+      } finally {
+        try { file.delete() } catch (_: Exception) {}
+      }
+    }
+  }
+
+  private fun dispatchCameraPhotoError(message: String) {
+    val payload = JSONObject().put("error", message)
+    evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
+  }
+
+  private fun launchNativeCamera() {
+    runOnUiThread {
+      try {
+        val camDir = java.io.File(cacheDir, "camera").apply { mkdirs() }
+        // Prune orphaned camera captures left behind if Android killed the activity mid-shot.
+        val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+        camDir.listFiles()?.forEach { old ->
+          if (old.isFile && old.lastModified() < cutoff) {
+            try { old.delete() } catch (_: Exception) {}
+          }
+        }
+        val photoFile = java.io.File(camDir, "photo-${System.currentTimeMillis()}.jpg")
+        val authority = "${packageName}.fileprovider"
+        val uri = FileProvider.getUriForFile(this@MainActivity, authority, photoFile)
+        pendingCameraFile = photoFile
+        pendingCameraUri = uri
+        takePictureLauncher.launch(uri)
+      } catch (e: Exception) {
+        Log.w(TAG, "launchNativeCamera failed: ${e.message}")
+        try { pendingCameraFile?.delete() } catch (_: Exception) {}
+        pendingCameraFile = null
+        pendingCameraUri = null
+        dispatchCameraPhotoError("Could not open camera.")
+      }
+    }
+  }
+
+  private fun readAndResizeCameraJpeg(file: java.io.File): String {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val maxSide = 1920
+    var sample = 1
+    while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
+      sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    var bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+      ?: throw IllegalStateException("Failed to decode captured photo.")
+
+    val orientation = try {
+      ExifInterface(file.absolutePath).getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL
+      )
+    } catch (_: Exception) {
+      ExifInterface.ORIENTATION_NORMAL
+    }
+    val matrix = Matrix()
+    when (orientation) {
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+      ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+    }
+    val longest = maxOf(bmp.width, bmp.height)
+    if (longest > maxSide) {
+      val scale = maxSide.toFloat() / longest.toFloat()
+      matrix.postScale(scale, scale)
+    }
+    if (!matrix.isIdentity) {
+      val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+      if (transformed !== bmp) {
+        bmp.recycle()
+        bmp = transformed
+      }
+    }
+    val out = java.io.ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
+    bmp.recycle()
+    return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+  }
 
   private val channelEnsured = AtomicBoolean(false)
   private val isRequestingNotificationPerm = AtomicBoolean(false)
@@ -1208,6 +1334,232 @@ class MainActivity : TauriActivity() {
           // Ignore on devices without haptic support
         }
       }
+    }
+
+    @JavascriptInterface
+    fun captureCameraPhoto(): Boolean {
+      return try {
+        runOnUiThread {
+          if (
+            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+          ) {
+            launchNativeCamera()
+          } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+          }
+        }
+        true
+      } catch (e: Exception) {
+        Log.w(TAG, "captureCameraPhoto failed: ${e.message}")
+        false
+      }
+    }
+
+    private fun saveBytesToDevice(
+      fileName: String,
+      mimeType: String,
+      base64Data: String,
+      showToast: Boolean
+    ): JSONObject? {
+      return try {
+        val rawB64 = base64Data.trim()
+        // 12 MB binary encoded in base64 is ~16.78M chars.
+        if (rawB64.isEmpty() || rawB64.length > 17_000_000) return null
+        val bytes = Base64.decode(rawB64, Base64.DEFAULT)
+        if (bytes.isEmpty() || bytes.size > 12 * 1024 * 1024) return null
+
+        val cleanName = fileName
+          .trim()
+          .replace(Regex("[^A-Za-z0-9._-]"), "_")
+          .trimStart('.')
+          .ifEmpty { "nexus_file" }
+          .take(96)
+        val safeMime = mimeType.trim().lowercase().ifEmpty { "application/octet-stream" }
+        val isImage = safeMime.startsWith("image/")
+        val folderLabel = if (isImage) "Pictures/Nexus" else "Downloads/Nexus"
+        var resolvedName = cleanName
+        var savedUriString = ""
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          val resolver = contentResolver
+          val collection = if (isImage) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+          } else {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+          }
+          val relPath = if (isImage) {
+            "${Environment.DIRECTORY_PICTURES}/Nexus"
+          } else {
+            "${Environment.DIRECTORY_DOWNLOADS}/Nexus"
+          }
+          val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName)
+            put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+          }
+          val uri = resolver.insert(collection, values) ?: return null
+          try {
+            resolver.openOutputStream(uri)?.use { out ->
+              out.write(bytes)
+              out.flush()
+            } ?: run {
+              resolver.delete(uri, null, null)
+              return null
+            }
+            val doneValues = ContentValues().apply {
+              put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, doneValues, null, null)
+            savedUriString = uri.toString()
+            try {
+              resolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+              )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                  val actual = cursor.getString(0)?.trim()
+                  if (!actual.isNullOrEmpty()) {
+                    resolvedName = actual
+                  }
+                }
+              }
+            } catch (_: Exception) {
+              // Keep sanitized requested name if MediaStore query fails
+            }
+          } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+          }
+        } else {
+          val baseDir = getExternalFilesDir(
+            if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS
+          ) ?: filesDir
+          val outDir = File(baseDir, "Nexus").apply { mkdirs() }
+          var outFile = File(outDir, cleanName)
+          if (outFile.exists()) {
+            val dot = cleanName.lastIndexOf('.')
+            val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+            val ext = if (dot > 0) cleanName.substring(dot) else ""
+            var i = 1
+            while (outFile.exists() && i < 1000) {
+              outFile = File(outDir, "$stem ($i)$ext")
+              i += 1
+            }
+            resolvedName = outFile.name
+          }
+          outFile.writeBytes(bytes)
+          savedUriString = try {
+            FileProvider.getUriForFile(
+              this@MainActivity,
+              "${packageName}.fileprovider",
+              outFile
+            ).toString()
+          } catch (_: Exception) {
+            ""
+          }
+        }
+
+        if (showToast) {
+          val toastLabel = if (isImage) "Saved to Gallery" else "Saved to Downloads"
+          runOnUiThread {
+            Toast.makeText(this@MainActivity, toastLabel, Toast.LENGTH_SHORT).show()
+          }
+        }
+        JSONObject()
+          .put("ok", true)
+          .put("uri", savedUriString)
+          .put("displayName", resolvedName)
+          .put("displayPath", "$folderLabel/$resolvedName")
+          .put("mimeType", safeMime)
+          .put("isImage", isImage)
+      } catch (e: Exception) {
+        Log.w(TAG, "saveBytesToDevice failed: ${e.message}")
+        if (showToast) {
+          runOnUiThread {
+            Toast.makeText(this@MainActivity, "Could not save file", Toast.LENGTH_SHORT).show()
+          }
+        }
+        null
+      }
+    }
+
+    @JavascriptInterface
+    fun saveFileBase64(fileName: String, mimeType: String, base64Data: String): Boolean {
+      return saveBytesToDevice(fileName, mimeType, base64Data, showToast = true) != null
+    }
+
+    @JavascriptInterface
+    fun saveFileBase64WithUri(fileName: String, mimeType: String, base64Data: String): String {
+      return saveBytesToDevice(fileName, mimeType, base64Data, showToast = false)?.toString() ?: ""
+    }
+
+    @JavascriptInterface
+    fun openSavedFile(uriString: String, mimeType: String): Boolean {
+      val trimmed = uriString.trim()
+      if (!trimmed.startsWith("content://")) return false
+      val safeMime = mimeType.trim().lowercase().ifEmpty { "*/*" }
+      if (safeMime == "application/vnd.android.package-archive") return false
+      return try {
+        val uri = Uri.parse(trimmed)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(uri, safeMime)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(viewIntent)
+        true
+      } catch (e: Exception) {
+        Log.w(TAG, "openSavedFile failed: ${e.message}")
+        false
+      }
+    }
+
+    @JavascriptInterface
+    fun openSavedFolder(isImage: Boolean): Boolean {
+      val candidates = mutableListOf<Intent>()
+      if (isImage) {
+        candidates.add(
+          Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        )
+        candidates.add(
+          Intent(Intent.ACTION_VIEW).apply {
+            setType("image/*")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        )
+      } else {
+        candidates.add(
+          Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          candidates.add(
+            Intent(Intent.ACTION_VIEW).apply {
+              setDataAndType(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                "vnd.android.document/directory"
+              )
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          )
+        }
+      }
+      for (intent in candidates) {
+        try {
+          startActivity(intent)
+          return true
+        } catch (_: Exception) {
+          // Try next fallback intent
+        }
+      }
+      return false
     }
   }
 }

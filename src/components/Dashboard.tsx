@@ -44,6 +44,7 @@ import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { ConnectedDevicesModal } from "./ConnectedDevicesModal";
 import { DeleteAccountModal } from "./DeleteAccountModal";
+import { DownloadsHeaderButton } from "./DownloadsHeaderButton";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
 import { GroupDmView } from "./GroupDmView";
 import { NewGroupModal } from "./NewGroupModal";
@@ -84,6 +85,7 @@ import {
   acceptRequest,
   blockUser,
   declineRequest,
+  formatLastSeen,
   getOrCreateConversation,
   lookupUserByUsername,
   publishIdentityPublicKey,
@@ -888,7 +890,8 @@ export function Dashboard({
       text: string,
       files: File[],
       replyTo: ReplyRef | undefined,
-      onProgress: (label: string, pct: number) => void
+      onProgress: (label: string, pct: number) => void,
+      fileExtras?: Array<{ spoiler?: boolean; alt?: string }>
     ) => {
       if (!vaultKey) {
         throw new Error("Encrypted vault is locked.");
@@ -929,10 +932,16 @@ export function Dashboard({
             ? `Encrypting & uploading ${file.name} (${i + 1}/${files.length})`
             : `Encrypting & uploading ${file.name}`;
         onProgress(prefix, Math.round((i / files.length) * 100));
-        const uploaded = await uploadEncryptedMedia(profile.uid, vaultKey, file, (chunkPct) => {
-          const overall = Math.round(((i + chunkPct / 100) / files.length) * 100);
-          onProgress(prefix, overall);
-        });
+        const uploaded = await uploadEncryptedMedia(
+          profile.uid,
+          vaultKey,
+          file,
+          (chunkPct) => {
+            const overall = Math.round(((i + chunkPct / 100) / files.length) * 100);
+            onProgress(prefix, overall);
+          },
+          fileExtras?.[i]
+        );
         attachments.push(uploaded);
       }
 
@@ -1195,7 +1204,7 @@ export function Dashboard({
                   ? `@${uname} · Request pending`
                   : conv.peerOnline
                     ? "Online"
-                    : "Offline"}
+                    : formatLastSeen(conv.peerLastSeenAt)}
             </span>
           </div>
         </button>
@@ -1352,6 +1361,8 @@ export function Dashboard({
 
         <div className="dash-topbar-right">
           <div className="dash-topbar-util-group">
+            <DownloadsHeaderButton />
+            <span className="dash-topbar-util-sep nx-dl-sep" aria-hidden="true" />
             <button
               type="button"
               className="dash-icon-btn dash-icon-btn--sq dash-topbar-inbox-btn"

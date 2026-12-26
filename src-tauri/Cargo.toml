@@ -1,6 +1,6 @@
 [package]
 name = "nexus-client"
-version = "0.2.6"
+version = "0.2.7"
 description = "Nexus Desktop Client"
 authors = ["Spandan"]
 edition = "2021"

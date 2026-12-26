@@ -75,6 +75,8 @@ export interface AttachmentMeta {
   kind: "image" | "video" | "audio" | "code" | "text" | "pdf" | "file";
   chunkCount: number;
   language?: string;
+  spoiler?: boolean;
+  alt?: string;
 }
 
 export const EDIT_WINDOW_MS = 15 * 60 * 1000;
@@ -1108,7 +1110,8 @@ export async function uploadEncryptedMedia(
   uid: string,
   vaultKey: CryptoKey,
   file: File,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  extras?: { spoiler?: boolean; alt?: string }
 ): Promise<AttachmentMeta> {
   if (file.size <= 0) {
     throw new Error(`"${file.name}" is empty.`);
@@ -1171,17 +1174,21 @@ export async function uploadEncryptedMedia(
     kind,
     chunkCount,
     language,
+    ...(extras?.spoiler ? { spoiler: true } : {}),
+    ...(extras?.alt?.trim() ? { alt: extras.alt.trim().slice(0, 300) } : {}),
   };
 }
 
 export async function downloadEncryptedMedia(
   uid: string,
   vaultKey: CryptoKey,
-  meta: AttachmentMeta
+  meta: AttachmentMeta,
+  onProgress?: (bytesDone: number, totalBytes: number) => void
 ): Promise<Blob> {
   const mime = getEffectiveAttachmentMime(meta);
   const cached = await readCachedMediaBlob(uid, meta.id, vaultKey);
   if (cached) {
+    onProgress?.(cached.byteLength, cached.byteLength || meta.size);
     return new Blob([cached], { type: mime });
   }
 
@@ -1206,6 +1213,7 @@ export async function downloadEncryptedMedia(
     const plain = new Uint8Array(await decryptBytes(vaultKey, iv, ct));
     decryptedParts.push(plain);
     totalLength += plain.byteLength;
+    onProgress?.(totalLength, Math.max(meta.size, totalLength));
   }
 
   const combined = new Uint8Array(new ArrayBuffer(totalLength));

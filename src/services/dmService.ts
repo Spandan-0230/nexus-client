@@ -17,7 +17,6 @@ import {
   collection,
   deleteDoc,
   doc,
-  enableNetwork,
   getDoc,
   getDocs,
   increment,
@@ -32,7 +31,7 @@ import {
   writeBatch,
   type Unsubscribe,
 } from "firebase/firestore";
-import { auth, db } from "../lib/firebase";
+import { auth, db, isFirestoreAssertionError } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
 import {
   canEditMessage,
@@ -95,7 +94,20 @@ function formatFirestoreError(err: unknown, fallback: string): string {
   if (code === "resource-exhausted") {
     return QUOTA_EXCEEDED_MSG;
   }
+  if (isFirestoreAssertionError(err)) {
+    return "Secure sync connection was interrupted. Tap Reconnect to restore messaging.";
+  }
   return err instanceof Error ? err.message : fallback;
+}
+
+export function formatLastSeen(lastSeenAt: number | null): string {
+  if (!lastSeenAt) return "Offline";
+  const diffMin = Math.floor((Date.now() - lastSeenAt) / 60_000);
+  if (diffMin < 1) return "Last seen just now";
+  if (diffMin < 60) return `Last seen ${diffMin}m ago`;
+  const diffHrs = Math.floor(diffMin / 60);
+  if (diffHrs < 24) return `Last seen ${diffHrs}h ago`;
+  return `Last seen ${new Date(lastSeenAt).toLocaleDateString()}`;
 }
 
 export type DmRequestStatus = "pending" | "accepted" | "declined" | "blocked";
@@ -207,6 +219,7 @@ interface RawConversationDoc {
 const peerProfileCache = new Map<string, PublicProfile>();
 const safetyFpCache = new Map<string, string>();
 const lastDeliveredWritten = new Map<string, number>();
+const lastDeliveredMsgAt = new Map<string, number>();
 const lastDeliveredSentAt = new Map<string, number>();
 const pendingDeliveredTimers = new Map<string, number>();
 const DELIVERY_ACK_COOLDOWN_MS = 250;
@@ -315,6 +328,7 @@ export function clearDmRuntimeCaches(): void {
   peerProfileCache.clear();
   safetyFpCache.clear();
   lastDeliveredWritten.clear();
+  lastDeliveredMsgAt.clear();
   lastDeliveredSentAt.clear();
   syncedAndroidNotifKeys.clear();
   syncedAndroidAvatars.clear();
@@ -325,7 +339,7 @@ export function clearDmRuntimeCaches(): void {
   try {
     for (let i = localStorage.length - 1; i >= 0; i -= 1) {
       const k = localStorage.key(i);
-      if (k && k.startsWith("nexus_receipts_v1:")) {
+      if (k && (k.startsWith("nexus_receipts_v1:") || k.startsWith("nexus_receipts_v2:"))) {
         localStorage.removeItem(k);
       }
     }
@@ -350,39 +364,45 @@ function cancelPendingDeliveryAck(myUid: string, conversationId: string): void {
 export async function markConversationDelivered(
   myUid: string,
   conversationId: string,
-  deliveredAtMs: number
+  msgCreatedAtMs: number
 ): Promise<void> {
   if (!myUid || !conversationId) return;
-  const safeMs =
-    Number.isFinite(deliveredAtMs) && deliveredAtMs > 0
-      ? Math.floor(deliveredAtMs)
+  const safeMsgMs =
+    Number.isFinite(msgCreatedAtMs) && msgCreatedAtMs > 0
+      ? Math.floor(msgCreatedAtMs)
       : Math.floor(Date.now());
   const key = `${myUid}:${conversationId}`;
-  if ((lastDeliveredWritten.get(key) ?? 0) >= safeMs) return;
-  lastDeliveredWritten.set(key, safeMs);
+  if ((lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs) return;
+  // Store the recipient's real wall-clock delivery time (floored at msgCreatedAtMs for clock-skew safety).
+  const safeDeliveredMs = Math.max(safeMsgMs, Math.floor(Date.now()));
+  lastDeliveredMsgAt.set(key, safeMsgMs);
+  lastDeliveredWritten.set(key, safeDeliveredMs);
   try {
     await updateDoc(doc(db, "conversations", conversationId), {
-      [`lastDeliveredAt.${myUid}`]: safeMs,
+      [`lastDeliveredAt.${myUid}`]: safeDeliveredMs,
       updatedAt: serverTimestamp(),
     });
   } catch {
-    if (lastDeliveredWritten.get(key) === safeMs) {
+    if (lastDeliveredMsgAt.get(key) === safeMsgMs) {
+      lastDeliveredMsgAt.delete(key);
+    }
+    if (lastDeliveredWritten.get(key) === safeDeliveredMs) {
       lastDeliveredWritten.delete(key);
     }
   }
 }
 
-function scheduleDeliveryAck(myUid: string, conversationId: string, deliveredAtMs: number): void {
-  if (!myUid || !conversationId || !Number.isFinite(deliveredAtMs) || deliveredAtMs <= 0) return;
-  const safeMs = Math.floor(deliveredAtMs);
+function scheduleDeliveryAck(myUid: string, conversationId: string, msgCreatedAtMs: number): void {
+  if (!myUid || !conversationId || !Number.isFinite(msgCreatedAtMs) || msgCreatedAtMs <= 0) return;
+  const safeMsgMs = Math.floor(msgCreatedAtMs);
   const key = `${myUid}:${conversationId}`;
-  if ((lastDeliveredWritten.get(key) ?? 0) >= safeMs) return;
+  if ((lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs) return;
   const now = Date.now();
   const prevSentAt = lastDeliveredSentAt.get(key) ?? 0;
   // Leading-edge immediate ack (0ms) for instant double grey ticks; coalesce rapid bursts only.
   if (now - prevSentAt >= DELIVERY_ACK_COOLDOWN_MS && !pendingDeliveredTimers.has(key)) {
     lastDeliveredSentAt.set(key, now);
-    void markConversationDelivered(myUid, conversationId, safeMs);
+    void markConversationDelivered(myUid, conversationId, safeMsgMs);
     return;
   }
   cancelPendingDeliveryAck(myUid, conversationId);
@@ -390,7 +410,7 @@ function scheduleDeliveryAck(myUid: string, conversationId: string, deliveredAtM
   const timer = window.setTimeout(() => {
     pendingDeliveredTimers.delete(key);
     lastDeliveredSentAt.set(key, Date.now());
-    void markConversationDelivered(myUid, conversationId, safeMs);
+    void markConversationDelivered(myUid, conversationId, safeMsgMs);
   }, wait);
   pendingDeliveredTimers.set(key, timer);
 }
@@ -531,7 +551,8 @@ export async function uploadEncryptedDmMedia(
   conversationId: string,
   peerUid: string,
   file: File,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  extras?: { spoiler?: boolean; alt?: string }
 ): Promise<AttachmentMeta> {
   if (file.size <= 0) {
     throw new Error(`"${file.name}" is empty.`);
@@ -599,6 +620,8 @@ export async function uploadEncryptedDmMedia(
     kind,
     chunkCount,
     ...(language ? { language } : {}),
+    ...(extras?.spoiler ? { spoiler: true } : {}),
+    ...(extras?.alt?.trim() ? { alt: extras.alt.trim().slice(0, 300) } : {}),
   };
 }
 
@@ -607,12 +630,14 @@ export async function downloadEncryptedDmMedia(
   vaultKey: CryptoKey,
   conversationId: string,
   peerUid: string,
-  meta: AttachmentMeta
+  meta: AttachmentMeta,
+  onProgress?: (bytesDone: number, totalBytes: number) => void
 ): Promise<Blob> {
   const mime = getEffectiveAttachmentMime(meta);
   const cacheKey = dmMediaCacheKey(conversationId, meta.id);
   const cached = await readCachedMediaBlob(myUid, cacheKey, vaultKey);
   if (cached) {
+    onProgress?.(cached.byteLength, cached.byteLength || meta.size);
     return new Blob([cached], { type: mime });
   }
 
@@ -643,6 +668,7 @@ export async function downloadEncryptedDmMedia(
     const plain = new Uint8Array(await decryptBytes(cryptoCtx.sharedKey, iv, ct));
     decryptedParts.push(plain);
     totalLength += plain.byteLength;
+    onProgress?.(totalLength, Math.max(meta.size, totalLength));
   }
 
   const combined = new Uint8Array(new ArrayBuffer(totalLength));
@@ -785,7 +811,7 @@ async function resolveConversationCrypto(
       ? peerPubKeyOverride
       : null;
 
-  if (!peerPublicJwk && peerPubKeyOverride === undefined) {
+  if (!peerPublicJwk) {
     const cachedProfile = peerProfileCache.get(peerUid);
     if (cachedProfile?.identityPubKey) {
       peerPublicJwk = cachedProfile.identityPubKey;
@@ -895,10 +921,31 @@ export function startPresenceHeartbeat(uid: string): () => void {
     }
   }, PRESENCE_HEARTBEAT_MS);
 
+  let hideTimer: number | null = null;
   const handleVisibility = () => {
-    writePresence(document.visibilityState === "visible");
+    if (document.visibilityState === "visible") {
+      if (hideTimer !== null) {
+        window.clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      writePresence(true);
+    } else {
+      // Short debounce avoids online/offline write churn during brief photo-picker or dialog switches.
+      if (hideTimer === null) {
+        hideTimer = window.setTimeout(() => {
+          hideTimer = null;
+          if (document.visibilityState !== "visible") {
+            writePresence(false);
+          }
+        }, 4_000);
+      }
+    }
   };
   const handleOffline = () => {
+    if (hideTimer !== null) {
+      window.clearTimeout(hideTimer);
+      hideTimer = null;
+    }
     if (state!.offlineTimer !== null) {
       window.clearTimeout(state!.offlineTimer);
       state!.offlineTimer = null;
@@ -912,6 +959,10 @@ export function startPresenceHeartbeat(uid: string): () => void {
 
   return () => {
     stopped = true;
+    if (hideTimer !== null) {
+      window.clearTimeout(hideTimer);
+      hideTimer = null;
+    }
     window.clearInterval(timer);
     document.removeEventListener("visibilitychange", handleVisibility);
     window.removeEventListener("pagehide", handleOffline);
@@ -1502,7 +1553,10 @@ export function subscribeConversations(
           void emitSummaries(false);
         },
         () => {
-          peerProfiles.set(peerUid, null);
+          // Preserve previously verified cached profile/key on transient Firestore errors.
+          if (!peerProfileCache.has(peerUid)) {
+            peerProfiles.set(peerUid, null);
+          }
         }
       );
       peerProfileUnsubs.set(peerUid, unsub);
@@ -1520,14 +1574,17 @@ export function subscribeConversations(
             peerPresence.set(peerUid, { online, lastSeenAt });
             schedulePresenceExpiry(peerUid, lastSeenAt, online);
           } else {
-            peerPresence.set(peerUid, { online: false, lastSeenAt: null });
-            schedulePresenceExpiry(peerUid, null, false);
+            const prev = peerPresence.get(peerUid);
+            const keepLastSeen = snap.metadata.fromCache ? (prev?.lastSeenAt ?? null) : null;
+            peerPresence.set(peerUid, { online: false, lastSeenAt: keepLastSeen });
+            schedulePresenceExpiry(peerUid, keepLastSeen, false);
           }
           void emitSummaries(false);
         },
         () => {
-          peerPresence.set(peerUid, { online: false, lastSeenAt: null });
-          schedulePresenceExpiry(peerUid, null, false);
+          const prev = peerPresence.get(peerUid);
+          peerPresence.set(peerUid, { online: false, lastSeenAt: prev?.lastSeenAt ?? null });
+          schedulePresenceExpiry(peerUid, prev?.lastSeenAt ?? null, false);
         }
       );
       peerPresenceUnsubs.set(peerUid, unsub);
@@ -1624,12 +1681,10 @@ export function subscribeConversations(
         const presence = peerPresence.get(peerUid) ?? { online: false, lastSeenAt: null };
         const peerLastReadAt = typeof readMap[peerUid] === "number" ? (readMap[peerUid] as number) : 0;
         const myLastReadAt = typeof readMap[myUid] === "number" ? (readMap[myUid] as number) : 0;
-        const rawPeerDelivered =
+        const peerLastDeliveredAt =
           typeof deliveredMap[peerUid] === "number" ? (deliveredMap[peerUid] as number) : 0;
-        const rawMyDelivered =
+        const myLastDeliveredAt =
           typeof deliveredMap[myUid] === "number" ? (deliveredMap[myUid] as number) : 0;
-        const peerLastDeliveredAt = Math.max(rawPeerDelivered, peerLastReadAt);
-        const myLastDeliveredAt = Math.max(rawMyDelivered, myLastReadAt);
 
         let previewText: string | null = null;
         let lastMessageEncrypted = false;
@@ -1770,7 +1825,8 @@ export function subscribeConversations(
         s.lastMessageAt > 0 &&
         s.lastMessageSenderUid &&
         s.lastMessageSenderUid !== myUid &&
-        s.lastMessageAt > s.myLastDeliveredAt
+        s.myLastReadAt < s.lastMessageAt &&
+        (s.lastMessageAt > s.myLastDeliveredAt || s.unreadCount > 0)
       ) {
         scheduleDeliveryAck(myUid, s.id, s.lastMessageAt);
       }
@@ -2046,10 +2102,18 @@ export function subscribeConversations(
     }
   );
 
-  // Instant reconnect when internet turns back on or app resumes from sleep/background
+  // Gently refresh summaries when returning online or resuming from background/photo picker.
+  // Never call enableNetwork(db) blindly on an already-enabled Firestore instance — doing so
+  // mid-snapshot on Android WebView triggers Firestore internal assertion `ca9` -> `b815`.
+  let wakeTimer: number | null = null;
   const wakeSync = () => {
-    void enableNetwork(db).catch(() => undefined);
-    void emitSummaries(true);
+    if (wakeTimer !== null) return;
+    wakeTimer = window.setTimeout(() => {
+      wakeTimer = null;
+      if (!disposed) {
+        void emitSummaries(true);
+      }
+    }, 350);
   };
   const handleVisibility = () => {
     if (document.visibilityState === "visible") {
@@ -2062,6 +2126,10 @@ export function subscribeConversations(
 
   return () => {
     disposed = true;
+    if (wakeTimer !== null) {
+      window.clearTimeout(wakeTimer);
+      wakeTimer = null;
+    }
     window.removeEventListener("online", wakeSync);
     window.removeEventListener("nexus-app-resume", wakeSync);
     document.removeEventListener("visibilitychange", handleVisibility);
@@ -2140,7 +2208,7 @@ export function subscribeConversationMessages(
     safetyFingerprint: fp,
     peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
     peerLastReadAt,
-    peerLastDeliveredAt: Math.max(peerLastDeliveredAt, peerLastReadAt),
+    peerLastDeliveredAt,
     decryptFailures: failures,
   });
 
@@ -2374,7 +2442,11 @@ export function subscribeConversationMessages(
     (snap) => {
       const profile = snap.exists() ? parsePublicProfile(peerUid, snap.data()) : null;
       if (profile) peerProfileCache.set(peerUid, profile);
-      const nextKey = profile?.identityPubKey ?? null;
+      let nextKey = profile?.identityPubKey ?? null;
+      // Do not falsely clear a known verified key during an empty cache snapshot.
+      if (!nextKey && snap.metadata.fromCache) {
+        nextKey = peerPubKey ?? peerProfileCache.get(peerUid)?.identityPubKey ?? null;
+      }
       const keyChanged =
         !peerLoaded ||
         Boolean(nextKey) !== Boolean(peerPubKey) ||
@@ -2387,8 +2459,10 @@ export function subscribeConversationMessages(
     },
     (err) => {
       if (disposed) return;
+      // Keep any previously verified cached peer key instead of falsely showing "Awaiting encryption key".
+      const fallbackKey = peerPubKey ?? peerProfileCache.get(peerUid)?.identityPubKey ?? null;
       peerLoaded = true;
-      peerPubKey = null;
+      peerPubKey = fallbackKey;
       onError(formatFirestoreError(err, "Could not load peer encryption key."));
       if (msgsLoaded) {
         void runDecrypt();
@@ -2932,23 +3006,34 @@ export async function setDmMessageNote(
 export async function markConversationRead(
   myUid: string,
   conversationId: string,
-  readAtMs: number = Date.now()
+  readUpToMsgMs: number = Date.now(),
+  knownMyDeliveredAt: number = 0
 ): Promise<void> {
   if (!myUid || !conversationId) return;
-  const safeReadAtMs =
-    Number.isFinite(readAtMs) && readAtMs > 0 ? Math.floor(readAtMs) : Math.floor(Date.now());
-  // Cancel any queued delivery-only ack and write delivered + read + unread=0 in ONE call.
+  const safeMsgMs =
+    Number.isFinite(readUpToMsgMs) && readUpToMsgMs > 0
+      ? Math.floor(readUpToMsgMs)
+      : Math.floor(Date.now());
+  // Store the recipient's real wall-clock read time (floored at readUpToMsgMs for clock-skew safety).
+  const safeReadAtMs = Math.max(safeMsgMs, Math.floor(Date.now()));
+  // Cancel any queued delivery-only ack and preserve any earlier delivered timestamp.
   cancelPendingDeliveryAck(myUid, conversationId);
   const key = `${myUid}:${conversationId}`;
-  if ((lastDeliveredWritten.get(key) ?? 0) < safeReadAtMs) {
-    lastDeliveredWritten.set(key, safeReadAtMs);
-  }
-  await updateDoc(doc(db, "conversations", conversationId), {
+  const patch: Record<string, unknown> = {
     [`lastReadAt.${myUid}`]: safeReadAtMs,
-    [`lastDeliveredAt.${myUid}`]: safeReadAtMs,
     [`unreadCounts.${myUid}`]: 0,
     updatedAt: serverTimestamp(),
-  });
+  };
+  const alreadyDelivered =
+    knownMyDeliveredAt >= safeMsgMs ||
+    (lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs ||
+    (lastDeliveredWritten.get(key) ?? 0) >= safeMsgMs;
+  if (!alreadyDelivered) {
+    patch[`lastDeliveredAt.${myUid}`] = safeReadAtMs;
+    lastDeliveredMsgAt.set(key, safeMsgMs);
+    lastDeliveredWritten.set(key, safeReadAtMs);
+  }
+  await updateDoc(doc(db, "conversations", conversationId), patch);
 }
 
 const lastTypingWrite = new Map<string, number>();

@@ -1,19 +1,17 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Download,
   ExternalLink,
+  EyeOff,
   File,
   FileText,
   Film,
   RefreshCw,
   X,
 } from "lucide-react";
-import {
-  downloadEncryptedMedia,
-  formatFileSize,
-  isAudioAttachment,
-  type AttachmentMeta,
-} from "../services/chatSync";
+import { downloadEncryptedMedia, formatFileSize, isAudioAttachment, type AttachmentMeta } from "../services/chatSync";
+import { startAttachmentDownload } from "../services/downloadManager";
 import { downloadEncryptedDmMedia } from "../services/dmService";
 import { CodeBlockCard, RichMessageBody } from "./RichMessageBody";
 import { VoiceNotePlayer } from "./VoiceNotePlayer";
@@ -25,6 +23,72 @@ interface AttachmentPreviewProps {
   /** When set, fetches & decrypts from `conversations/{conversationId}/media` using ECDH shared key. */
   conversationId?: string;
   peerUid?: string;
+  /** True when rendered inside a multi-image grouped grid cell. */
+  grouped?: boolean;
+}
+
+export function MessageAttachments({
+  uid,
+  vaultKey,
+  attachments,
+  conversationId,
+  peerUid,
+}: {
+  uid: string;
+  vaultKey: CryptoKey;
+  attachments: AttachmentMeta[];
+  conversationId?: string;
+  peerUid?: string;
+}) {
+  const images = attachments.filter((a) => a.kind === "image");
+  const others = attachments.filter((a) => a.kind !== "image");
+  const groupCount = images.length;
+  const groupClass =
+    groupCount === 2
+      ? "att-img-group--2"
+      : groupCount === 3
+        ? "att-img-group--3"
+        : "att-img-group--grid";
+
+  return (
+    <div className="dash-att-grid">
+      {groupCount === 1 && (
+        <AttachmentPreview
+          key={images[0].id}
+          uid={uid}
+          vaultKey={vaultKey}
+          attachment={images[0]}
+          conversationId={conversationId}
+          peerUid={peerUid}
+        />
+      )}
+      {groupCount >= 2 && (
+        <div className={`att-img-group ${groupClass}`}>
+          {images.map((img) => (
+            <AttachmentPreview
+              key={img.id}
+              uid={uid}
+              vaultKey={vaultKey}
+              attachment={img}
+              conversationId={conversationId}
+              peerUid={peerUid}
+              grouped
+            />
+          ))}
+        </div>
+      )}
+      {others.map((att) => (
+        <AttachmentPreview
+          key={att.id}
+          uid={uid}
+          vaultKey={vaultKey}
+          attachment={att}
+          conversationId={conversationId}
+          peerUid={peerUid}
+        />
+      ))}
+    </div>
+  );
 }
 
 export function AttachmentPreview({
@@ -33,13 +97,20 @@ export function AttachmentPreview({
   attachment,
   conversationId,
   peerUid,
+  grouped = false,
 }: AttachmentPreviewProps) {
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [blobData, setBlobData] = useState<Blob | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [spoilerRevealed, setSpoilerRevealed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    setSpoilerRevealed(false);
+  }, [attachment.id, attachment.spoiler]);
 
   useEffect(() => {
     let active = true;
@@ -56,6 +127,7 @@ export function AttachmentPreview({
       .then(async (blob) => {
         if (!active) return;
         createdUrl = URL.createObjectURL(blob);
+        setBlobData(blob);
         setObjectUrl(createdUrl);
 
         if (attachment.kind === "code" || attachment.kind === "text") {
@@ -86,13 +158,13 @@ export function AttachmentPreview({
   }, [lightboxOpen]);
 
   const handleDownload = () => {
-    if (!objectUrl) return;
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = attachment.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    void startAttachmentDownload(attachment, {
+      uid,
+      vaultKey,
+      conversationId,
+      peerUid,
+      cachedBlob: blobData ?? undefined,
+    });
   };
 
   if (status === "loading") {
@@ -126,54 +198,116 @@ export function AttachmentPreview({
   }
 
   if (attachment.kind === "image" && objectUrl) {
-    return (
-      <>
+    const isSpoilerHidden = Boolean(attachment.spoiler && !spoilerRevealed);
+    const contextText = attachment.alt?.trim() || "";
+    const tileNode = (
+      <div className={`att-image-tile ${grouped ? "is-grouped" : ""}`}>
         <button
           type="button"
-          className="att-image-btn"
-          aria-label={`Preview ${attachment.name}`}
-          onClick={() => setLightboxOpen(true)}
+          className={`att-image-btn ${grouped ? "is-grouped" : ""}`}
+          aria-label={isSpoilerHidden ? `Reveal spoiler ${attachment.name}` : `Preview ${attachment.name}`}
+          onClick={() => {
+            if (isSpoilerHidden) {
+              setSpoilerRevealed(true);
+            } else {
+              setLightboxOpen(true);
+            }
+          }}
         >
-          <img src={objectUrl} alt={attachment.name} className="att-image" />
+          <img
+            src={objectUrl}
+            alt={contextText || attachment.name}
+            className={`att-image ${grouped ? "is-grouped" : ""} ${isSpoilerHidden ? "is-spoiler" : ""}`}
+          />
+          {isSpoilerHidden && (
+            <span className="nx-spoiler-pill" aria-hidden="true">
+              <EyeOff size={13} strokeWidth={2.1} className="nx-spoiler-pill-icon" />
+              <span>SPOILER</span>
+            </span>
+          )}
         </button>
 
-        {lightboxOpen && (
-          <div
-            className="att-lightbox"
-            role="dialog"
-            aria-modal="true"
-            aria-label={attachment.name}
-            onMouseDown={(e) => {
-              if (e.target === e.currentTarget) setLightboxOpen(false);
+        {grouped && !isSpoilerHidden && (
+          <button
+            type="button"
+            className="att-image-dl-btn"
+            title={`Download ${attachment.name}`}
+            aria-label={`Download ${attachment.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleDownload();
             }}
           >
-            <div className="att-lightbox-bar">
-              <span className="att-lightbox-title">
-                {attachment.name} · {formatFileSize(attachment.size)}
-              </span>
-              <div className="att-lightbox-actions">
-                <button
-                  type="button"
-                  className="att-lightbox-btn"
-                  onClick={handleDownload}
-                  aria-label="Download image"
-                >
-                  <Download size={14} strokeWidth={2} />
-                  <span>Download</span>
-                </button>
-                <button
-                  type="button"
-                  className="att-lightbox-btn"
-                  onClick={() => setLightboxOpen(false)}
-                  aria-label="Close preview"
-                >
-                  <X size={15} strokeWidth={2} />
-                </button>
-              </div>
+            <Download size={13} strokeWidth={2.1} />
+          </button>
+        )}
+      </div>
+    );
+
+    return (
+      <>
+        {grouped ? (
+          contextText && !isSpoilerHidden ? (
+            <div className="att-image-cell-wrap">
+              {tileNode}
+              <p className="att-image-context is-grouped">{contextText}</p>
             </div>
-            <img src={objectUrl} alt={attachment.name} className="att-lightbox-img nx-pfp-zoom-img" />
+          ) : (
+            tileNode
+          )
+        ) : (
+          <div className="att-image-wrap">
+            {tileNode}
+            {contextText && !isSpoilerHidden && (
+              <p className="att-image-context">{contextText}</p>
+            )}
           </div>
         )}
+
+        {lightboxOpen &&
+          createPortal(
+            <div
+              className="att-lightbox"
+              role="dialog"
+              aria-modal="true"
+              aria-label={attachment.name}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setLightboxOpen(false);
+              }}
+            >
+              <div className="att-lightbox-bar">
+                <span className="att-lightbox-title">
+                  {attachment.name} · {formatFileSize(attachment.size)}
+                </span>
+                <div className="att-lightbox-actions">
+                  <button
+                    type="button"
+                    className="att-lightbox-btn"
+                    onClick={handleDownload}
+                    aria-label="Download image"
+                  >
+                    <Download size={14} strokeWidth={2} />
+                    <span>Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="att-lightbox-btn"
+                    onClick={() => setLightboxOpen(false)}
+                    aria-label="Close preview"
+                  >
+                    <X size={15} strokeWidth={2} />
+                  </button>
+                </div>
+              </div>
+              <img
+                src={objectUrl}
+                alt={contextText || attachment.name}
+                className="att-lightbox-img nx-pfp-zoom-img"
+              />
+              {contextText && <p className="att-lightbox-caption">{contextText}</p>}
+            </div>,
+            document.body
+          )}
       </>
     );
   }

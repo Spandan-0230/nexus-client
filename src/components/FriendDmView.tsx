@@ -9,6 +9,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowLeft,
@@ -21,6 +22,8 @@ import {
   Clock,
   Copy,
   CornerUpLeft,
+  Download,
+  EyeOff,
   File as FileIcon,
   FileText,
   Film,
@@ -55,12 +58,14 @@ import {
   type AttachmentMeta,
   type ReplyRef,
 } from "../services/chatSync";
+import { isFirestoreAssertionError } from "../lib/firebase";
 import {
   acceptRequest,
   blockUser,
   declineRequest,
   deleteDmMessage,
   editDmMessage,
+  formatLastSeen,
   healStaleConversationPreview,
   markConversationRead,
   MAX_DM_TEXT_LENGTH,
@@ -74,11 +79,14 @@ import {
   type ConversationSummary,
   type DmMessage,
 } from "../services/dmService";
+import { startBatchDownload } from "../services/downloadManager";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
   setActiveConversationId,
 } from "../services/notificationService";
-import { AttachmentPreview } from "./AttachmentPreview";
+import { MessageAttachments } from "./AttachmentPreview";
+import { AttachMenuButton } from "./AttachMenuButton";
+import { ImageUploadModal, type ImageUploadDraftItem } from "./ImageUploadModal";
 import { Avatar } from "./Avatar";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
@@ -173,7 +181,7 @@ function formatRemainingEditTime(remainingMs: number): string {
   return `${totalSecs}s left`;
 }
 
-const RECEIPTS_STORAGE_PREFIX = "nexus_receipts_v1:";
+const RECEIPTS_STORAGE_PREFIX = "nexus_receipts_v2:";
 const MAX_STORED_RECEIPTS = 400;
 
 interface StoredReceiptTimes {
@@ -224,21 +232,14 @@ function formatReceiptTime(ms: number): string {
   });
 }
 
-function formatLastSeen(lastSeenAt: number | null): string {
-  if (!lastSeenAt) return "Offline";
-  const diffMin = Math.floor((Date.now() - lastSeenAt) / 60_000);
-  if (diffMin < 1) return "Last seen just now";
-  if (diffMin < 60) return `Last seen ${diffMin}m ago`;
-  const diffHrs = Math.floor(diffMin / 60);
-  if (diffHrs < 24) return `Last seen ${diffHrs}h ago`;
-  return `Last seen ${new Date(lastSeenAt).toLocaleDateString()}`;
-}
-
 interface PendingFile {
   id: string;
   file: File;
   kind: AttachmentMeta["kind"];
   previewUrl?: string;
+  spoiler?: boolean;
+  alt?: string;
+  reviewed?: boolean;
 }
 
 function buildReplySnippet(msg: DmMessage): string {
@@ -279,7 +280,7 @@ export function FriendDmView({
   const [peerTyping, setPeerTyping] = useState<boolean>(conversation.peerTyping);
   const [peerLastReadAt, setPeerLastReadAt] = useState<number>(conversation.peerLastReadAt);
   const [peerLastDeliveredAt, setPeerLastDeliveredAt] = useState<number>(
-    Math.max(conversation.peerLastDeliveredAt, conversation.peerLastReadAt)
+    conversation.peerLastDeliveredAt
   );
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -287,6 +288,11 @@ export function FriendDmView({
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
+  const [imageModal, setImageModal] = useState<{
+    mode: "confirm" | "edit";
+    items: ImageUploadDraftItem[];
+    initialIndex: number;
+  } | null>(null);
   const [uploadState, setUploadState] = useState<{ label: string; pct: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -315,11 +321,9 @@ export function FriendDmView({
   const [receiptTimes, setReceiptTimes] = useState<Record<string, StoredReceiptTimes>>(() =>
     loadReceiptTimes(myUid, conversation.id)
   );
-  const receiptBaselineReadyRef = useRef(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const pendingFilesRef = useRef<PendingFile[]>([]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -337,12 +341,14 @@ export function FriendDmView({
   const conversationMetaRef = useRef({
     unreadCount: conversation.unreadCount,
     myLastReadAt: conversation.myLastReadAt,
+    myLastDeliveredAt: conversation.myLastDeliveredAt,
     lastMessageAt: conversation.lastMessageAt,
     lastMessageId: conversation.lastMessageId,
   });
   conversationMetaRef.current = {
     unreadCount: conversation.unreadCount,
     myLastReadAt: conversation.myLastReadAt,
+    myLastDeliveredAt: conversation.myLastDeliveredAt,
     lastMessageAt: conversation.lastMessageAt,
     lastMessageId: conversation.lastMessageId,
   };
@@ -369,7 +375,9 @@ export function FriendDmView({
   useEffect(() => {
     lastMarkedKeyRef.current = null;
     lastMarkedAtRef.current = 0;
-    receiptBaselineReadyRef.current = false;
+    setPeerHasKey(conversation.peerHasKey);
+    setPeerLastReadAt(conversation.peerLastReadAt);
+    setPeerLastDeliveredAt(conversation.peerLastDeliveredAt);
     setReceiptTimes(loadReceiptTimes(myUid, conversation.id));
     setActiveConversationId(conversation.id);
     const tryMarkVisibleRead = () => {
@@ -379,10 +387,18 @@ export function FriendDmView({
       const meta = conversationMetaRef.current;
       if (meta.unreadCount > 0 || meta.lastMessageAt > meta.myLastReadAt) {
         const readAt = meta.lastMessageAt > 0 ? meta.lastMessageAt : undefined;
-        if (readAt && readAt > lastMarkedAtRef.current) {
+        if (readAt && readAt <= lastMarkedAtRef.current) {
+          return;
+        }
+        if (readAt) {
           lastMarkedAtRef.current = readAt;
         }
-        void markConversationRead(myUid, conversation.id, readAt).catch((err) => {
+        void markConversationRead(
+          myUid,
+          conversation.id,
+          readAt,
+          meta.myLastDeliveredAt
+        ).catch((err) => {
           console.warn("[NexusDM] Could not mark conversation read on open/focus:", err);
         });
       }
@@ -401,13 +417,14 @@ export function FriendDmView({
   const initialPeerPubKeyRef = useRef(conversation.peerProfile?.identityPubKey ?? null);
   initialPeerPubKeyRef.current = conversation.peerProfile?.identityPubKey ?? null;
 
-  // Keep peer tick cursors synced promptly even when summary updates arrive first.
+  // Keep peer tick cursors & key presence synced promptly even when summary updates arrive first.
   useEffect(() => {
     setPeerLastReadAt((prev) => Math.max(prev, conversation.peerLastReadAt));
-    setPeerLastDeliveredAt((prev) =>
-      Math.max(prev, conversation.peerLastDeliveredAt, conversation.peerLastReadAt)
-    );
-  }, [conversation.peerLastReadAt, conversation.peerLastDeliveredAt]);
+    setPeerLastDeliveredAt((prev) => Math.max(prev, conversation.peerLastDeliveredAt));
+    if (conversation.peerHasKey) {
+      setPeerHasKey(true);
+    }
+  }, [conversation.peerLastReadAt, conversation.peerLastDeliveredAt, conversation.peerHasKey]);
 
   // Live E2EE message subscription
   useEffect(() => {
@@ -424,8 +441,8 @@ export function FriendDmView({
         setMessages(msgs);
         setPeerHasKey(meta.peerHasKey);
         setPeerTyping(meta.peerTyping);
-        setPeerLastReadAt(meta.peerLastReadAt);
-        setPeerLastDeliveredAt(Math.max(meta.peerLastDeliveredAt, meta.peerLastReadAt));
+        setPeerLastReadAt((prev) => Math.max(prev, meta.peerLastReadAt));
+        setPeerLastDeliveredAt((prev) => Math.max(prev, meta.peerLastDeliveredAt));
         setDecryptFailures(meta.decryptFailures);
         if (meta.peerHasKey && meta.safetyFingerprint) {
           setStreamError(null);
@@ -472,7 +489,12 @@ export function FriendDmView({
             if (needsMark) {
               lastMarkedKeyRef.current = markKey;
               lastMarkedAtRef.current = Math.max(lastMarkedAtRef.current, last.createdAtMs);
-              void markConversationRead(myUid, conversation.id, last.createdAtMs).catch((err) => {
+              void markConversationRead(
+                myUid,
+                conversation.id,
+                last.createdAtMs,
+                convMeta.myLastDeliveredAt
+              ).catch((err) => {
                 console.warn("[NexusDM] Could not mark incoming message read:", err);
               });
             }
@@ -498,15 +520,9 @@ export function FriendDmView({
     return Array.from(map.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
   }, [messages, optimisticMsgs]);
 
-  // Record real wall-clock delivered/read timestamps whenever outgoing messages transition live.
+  // Persist the recipient's true server-synced delivered/read timestamps (never sender Date.now()).
   useEffect(() => {
     if (loading) return;
-    if (!receiptBaselineReadyRef.current) {
-      receiptBaselineReadyRef.current = true;
-      // Seed only newly observed state markers after initial load; avoid fabricating old timestamps.
-      return;
-    }
-    const now = Date.now();
     let changed = false;
     setReceiptTimes((prev) => {
       let next = prev;
@@ -514,11 +530,12 @@ export function FriendDmView({
         if (msg.authorUid !== myUid) continue;
         if ((msg.deliveryStatus ?? "synced") !== "synced") continue;
         const read = peerLastReadAt >= msg.createdAtMs;
-        const delivered = read || peerLastDeliveredAt >= msg.createdAtMs;
+        const delivered = peerLastDeliveredAt >= msg.createdAtMs;
         if (!delivered && !read) continue;
         const cur = next[msg.id];
-        const needD = delivered && !cur?.d;
-        const needR = read && !cur?.r;
+        const dTs = delivered ? peerLastDeliveredAt : read ? peerLastReadAt : 0;
+        const needD = dTs > 0 && !cur?.d;
+        const needR = read && peerLastReadAt > 0 && !cur?.r;
         if (!needD && !needR) continue;
         if (!changed) {
           next = { ...prev };
@@ -526,8 +543,8 @@ export function FriendDmView({
         }
         next[msg.id] = {
           ...(cur ?? {}),
-          ...(needD ? { d: now } : {}),
-          ...(needR ? { r: now } : {}),
+          ...(needD ? { d: dTs } : {}),
+          ...(needR ? { r: peerLastReadAt } : {}),
         };
       }
       if (changed) {
@@ -677,6 +694,9 @@ export function FriendDmView({
         file,
         kind,
         previewUrl: kind === "image" ? URL.createObjectURL(file) : undefined,
+        spoiler: false,
+        alt: "",
+        reviewed: kind !== "image",
       });
     }
 
@@ -690,6 +710,25 @@ export function FriendDmView({
         return kept;
       });
     }
+  };
+
+  const openImageModal = (mode: "confirm" | "edit", clickedId?: string) => {
+    const imgPending = pendingFiles.filter((p) => p.kind === "image" && p.previewUrl);
+    if (imgPending.length === 0) return;
+    const idx = clickedId
+      ? Math.max(0, imgPending.findIndex((p) => p.id === clickedId))
+      : 0;
+    setImageModal({
+      mode,
+      initialIndex: idx,
+      items: imgPending.map((p) => ({
+        id: p.id,
+        file: p.file,
+        previewUrl: p.previewUrl!,
+        spoiler: Boolean(p.spoiler),
+        alt: p.alt || "",
+      })),
+    });
   };
 
   const removePendingFile = (id: string) => {
@@ -831,21 +870,27 @@ export function FriendDmView({
     }
   };
 
-  const uploadAndSendFiles = async (files: File[], text: string, replyTo: ReplyRef | null) => {
+  const uploadAndSendFiles = async (
+    items: Array<{ file: File; spoiler?: boolean; alt?: string }>,
+    text: string,
+    replyTo: ReplyRef | null
+  ) => {
     setSendingCount((c) => c + 1);
     setComposerError(null);
     const uploaded: AttachmentMeta[] = [];
     try {
-      for (let i = 0; i < files.length; i += 1) {
-        const f = files[i];
-        setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${files.length})`, pct: 0 });
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const f = item.file;
+        setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${items.length})`, pct: 0 });
         const meta = await uploadEncryptedDmMedia(
           myUid,
           vaultKey,
           conversation.id,
           conversation.peerUid,
           f,
-          (pct) => setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${files.length})`, pct })
+          (pct) => setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${items.length})`, pct }),
+          { spoiler: item.spoiler, alt: item.alt }
         );
         uploaded.push(meta);
       }
@@ -853,18 +898,26 @@ export function FriendDmView({
       await dispatchSend(text, replyTo ?? undefined, undefined, undefined, uploaded);
     } catch (err) {
       setUploadState(null);
-      setComposerError(err instanceof Error ? err.message : "Could not encrypt and upload file.");
+      setComposerError(
+        isFirestoreAssertionError(err)
+          ? "Secure sync connection was interrupted. Tap Reconnect to retry."
+          : err instanceof Error
+            ? err.message
+            : "Could not encrypt and upload file."
+      );
     } finally {
       setSendingCount((c) => Math.max(0, c - 1));
     }
   };
 
-  const triggerSubmit = () => {
-    if (!canSend || uploadState) return;
-    if (!draft.trim() && pendingFiles.length === 0) return;
+  const commitPendingSend = (list: PendingFile[]) => {
     const textToSend = draft;
     const replyToSend = replyTarget;
-    const filesToSend = pendingFiles.map((p) => p.file);
+    const itemsToSend = list.map((p) => ({
+      file: p.file,
+      spoiler: p.spoiler,
+      alt: p.alt,
+    }));
     setDraft("");
     setReplyTarget(null);
     setEmojiOpen(false);
@@ -873,12 +926,12 @@ export function FriendDmView({
       setSearchQuery("");
       setSearchOpen(false);
     }
-    if (filesToSend.length > 0) {
-      for (const pf of pendingFiles) {
+    if (itemsToSend.length > 0) {
+      for (const pf of list) {
         if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
       }
       setPendingFiles([]);
-      void uploadAndSendFiles(filesToSend, textToSend, replyToSend);
+      void uploadAndSendFiles(itemsToSend, textToSend, replyToSend);
     } else {
       void dispatchSend(textToSend, replyToSend ?? undefined, undefined, {
         text: textToSend,
@@ -887,12 +940,25 @@ export function FriendDmView({
     }
   };
 
+  const triggerSubmit = () => {
+    if (!canSend || uploadState) return;
+    if (!draft.trim() && pendingFiles.length === 0) return;
+    // Ask spoiler / context / rename right before sending any unreviewed attached image(s).
+    const hasUnreviewedImages = pendingFiles.some((p) => p.kind === "image" && !p.reviewed);
+    if (hasUnreviewedImages) {
+      setEmojiOpen(false);
+      openImageModal("confirm");
+      return;
+    }
+    commitPendingSend(pendingFiles);
+  };
+
   const handleSendVoiceNote = (file: File) => {
     setIsRecording(false);
     if (!canSend) return;
     const replyToSend = replyTarget;
     setReplyTarget(null);
-    void uploadAndSendFiles([file], "", replyToSend);
+    void uploadAndSendFiles([{ file }], "", replyToSend);
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -1122,6 +1188,30 @@ export function FriendDmView({
           )}
           <span>{msg.pinned ? "Unpin" : "Pin"}</span>
         </button>
+
+        {msg.attachments && msg.attachments.length > 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemCls}
+            onClick={() => {
+              void startBatchDownload(msg.attachments!, {
+                uid: myUid,
+                vaultKey,
+                conversationId: conversation.id,
+                peerUid: conversation.peerUid,
+              });
+              setMenuState(null);
+            }}
+          >
+            <Download size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            <span>
+              {msg.attachments.length > 1
+                ? `Download all (${msg.attachments.length})`
+                : "Download"}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1635,14 +1725,23 @@ export function FriendDmView({
                               )}
                               {isMine && (() => {
                                 const rec = receiptTimes[msg.id];
+                                const deliveredTs =
+                                  rec?.d ??
+                                  (peerLastDeliveredAt >= msg.createdAtMs
+                                    ? peerLastDeliveredAt
+                                    : isRead
+                                      ? peerLastReadAt
+                                      : 0);
+                                const readTs =
+                                  rec?.r ?? (isRead ? peerLastReadAt : 0);
                                 const deliveredLabel = isRead || isDelivered
-                                  ? rec?.d
-                                    ? formatReceiptTime(rec.d)
+                                  ? deliveredTs > 0
+                                    ? formatReceiptTime(deliveredTs)
                                     : "Delivered"
                                   : "Pending";
                                 const readLabel = isRead
-                                  ? rec?.r
-                                    ? formatReceiptTime(rec.r)
+                                  ? readTs > 0
+                                    ? formatReceiptTime(readTs)
                                     : "Read"
                                   : "Pending";
                                 return (
@@ -1699,18 +1798,13 @@ export function FriendDmView({
                             </div>
 
                             {msg.attachments && msg.attachments.length > 0 && (
-                              <div className="dash-att-grid">
-                                {msg.attachments.map((att) => (
-                                  <AttachmentPreview
-                                    key={att.id}
-                                    uid={myUid}
-                                    vaultKey={vaultKey}
-                                    attachment={att}
-                                    conversationId={conversation.id}
-                                    peerUid={conversation.peerUid}
-                                  />
-                                ))}
-                              </div>
+                              <MessageAttachments
+                                uid={myUid}
+                                vaultKey={vaultKey}
+                                attachments={msg.attachments}
+                                conversationId={conversation.id}
+                                peerUid={conversation.peerUid}
+                              />
                             )}
                           </>
                         )}
@@ -1824,6 +1918,32 @@ export function FriendDmView({
                               onClick={() => startEditing(msg)}
                             >
                               <Pencil size={13} strokeWidth={1.9} />
+                            </button>
+                          )}
+                          {msg.attachments && msg.attachments.length > 0 && (
+                            <button
+                              type="button"
+                              className="dash-kb-btn"
+                              title={
+                                msg.attachments.length > 1
+                                  ? `Download all (${msg.attachments.length})`
+                                  : `Download ${msg.attachments[0].name}`
+                              }
+                              aria-label={
+                                msg.attachments.length > 1
+                                  ? `Download all ${msg.attachments.length} attachments`
+                                  : `Download ${msg.attachments[0].name}`
+                              }
+                              onClick={() =>
+                                void startBatchDownload(msg.attachments!, {
+                                  uid: myUid,
+                                  vaultKey,
+                                  conversationId: conversation.id,
+                                  peerUid: conversation.peerUid,
+                                })
+                              }
+                            >
+                              <Download size={13} strokeWidth={1.9} />
                             </button>
                           )}
                           <button
@@ -1962,13 +2082,30 @@ export function FriendDmView({
           <div className="dash-pending-files">
             {pendingFiles.map((pf) =>
               pf.previewUrl ? (
-                <div key={pf.id} className="dash-pending-img-tile" title={pf.file.name}>
-                  <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-img-preview" />
+                <div
+                  key={pf.id}
+                  className="dash-pending-img-tile"
+                  title={`${pf.file.name} — Click to edit`}
+                  onClick={() => openImageModal("edit", pf.id)}
+                >
+                  <img
+                    src={pf.previewUrl}
+                    alt={pf.file.name}
+                    className={`dash-pending-img-preview ${pf.spoiler ? "is-blurred" : ""}`}
+                  />
+                  {pf.spoiler && (
+                    <span className="dash-pending-img-spoiler" aria-label="Spoiler">
+                      <EyeOff size={13} strokeWidth={2.2} />
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="dash-pending-img-x"
                     aria-label={`Remove ${pf.file.name}`}
-                    onClick={() => removePendingFile(pf.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removePendingFile(pf.id);
+                    }}
                   >
                     <X size={11} strokeWidth={2.4} />
                   </button>
@@ -2038,26 +2175,11 @@ export function FriendDmView({
             />
           ) : (
             <form className="dash-dm-composer nx-capsule-composer" onSubmit={handleSubmit}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => {
-                  if (e.target.files) addFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="nx-composer-icon-btn"
+              <AttachMenuButton
                 disabled={!canSend || Boolean(uploadState)}
-                aria-label="Attach files"
-                title="Attach files"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Plus size={17} strokeWidth={1.9} />
-              </button>
+                onAddFiles={addFiles}
+                onError={(msg) => setComposerError(msg)}
+              />
 
               <textarea
                 ref={composerRef}
@@ -2157,6 +2279,29 @@ export function FriendDmView({
             {renderMenuItems(menuState.msg, false)}
           </div>
         ))}
+
+      {imageModal && (
+        <ImageUploadModal
+          items={imageModal.items}
+          initialIndex={imageModal.initialIndex}
+          mode={imageModal.mode}
+          onCancel={() => setImageModal(null)}
+          onSave={(updated) => {
+            const modal = imageModal;
+            setImageModal(null);
+            const map = new Map(updated.map((u) => [u.id, u]));
+            const nextPending = pendingFiles.map((pf) => {
+              const u = map.get(pf.id);
+              if (!u) return pf;
+              return { ...pf, file: u.file, spoiler: u.spoiler, alt: u.alt, reviewed: true };
+            });
+            setPendingFiles(nextPending);
+            if (modal.mode === "confirm") {
+              commitPendingSend(nextPending);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2599,32 +2744,34 @@ export function FriendDmInfoPanel({
         </div>
       )}
 
-      {avatarPreviewOpen && peerAvatarUrl && (
-        <div
-          className="att-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`@${peerUsername} profile picture`}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
-          }}
-        >
-          <div className="att-lightbox-bar">
-            <span className="att-lightbox-title">{peerLabel} · @{peerUsername}</span>
-            <div className="att-lightbox-actions">
-              <button
-                type="button"
-                className="att-lightbox-btn"
-                aria-label="Close preview"
-                onClick={() => setAvatarPreviewOpen(false)}
-              >
-                <X size={15} strokeWidth={2} />
-              </button>
+      {avatarPreviewOpen && peerAvatarUrl &&
+        createPortal(
+          <div
+            className="att-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`@${peerUsername} profile picture`}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
+            }}
+          >
+            <div className="att-lightbox-bar">
+              <span className="att-lightbox-title">{peerLabel} · @{peerUsername}</span>
+              <div className="att-lightbox-actions">
+                <button
+                  type="button"
+                  className="att-lightbox-btn"
+                  aria-label="Close preview"
+                  onClick={() => setAvatarPreviewOpen(false)}
+                >
+                  <X size={15} strokeWidth={2} />
+                </button>
+              </div>
             </div>
-          </div>
-          <img src={peerAvatarUrl} alt={`@${peerUsername}`} className="att-lightbox-img nx-pfp-zoom-img" />
-        </div>
-      )}
+            <img src={peerAvatarUrl} alt={`@${peerUsername}`} className="att-lightbox-img nx-pfp-zoom-img" />
+          </div>,
+          document.body
+        )}
     </aside>
   );
 }

@@ -23,15 +23,17 @@ const isAndroidWebView =
   ("NexusAndroidAuth" in window || /Android/i.test(navigator.userAgent || ""));
 
 function createFirestore(): Firestore {
-  // Default in-memory Firestore cache avoids @firebase/firestore@4.20.0 persistentLocalCache
+  // Default in-memory Firestore cache avoids @firebase/firestore persistentLocalCache
   // `fromDbTimestamp` crashes ("reading 'seconds'") on WebView2/Android while keeping instant
   // frame-1 boot via `nexus_cached_profile_v1` and our own E2EE IndexedDB keystore.
-  // Use bidirectional WebChannel streaming on Android WebView (auto-detect long-polling only
-  // if a restrictive network blocks streaming) instead of forcing slow 20s HTTP long-polling.
+  // Android WebView OEM background freezers (e.g. moto_freezer) can trigger watch-stream
+  // internal assertions (`ca9` -> cascading `b815`) over WebChannel streaming, so force
+  // HTTP long-polling on Android WebView for rock-solid sync stability.
   if (isAndroidWebView) {
     try {
       return initializeFirestore(firebaseApp, {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
       });
     } catch {
       // Vite HMR or duplicate module evaluation: reuse already-initialized instance.
@@ -39,6 +41,11 @@ function createFirestore(): Firestore {
     }
   }
   return getFirestore(firebaseApp);
+}
+
+export function isFirestoreAssertionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /INTERNAL ASSERTION FAILED|ID:\s*(ca9|b815)|0xda08/i.test(msg);
 }
 
 export const db = createFirestore();

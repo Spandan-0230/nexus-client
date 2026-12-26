@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowUp,
@@ -15,6 +16,7 @@ import {
   Clock,
   Copy,
   CornerUpLeft,
+  Download,
   Eye,
   EyeOff,
   File as FileIcon,
@@ -33,7 +35,6 @@ import {
   Pencil,
   Pin,
   PinOff,
-  Plus,
   RefreshCw,
   Reply,
   RotateCcw,
@@ -54,8 +55,11 @@ import {
   type SelfMessage,
   type VaultStatus,
 } from "../services/chatSync";
+import { startBatchDownload } from "../services/downloadManager";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
-import { AttachmentPreview } from "./AttachmentPreview";
+import { MessageAttachments } from "./AttachmentPreview";
+import { AttachMenuButton } from "./AttachMenuButton";
+import { ImageUploadModal, type ImageUploadDraftItem } from "./ImageUploadModal";
 import { Avatar } from "./Avatar";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
@@ -70,6 +74,9 @@ interface PendingFile {
   file: File;
   kind: "image" | "video" | "audio" | "code" | "text" | "pdf" | "file";
   previewUrl?: string;
+  spoiler?: boolean;
+  alt?: string;
+  reviewed?: boolean;
 }
 
 interface SelfDmViewProps {
@@ -96,7 +103,8 @@ interface SelfDmViewProps {
     text: string,
     files: File[],
     replyTo: ReplyRef | undefined,
-    onProgress: (label: string, pct: number) => void
+    onProgress: (label: string, pct: number) => void,
+    fileExtras?: Array<{ spoiler?: boolean; alt?: string }>
   ) => Promise<void>;
   onRetryMessage?: (msg: SelfMessage) => Promise<void>;
   onEditMessage: (id: string, text: string) => Promise<void>;
@@ -239,6 +247,11 @@ export function SelfDmView({
 }: SelfDmViewProps) {
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
+  const [imageModal, setImageModal] = useState<{
+    mode: "confirm" | "edit";
+    items: ImageUploadDraftItem[];
+    initialIndex: number;
+  } | null>(null);
   const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null);
   const [uploadState, setUploadState] = useState<{ label: string; pct: number } | null>(null);
   const [sending, setSending] = useState(false);
@@ -279,7 +292,6 @@ export function SelfDmView({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
@@ -422,6 +434,9 @@ export function SelfDmView({
         file,
         kind,
         previewUrl: kind === "image" ? URL.createObjectURL(file) : undefined,
+        spoiler: false,
+        alt: "",
+        reviewed: kind !== "image",
       });
     }
 
@@ -435,6 +450,25 @@ export function SelfDmView({
         return kept;
       });
     }
+  };
+
+  const openImageModal = (mode: "confirm" | "edit", clickedId?: string) => {
+    const imgPending = pendingFiles.filter((p) => p.kind === "image" && p.previewUrl);
+    if (imgPending.length === 0) return;
+    const idx = clickedId
+      ? Math.max(0, imgPending.findIndex((p) => p.id === clickedId))
+      : 0;
+    setImageModal({
+      mode,
+      initialIndex: idx,
+      items: imgPending.map((p) => ({
+        id: p.id,
+        file: p.file,
+        previewUrl: p.previewUrl!,
+        spoiler: Boolean(p.spoiler),
+        alt: p.alt || "",
+      })),
+    });
   };
 
   const removePendingFile = (id: string) => {
@@ -492,11 +526,11 @@ export function SelfDmView({
     }
   };
 
-  const submitDraft = async () => {
+  const commitSend = async (list: PendingFile[]) => {
     if (vaultStatus !== "unlocked") return;
     const trimmed = draft.trim();
-    if (!trimmed && pendingFiles.length === 0) return;
-    const filesToSend = pendingFiles.map((p) => p.file);
+    if (!trimmed && list.length === 0) return;
+    const filesToSend = list.map((p) => p.file);
     const wasTextOnly = filesToSend.length === 0;
     if (sending && !wasTextOnly) return;
 
@@ -512,10 +546,17 @@ export function SelfDmView({
       setReplyTarget(null);
     }
 
+    const fileExtras = list.map((p) => ({ spoiler: p.spoiler, alt: p.alt }));
     try {
-      const sendPromise = onSendMessage(trimmed, filesToSend, replyToSend, (label, pct) => {
-        setUploadState({ label, pct });
-      });
+      const sendPromise = onSendMessage(
+        trimmed,
+        filesToSend,
+        replyToSend,
+        (label, pct) => {
+          setUploadState({ label, pct });
+        },
+        fileExtras
+      );
       if (wasTextOnly) {
         let timerId: number | null = null;
         const outcome = await Promise.race([
@@ -557,7 +598,7 @@ export function SelfDmView({
         await sendPromise;
         setDraft("");
         setReplyTarget(null);
-        for (const pf of pendingFiles) {
+        for (const pf of list) {
           if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
         }
         setPendingFiles([]);
@@ -572,6 +613,19 @@ export function SelfDmView({
       setSending(false);
       setUploadState(null);
     }
+  };
+
+  const submitDraft = async () => {
+    if (vaultStatus !== "unlocked") return;
+    if (!draft.trim() && pendingFiles.length === 0) return;
+    // Ask spoiler / context / rename right before sending any unreviewed attached image(s).
+    const hasUnreviewedImages = pendingFiles.some((p) => p.kind === "image" && !p.reviewed);
+    if (hasUnreviewedImages) {
+      setEmojiOpen(false);
+      openImageModal("confirm");
+      return;
+    }
+    await commitSend(pendingFiles);
   };
 
   const handleComposerSubmit = (e: FormEvent) => {
@@ -876,6 +930,24 @@ export function SelfDmView({
           )}
           <span>{msg.pinned ? "Unpin" : "Pin"}</span>
         </button>
+        {vaultKey && msg.attachments && msg.attachments.length > 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemCls}
+            onClick={() => {
+              void startBatchDownload(msg.attachments!, { uid, vaultKey });
+              setMenuState(null);
+            }}
+          >
+            <Download size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            <span>
+              {msg.attachments.length > 1
+                ? `Download all (${msg.attachments.length})`
+                : "Download"}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"
@@ -1543,16 +1615,11 @@ export function SelfDmView({
 
                             {/* Encrypted Media / File Attachments */}
                             {vaultKey && msg.attachments && msg.attachments.length > 0 && (
-                              <div className="dash-att-grid">
-                                {msg.attachments.map((att) => (
-                                  <AttachmentPreview
-                                    key={att.id}
-                                    uid={uid}
-                                    vaultKey={vaultKey}
-                                    attachment={att}
-                                  />
-                                ))}
-                              </div>
+                              <MessageAttachments
+                                uid={uid}
+                                vaultKey={vaultKey}
+                                attachments={msg.attachments}
+                              />
                             )}
 
                             {/* Custom Per-Message Note */}
@@ -1659,6 +1726,27 @@ export function SelfDmView({
                               >
                                 <Pencil size={13} strokeWidth={1.9} />
                               </button>
+                              {vaultKey && msg.attachments && msg.attachments.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="dash-kb-btn"
+                                  title={
+                                    msg.attachments.length > 1
+                                      ? `Download all (${msg.attachments.length})`
+                                      : `Download ${msg.attachments[0].name}`
+                                  }
+                                  aria-label={
+                                    msg.attachments.length > 1
+                                      ? `Download all ${msg.attachments.length} attachments`
+                                      : `Download ${msg.attachments[0].name}`
+                                  }
+                                  onClick={() =>
+                                    void startBatchDownload(msg.attachments!, { uid, vaultKey })
+                                  }
+                                >
+                                  <Download size={13} strokeWidth={1.9} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className={`dash-kb-btn ${msg.note ? "is-active" : ""}`}
@@ -1769,13 +1857,30 @@ export function SelfDmView({
               <div className="dash-pending-files">
                 {pendingFiles.map((pf) =>
                   pf.previewUrl ? (
-                    <div key={pf.id} className="dash-pending-img-tile" title={pf.file.name}>
-                      <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-img-preview" />
+                    <div
+                      key={pf.id}
+                      className="dash-pending-img-tile"
+                      title={`${pf.file.name} — Click to edit`}
+                      onClick={() => openImageModal("edit", pf.id)}
+                    >
+                      <img
+                        src={pf.previewUrl}
+                        alt={pf.file.name}
+                        className={`dash-pending-img-preview ${pf.spoiler ? "is-blurred" : ""}`}
+                      />
+                      {pf.spoiler && (
+                        <span className="dash-pending-img-spoiler" aria-label="Spoiler">
+                          <EyeOff size={13} strokeWidth={2.2} />
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="dash-pending-img-x"
                         aria-label={`Remove ${pf.file.name}`}
-                        onClick={() => removePendingFile(pf.id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removePendingFile(pf.id);
+                        }}
                       >
                         <X size={11} strokeWidth={2.4} />
                       </button>
@@ -1845,26 +1950,11 @@ export function SelfDmView({
                 />
               ) : (
                 <form className="dash-dm-composer nx-capsule-composer" onSubmit={handleComposerSubmit}>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    hidden
-                    onChange={(e) => {
-                      if (e.target.files) addFiles(e.target.files);
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="nx-composer-icon-btn"
-                    aria-label="Attach files"
-                    title="Attach files"
+                  <AttachMenuButton
                     disabled={sending}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <Plus size={17} strokeWidth={1.9} />
-                  </button>
+                    onAddFiles={addFiles}
+                    onError={(msg) => setComposerError(msg)}
+                  />
                   <textarea
                     ref={composerRef}
                     rows={1}
@@ -1960,6 +2050,29 @@ export function SelfDmView({
             {renderMenuItems(menuState.msg, false)}
           </div>
         ))}
+
+      {imageModal && (
+        <ImageUploadModal
+          items={imageModal.items}
+          initialIndex={imageModal.initialIndex}
+          mode={imageModal.mode}
+          onCancel={() => setImageModal(null)}
+          onSave={(updated) => {
+            const modal = imageModal;
+            setImageModal(null);
+            const map = new Map(updated.map((u) => [u.id, u]));
+            const nextPending = pendingFiles.map((pf) => {
+              const u = map.get(pf.id);
+              if (!u) return pf;
+              return { ...pf, file: u.file, spoiler: u.spoiler, alt: u.alt, reviewed: true };
+            });
+            setPendingFiles(nextPending);
+            if (modal.mode === "confirm") {
+              void commitSend(nextPending);
+            }
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2256,45 +2369,47 @@ export function SelfDmInfoPanel({
         <span>Trusted device · Save key to restore.</span>
       </div>
 
-      {avatarPreviewOpen && avatarDataUrl && (
-        <div
-          className="att-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`${displayName} profile picture`}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
-          }}
-        >
-          <div className="att-lightbox-bar">
-            <span className="att-lightbox-title">{displayName}</span>
-            <div className="att-lightbox-actions">
-              {onEditAvatar && (
+      {avatarPreviewOpen && avatarDataUrl &&
+        createPortal(
+          <div
+            className="att-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${displayName} profile picture`}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setAvatarPreviewOpen(false);
+            }}
+          >
+            <div className="att-lightbox-bar">
+              <span className="att-lightbox-title">{displayName}</span>
+              <div className="att-lightbox-actions">
+                {onEditAvatar && (
+                  <button
+                    type="button"
+                    className="att-lightbox-btn"
+                    onClick={() => {
+                      setAvatarPreviewOpen(false);
+                      onEditAvatar();
+                    }}
+                  >
+                    <Pencil size={13} strokeWidth={2} />
+                    <span>Change photo</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="att-lightbox-btn"
-                  onClick={() => {
-                    setAvatarPreviewOpen(false);
-                    onEditAvatar();
-                  }}
+                  aria-label="Close preview"
+                  onClick={() => setAvatarPreviewOpen(false)}
                 >
-                  <Pencil size={13} strokeWidth={2} />
-                  <span>Change photo</span>
+                  <X size={15} strokeWidth={2} />
                 </button>
-              )}
-              <button
-                type="button"
-                className="att-lightbox-btn"
-                aria-label="Close preview"
-                onClick={() => setAvatarPreviewOpen(false)}
-              >
-                <X size={15} strokeWidth={2} />
-              </button>
+              </div>
             </div>
-          </div>
-          <img src={avatarDataUrl} alt={displayName} className="att-lightbox-img nx-pfp-zoom-img" />
-        </div>
-      )}
+            <img src={avatarDataUrl} alt={displayName} className="att-lightbox-img nx-pfp-zoom-img" />
+          </div>,
+          document.body
+        )}
     </aside>
   );
 }

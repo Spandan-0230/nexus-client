@@ -1,0 +1,464 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { emitUiHint } from "../components/NotificationToast";
+import { downloadEncryptedMedia, formatFileSize, type AttachmentMeta } from "./chatSync";
+import { isAndroidClient } from "./deviceSessionService";
+import { downloadEncryptedDmMedia } from "./dmService";
+
+export type DownloadStatus = "downloading" | "completed" | "failed";
+
+export interface DownloadItem {
+  id: string;
+  name: string;
+  size: number;
+  bytesDone: number;
+  progressPct: number;
+  speedBps: number;
+  etaSecs: number | null;
+  status: DownloadStatus;
+  path: string | null;
+  uri?: string | null;
+  mimeType?: string;
+  isImage?: boolean;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+interface AndroidDownloadBridge {
+  saveFileBase64?: (name: string, mime: string, b64: string) => boolean;
+  saveFileBase64WithUri?: (name: string, mime: string, b64: string) => string;
+  openSavedFile?: (uri: string, mime: string) => boolean;
+  openSavedFolder?: (isImage: boolean) => boolean;
+}
+
+function getAndroidBridge(): AndroidDownloadBridge | undefined {
+  return (window as unknown as { NexusAndroidAuth?: AndroidDownloadBridge }).NexusAndroidAuth;
+}
+
+const itemsState: DownloadItem[] = [];
+const listeners = new Set<() => void>();
+const MAX_HISTORY = 24;
+
+function emit(): void {
+  for (const l of listeners) l();
+}
+
+function getSnapshot(): DownloadItem[] {
+  return [...itemsState];
+}
+
+function addItem(item: DownloadItem): void {
+  itemsState.unshift(item);
+  if (itemsState.length > MAX_HISTORY) {
+    // Drop oldest finished items first so active downloads remain visible.
+    for (let i = itemsState.length - 1; i >= 0 && itemsState.length > MAX_HISTORY; i -= 1) {
+      if (itemsState[i].status !== "downloading") {
+        itemsState.splice(i, 1);
+      }
+    }
+  }
+  emit();
+}
+
+function patchItem(id: string, patch: Partial<DownloadItem>): void {
+  const idx = itemsState.findIndex((i) => i.id === id);
+  if (idx === -1) return;
+  itemsState[idx] = { ...itemsState[idx], ...patch };
+  emit();
+}
+
+function hasTauriDesktopCommands(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    !isAndroidClient()
+  );
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : "");
+    };
+    reader.onerror = () => reject(new Error("Could not read file data."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function triggerBrowserBlobDownload(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function formatSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+  if (bps < 1024) return `${Math.round(bps)} B/s`;
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+export function formatEta(secs: number | null): string {
+  if (secs === null || !Number.isFinite(secs) || secs < 0) return "Calculating...";
+  if (secs < 1) return "< 1s left";
+  if (secs < 60) return `${Math.ceil(secs)}s left`;
+  const m = Math.floor(secs / 60);
+  const s = Math.ceil(secs % 60);
+  return `${m}m ${s}s left`;
+}
+
+export function useDownloads(): DownloadItem[] {
+  const [items, setItems] = useState<DownloadItem[]>(() => getSnapshot());
+  useEffect(() => {
+    const onUpdate = () => setItems(getSnapshot());
+    listeners.add(onUpdate);
+    return () => {
+      listeners.delete(onUpdate);
+    };
+  }, []);
+  return items;
+}
+
+export function clearFinishedDownloads(): void {
+  for (let i = itemsState.length - 1; i >= 0; i -= 1) {
+    if (itemsState[i].status !== "downloading") {
+      itemsState.splice(i, 1);
+    }
+  }
+  emit();
+}
+
+export async function openDownloadItem(item: DownloadItem): Promise<void> {
+  if (item.status !== "completed") return;
+  if (isAndroidClient()) {
+    if (!item.uri) {
+      emitUiHint("Cannot open file", "Saved file link unavailable.", "warning");
+      return;
+    }
+    if (item.mimeType === "application/vnd.android.package-archive") {
+      emitUiHint(
+        "Open from Downloads",
+        "APK files cannot be launched directly from chat Downloads.",
+        "warning"
+      );
+      return;
+    }
+    const ok = getAndroidBridge()?.openSavedFile?.(
+      item.uri,
+      item.mimeType || "application/octet-stream"
+    );
+    if (!ok) {
+      emitUiHint("Cannot open file", "No app available to open this file.", "warning");
+    }
+    return;
+  }
+  if (!item.path || !hasTauriDesktopCommands()) return;
+  try {
+    await invoke("open_downloaded_file", { path: item.path });
+  } catch (err) {
+    emitUiHint("Cannot open file", err instanceof Error ? err.message : "File unavailable.", "warning");
+  }
+}
+
+export async function revealDownloadItem(item: DownloadItem): Promise<void> {
+  if (item.status !== "completed") return;
+  if (isAndroidClient()) {
+    const ok = getAndroidBridge()?.openSavedFolder?.(Boolean(item.isImage));
+    if (!ok) {
+      emitUiHint(
+        "Cannot open folder",
+        item.isImage ? "Could not open Gallery." : "Could not open Downloads.",
+        "warning"
+      );
+    }
+    return;
+  }
+  if (!item.path || !hasTauriDesktopCommands()) return;
+  try {
+    await invoke("reveal_in_folder", { path: item.path });
+  } catch (err) {
+    emitUiHint("Cannot open folder", err instanceof Error ? err.message : "Folder unavailable.", "warning");
+  }
+}
+
+interface DownloadContext {
+  uid: string;
+  vaultKey: CryptoKey;
+  conversationId?: string;
+  peerUid?: string;
+  /** Optional already-decrypted blob so immediate single downloads avoid re-decrypting. */
+  cachedBlob?: Blob;
+  /** Silent mode skips individual completion toasts when batch-downloading. */
+  silentToast?: boolean;
+}
+
+async function runSingleDownloadTask(
+  itemId: string,
+  attachment: AttachmentMeta,
+  ctx: DownloadContext,
+  target: { mode: "path"; path: string } | { mode: "folder"; folder: string } | { mode: "platform" }
+): Promise<boolean> {
+  const startedAt = Date.now();
+  const updateProgress = (done: number, total: number) => {
+    const safeTotal = Math.max(1, total || attachment.size || 1);
+    const pct = Math.min(99, Math.round((done / safeTotal) * 100));
+    const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
+    const speedBps = done / elapsedSec;
+    const remaining = Math.max(0, safeTotal - done);
+    const etaSecs = speedBps > 0 ? remaining / speedBps : null;
+    patchItem(itemId, {
+      bytesDone: done,
+      size: safeTotal,
+      progressPct: pct,
+      speedBps,
+      etaSecs,
+    });
+  };
+
+  try {
+    let blob: Blob;
+    if (ctx.cachedBlob) {
+      blob = ctx.cachedBlob;
+      updateProgress(blob.size || attachment.size, blob.size || attachment.size);
+    } else if (ctx.conversationId && ctx.peerUid) {
+      blob = await downloadEncryptedDmMedia(
+        ctx.uid,
+        ctx.vaultKey,
+        ctx.conversationId,
+        ctx.peerUid,
+        attachment,
+        updateProgress
+      );
+    } else {
+      blob = await downloadEncryptedMedia(ctx.uid, ctx.vaultKey, attachment, updateProgress);
+    }
+
+    let savedPath: string | null = null;
+    let savedName = attachment.name;
+    let savedUri: string | null = null;
+    let savedMime = blob.type || attachment.mimeType || "application/octet-stream";
+    let savedIsImage = savedMime.startsWith("image/");
+    let suppressToast = false;
+    if (target.mode === "path" && hasTauriDesktopCommands()) {
+      const b64 = await blobToBase64(blob);
+      savedPath = await invoke<string>("save_bytes_to_path", {
+        path: target.path,
+        dataBase64: b64,
+      });
+    } else if (target.mode === "folder" && hasTauriDesktopCommands()) {
+      const b64 = await blobToBase64(blob);
+      savedPath = await invoke<string>("save_bytes_in_folder", {
+        folder: target.folder,
+        fileName: attachment.name,
+        dataBase64: b64,
+      });
+    } else if (isAndroidClient()) {
+      const bridge = getAndroidBridge();
+      if (!bridge?.saveFileBase64WithUri && !bridge?.saveFileBase64) {
+        throw new Error("Android storage bridge is unavailable.");
+      }
+      const b64 = await blobToBase64(blob);
+      if (bridge.saveFileBase64WithUri) {
+        const rawRes = bridge.saveFileBase64WithUri(attachment.name, savedMime, b64);
+        if (!rawRes) {
+          throw new Error("Could not save file on device.");
+        }
+        try {
+          const parsed = JSON.parse(rawRes) as {
+            ok?: boolean;
+            uri?: string;
+            displayName?: string;
+            displayPath?: string;
+            mimeType?: string;
+            isImage?: boolean;
+          };
+          if (!parsed.ok) {
+            throw new Error("Could not save file on device.");
+          }
+          savedUri = parsed.uri || null;
+          savedName = parsed.displayName || attachment.name;
+          savedPath =
+            parsed.displayPath ||
+            (savedIsImage ? `Pictures/Nexus/${savedName}` : `Downloads/Nexus/${savedName}`);
+          savedMime = parsed.mimeType || savedMime;
+          savedIsImage = Boolean(parsed.isImage ?? savedIsImage);
+        } catch (parseErr) {
+          if (parseErr instanceof Error && parseErr.message === "Could not save file on device.") {
+            throw parseErr;
+          }
+          savedPath = savedIsImage ? `Pictures/Nexus/${attachment.name}` : `Downloads/Nexus/${attachment.name}`;
+        }
+      } else {
+        const ok = bridge.saveFileBase64!(attachment.name, savedMime, b64);
+        if (!ok) {
+          throw new Error("Could not save file on device.");
+        }
+        suppressToast = true; // legacy bridge already shows native Toast
+        savedPath = savedIsImage
+          ? `Pictures/Nexus/${attachment.name}`
+          : `Downloads/Nexus/${attachment.name}`;
+      }
+    } else {
+      triggerBrowserBlobDownload(blob, attachment.name);
+      savedPath = attachment.name;
+    }
+
+    const totalSize = blob.size || attachment.size;
+    patchItem(itemId, {
+      status: "completed",
+      name: savedName,
+      bytesDone: totalSize,
+      size: totalSize,
+      progressPct: 100,
+      speedBps: 0,
+      etaSecs: 0,
+      path: savedPath,
+      uri: savedUri,
+      mimeType: savedMime,
+      isImage: savedIsImage,
+      finishedAt: Date.now(),
+    });
+    if (!ctx.silentToast && !suppressToast) {
+      emitUiHint(
+        "Download complete",
+        `${savedName} · ${formatFileSize(totalSize)}`,
+        "info"
+      );
+    }
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Download failed.";
+    patchItem(itemId, {
+      status: "failed",
+      speedBps: 0,
+      etaSecs: null,
+      error: msg,
+      finishedAt: Date.now(),
+    });
+    if (!ctx.silentToast) {
+      emitUiHint("Download failed", `${attachment.name} — ${msg}`, "warning");
+    }
+    return false;
+  }
+}
+
+export async function startAttachmentDownload(
+  attachment: AttachmentMeta,
+  ctx: DownloadContext
+): Promise<void> {
+  let target:
+    | { mode: "path"; path: string }
+    | { mode: "platform" } = { mode: "platform" };
+
+  if (hasTauriDesktopCommands()) {
+    try {
+      const chosen = await invoke<string | null>("pick_save_path", {
+        defaultName: attachment.name,
+      });
+      if (!chosen) return;
+      target = { mode: "path", path: chosen };
+    } catch (err) {
+      emitUiHint(
+        "Save dialog failed",
+        err instanceof Error ? err.message : "Could not open save dialog.",
+        "warning"
+      );
+      return;
+    }
+  }
+
+  const itemId = `dl-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  addItem({
+    id: itemId,
+    name: attachment.name,
+    size: Math.max(1, attachment.size),
+    bytesDone: 0,
+    progressPct: 0,
+    speedBps: 0,
+    etaSecs: null,
+    status: "downloading",
+    path: target.mode === "path" ? target.path : null,
+    startedAt: Date.now(),
+  });
+
+  await runSingleDownloadTask(itemId, attachment, ctx, target);
+}
+
+export async function startBatchDownload(
+  attachments: AttachmentMeta[],
+  ctx: Omit<DownloadContext, "cachedBlob" | "silentToast">
+): Promise<void> {
+  if (attachments.length === 0) return;
+  if (attachments.length === 1) {
+    await startAttachmentDownload(attachments[0], ctx);
+    return;
+  }
+
+  let target:
+    | { mode: "folder"; folder: string }
+    | { mode: "platform" } = { mode: "platform" };
+
+  if (hasTauriDesktopCommands()) {
+    try {
+      const chosenFolder = await invoke<string | null>("pick_save_folder");
+      if (!chosenFolder) return;
+      target = { mode: "folder", folder: chosenFolder };
+    } catch (err) {
+      emitUiHint(
+        "Folder dialog failed",
+        err instanceof Error ? err.message : "Could not open folder picker.",
+        "warning"
+      );
+      return;
+    }
+  }
+
+  const queued = attachments.map((att, idx) => {
+    const id = `dl-${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}`;
+    addItem({
+      id,
+      name: att.name,
+      size: Math.max(1, att.size),
+      bytesDone: 0,
+      progressPct: 0,
+      speedBps: 0,
+      etaSecs: null,
+      status: "downloading",
+      path: target.mode === "folder" ? `${target.folder}\\${att.name}` : null,
+      startedAt: Date.now(),
+    });
+    return { id, att };
+  });
+
+  let succeeded = 0;
+  let failed = 0;
+  for (const entry of queued) {
+    const ok = await runSingleDownloadTask(
+      entry.id,
+      entry.att,
+      { ...ctx, silentToast: true },
+      target
+    );
+    if (ok) succeeded += 1;
+    else failed += 1;
+  }
+
+  if (failed === 0 && (!isAndroidClient() || Boolean(getAndroidBridge()?.saveFileBase64WithUri))) {
+    emitUiHint("Downloads complete", `Saved ${succeeded} files.`, "info");
+  } else if (failed > 0) {
+    emitUiHint(
+      "Download finished with errors",
+      `${succeeded} saved · ${failed} failed`,
+      "warning"
+    );
+  }
+}

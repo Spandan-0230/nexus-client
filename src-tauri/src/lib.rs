@@ -11,6 +11,8 @@ use tauri::{AppHandle, Manager, State};
 use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
+mod downloads;
+#[cfg(target_os = "windows")]
 mod updater;
 #[cfg(target_os = "windows")]
 mod win_notifications;
@@ -717,6 +719,114 @@ async fn check_app_update() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn pick_save_path(
+    #[allow(unused_variables)] app: AppHandle,
+    #[allow(unused_variables)] default_name: String,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_owner = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        return tauri::async_runtime::spawn_blocking(move || {
+            downloads::pick_save_path(&default_name, hwnd_owner)
+        })
+        .await
+        .map_err(|e| format!("Save dialog failed: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn pick_save_folder(#[allow(unused_variables)] app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_owner = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        return tauri::async_runtime::spawn_blocking(move || {
+            downloads::pick_save_folder(hwnd_owner)
+        })
+        .await
+        .map_err(|e| format!("Folder dialog failed: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn save_bytes_to_path(
+    #[allow(unused_variables)] path: String,
+    #[allow(unused_variables)] data_base64: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            downloads::save_bytes_to_path(&path, &data_base64)
+        })
+        .await
+        .map_err(|e| format!("Save failed: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not supported on this platform.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn save_bytes_in_folder(
+    #[allow(unused_variables)] folder: String,
+    #[allow(unused_variables)] file_name: String,
+    #[allow(unused_variables)] data_base64: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            downloads::save_bytes_in_folder(&folder, &file_name, &data_base64)
+        })
+        .await
+        .map_err(|e| format!("Save failed: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not supported on this platform.".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_downloaded_file(#[allow(unused_variables)] path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        return downloads::open_downloaded_file(&path);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not supported on this platform.".to_string())
+    }
+}
+
+#[tauri::command]
+fn reveal_in_folder(#[allow(unused_variables)] path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        return downloads::reveal_in_folder(&path);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not supported on this platform.".to_string())
+    }
+}
+
+#[tauri::command]
 async fn install_app_update(
     #[allow(unused_variables)] app: AppHandle,
     #[allow(unused_variables)] url: String,
@@ -807,7 +917,13 @@ pub fn run() {
             check_app_update,
             install_app_update,
             get_minimize_to_tray,
-            set_minimize_to_tray
+            set_minimize_to_tray,
+            pick_save_path,
+            pick_save_folder,
+            save_bytes_to_path,
+            save_bytes_in_folder,
+            open_downloaded_file,
+            reveal_in_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexus client");
