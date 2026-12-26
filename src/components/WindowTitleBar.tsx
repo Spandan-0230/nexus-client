@@ -5,7 +5,7 @@ const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 interface WindowControlsProps {
-  variant?: "default" | "circular";
+  variant?: "default" | "circular" | "segmented";
 }
 
 export function WindowControls({ variant = "default" }: WindowControlsProps) {
@@ -24,12 +24,20 @@ export function WindowControls({ variant = "default" }: WindowControlsProps) {
     await getCurrentWindow().close();
   };
 
-  const btnClass = variant === "circular" ? "dash-icon-btn" : "win-btn";
-  const closeClass =
-    variant === "circular" ? "dash-icon-btn dash-icon-btn--close" : "win-btn win-btn--close";
+  const isSegmented = variant === "segmented";
+  const btnClass = isSegmented
+    ? "dash-keyblock-btn"
+    : variant === "circular"
+      ? "dash-icon-btn"
+      : "win-btn";
+  const closeClass = isSegmented
+    ? "dash-keyblock-btn dash-keyblock-btn--close"
+    : variant === "circular"
+      ? "dash-icon-btn dash-icon-btn--close"
+      : "win-btn win-btn--close";
 
   return (
-    <div className="window-controls">
+    <div className={isSegmented ? "dash-keyblock-group window-controls" : "window-controls"}>
       <button
         type="button"
         className={btnClass}
@@ -37,7 +45,7 @@ export function WindowControls({ variant = "default" }: WindowControlsProps) {
         title="Minimize"
         onClick={handleMinimize}
       >
-        <Minus size={14} strokeWidth={2} />
+        <Minus size={13.5} strokeWidth={2} />
       </button>
       <button
         type="button"
@@ -46,7 +54,7 @@ export function WindowControls({ variant = "default" }: WindowControlsProps) {
         title="Maximize"
         onClick={handleToggleMaximize}
       >
-        <Square size={11.5} strokeWidth={2} />
+        <Square size={11} strokeWidth={2} />
       </button>
       <button
         type="button"
@@ -55,7 +63,7 @@ export function WindowControls({ variant = "default" }: WindowControlsProps) {
         title="Close"
         onClick={handleClose}
       >
-        <X size={14} strokeWidth={2} />
+        <X size={13.5} strokeWidth={2} className={isSegmented ? "dash-close-x" : undefined} />
       </button>
     </div>
   );

@@ -36,6 +36,7 @@ import { auth, db } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
 import {
   canEditMessage,
+  classifyAttachment,
   EDIT_WINDOW_MS,
   ensureVaultIdentityKeyPair,
   getMessageCreatedMs,
@@ -45,14 +46,21 @@ import {
 } from "./chatSync";
 import {
   bytesToBase64,
+  cacheEncryptedMediaBlob,
   computeSafetyFingerprint,
+  decryptBytes,
   decryptJsonPayload,
+  deleteCachedMediaBlob,
   deriveConversationSharedKey,
   deriveConversationSharedKeyBytes,
+  encryptBytes,
   encryptJsonPayload,
   getConversationId,
   isEncryptedEnvelope,
   isValidIdentityPublicKeyJwk,
+  MAX_MEDIA_FILE_BYTES,
+  MEDIA_CHUNK_BYTES,
+  readCachedMediaBlob,
   type EncryptedEnvelope,
   type IdentityPublicKeyJwk,
 } from "./e2ee";
@@ -95,6 +103,7 @@ export interface PublicProfile {
   username: string;
   usernameLower: string;
   identityPubKey: IdentityPublicKeyJwk | null;
+  avatarDataUrl?: string | null;
   updatedAt?: number;
 }
 
@@ -135,6 +144,7 @@ export interface ConversationSummary {
   muted: boolean;
   pinned: boolean;
   hidden: boolean;
+  nickname?: string | null;
   peerOnline: boolean;
   peerLastSeenAt: number | null;
   peerHasKey: boolean;
@@ -145,6 +155,7 @@ interface DmPrefs {
   muted: boolean;
   pinned: boolean;
   hidden: boolean;
+  nickname?: string | null;
 }
 
 interface DecryptedDmPayload {
@@ -189,10 +200,28 @@ const pendingDeliveredTimers = new Map<string, number>();
 const DELIVERY_ACK_COOLDOWN_MS = 250;
 
 const syncedAndroidNotifKeys = new Set<string>();
+const syncedAndroidAvatars = new Map<string, string>();
 
 interface AndroidCryptoNotifBridge {
   syncConversationKey?: (convId: string, rawKeyBase64: string) => void;
+  syncConversationAvatar?: (convId: string, avatarDataUrl: string) => void;
   consumeDeliveredNotifIds?: () => string;
+}
+
+function maybeSyncConversationAvatarToAndroid(
+  conversationId: string,
+  avatarDataUrl: string | null | undefined
+): void {
+  const bridge = getAndroidCryptoNotifBridge();
+  if (!bridge?.syncConversationAvatar || !conversationId) return;
+  const val = avatarDataUrl || "";
+  if (syncedAndroidAvatars.get(conversationId) === val) return;
+  syncedAndroidAvatars.set(conversationId, val);
+  try {
+    bridge.syncConversationAvatar(conversationId, val);
+  } catch {
+    syncedAndroidAvatars.delete(conversationId);
+  }
 }
 
 function getAndroidCryptoNotifBridge(): AndroidCryptoNotifBridge | null {
@@ -258,10 +287,21 @@ export function clearDmRuntimeCaches(): void {
   lastDeliveredWritten.clear();
   lastDeliveredSentAt.clear();
   syncedAndroidNotifKeys.clear();
+  syncedAndroidAvatars.clear();
   for (const timer of pendingDeliveredTimers.values()) {
     window.clearTimeout(timer);
   }
   pendingDeliveredTimers.clear();
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("nexus_receipts_v1:")) {
+        localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 registerLogoutHook(async () => {
@@ -342,6 +382,14 @@ function toEpochMs(value: unknown): number | null {
   return null;
 }
 
+const AVATAR_DATA_URL_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+
+function parseAvatarDataUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length < 32 || value.length > 80_000) return null;
+  return AVATAR_DATA_URL_RE.test(value) ? value : null;
+}
+
 function parsePublicProfile(uid: string, raw: Record<string, unknown> | undefined): PublicProfile | null {
   if (!raw) return null;
   const username = typeof raw.username === "string" ? raw.username : "";
@@ -355,8 +403,54 @@ function parsePublicProfile(uid: string, raw: Record<string, unknown> | undefine
     username,
     usernameLower,
     identityPubKey: isValidIdentityPublicKeyJwk(raw.identityPubKey) ? raw.identityPubKey : null,
+    avatarDataUrl: parseAvatarDataUrl(raw.avatarDataUrl),
     updatedAt: toEpochMs(raw.updatedAt) ?? undefined,
   };
+}
+
+/**
+ * Publishes or clears the caller's cropped circular profile picture in `public_profiles/{uid}`
+ * so friends see it across Desktop & Android (strictly bounded WebP/JPEG/PNG data URL).
+ */
+export async function updateMyAvatar(
+  uid: string,
+  username: string,
+  usernameLower: string,
+  avatarDataUrl: string | null
+): Promise<void> {
+  const trimmedUsername = username.trim();
+  const normalizedLower = usernameLower.trim().toLowerCase();
+  if (!uid || !USERNAME_RE.test(trimmedUsername) || normalizedLower !== trimmedUsername.toLowerCase()) {
+    throw new Error("Invalid username metadata.");
+  }
+  if (avatarDataUrl !== null && !parseAvatarDataUrl(avatarDataUrl)) {
+    throw new Error("Invalid avatar image data.");
+  }
+  await setDoc(
+    doc(db, "public_profiles", uid),
+    {
+      uid,
+      username: trimmedUsername,
+      usernameLower: normalizedLower,
+      avatarDataUrl,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+export function subscribeMyPublicAvatar(
+  uid: string,
+  onAvatar: (avatarDataUrl: string | null) => void
+): Unsubscribe {
+  if (!uid) return () => undefined;
+  return onSnapshot(
+    doc(db, "public_profiles", uid),
+    (snap) => {
+      onAvatar(snap.exists() ? parseAvatarDataUrl(snap.data()?.avatarDataUrl) : null);
+    },
+    () => undefined
+  );
 }
 
 function parseDmStatus(value: unknown): DmRequestStatus {
@@ -382,10 +476,183 @@ function truncateCodePoints(text: string, limit: number): string {
 
 function sanitizeReplyTo(replyTo?: ReplyRef): ReplyRef | undefined {
   if (!replyTo || !replyTo.id) return undefined;
+  const authorUid =
+    typeof replyTo.authorUid === "string" && replyTo.authorUid.trim()
+      ? replyTo.authorUid.trim().slice(0, 128)
+      : undefined;
   return {
     id: String(replyTo.id).slice(0, 128),
     snippet: truncateCodePoints(String(replyTo.snippet ?? ""), 160),
+    ...(authorUid ? { authorUid } : {}),
   };
+}
+
+function describeAttachmentsPreview(attachments?: AttachmentMeta[]): string {
+  if (!attachments || attachments.length === 0) return "";
+  if (attachments.length === 1) {
+    const att = attachments[0];
+    if (att.kind === "audio" && /^voice[-_ ]?(message|note)/i.test(att.name)) {
+      return "Voice message";
+    }
+    if (att.kind === "image") return "Photo";
+    if (att.kind === "video") return "Video";
+    if (att.kind === "audio") return `Audio: ${att.name}`;
+    return att.name;
+  }
+  return `${attachments.length} attachments`;
+}
+
+function dmMediaCacheKey(conversationId: string, mediaId: string): string {
+  return `dm_${conversationId}_${mediaId}`;
+}
+
+export async function uploadEncryptedDmMedia(
+  myUid: string,
+  vaultKey: CryptoKey,
+  conversationId: string,
+  peerUid: string,
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<AttachmentMeta> {
+  if (file.size <= 0) {
+    throw new Error(`"${file.name}" is empty.`);
+  }
+  if (file.size > MAX_MEDIA_FILE_BYTES) {
+    throw new Error(`"${file.name}" exceeds the 10 MB synced file limit.`);
+  }
+
+  const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid);
+  if (!cryptoCtx.sharedKey) {
+    throw new Error("Peer encryption key is unavailable; cannot encrypt attachment.");
+  }
+
+  const { kind, language, mimeType } = classifyAttachment(file);
+  const mediaId = `${Date.now()}-${crypto.randomUUID().slice(0, 12)}`;
+  const rawBuffer = await file.arrayBuffer();
+  const rawBytes = new Uint8Array(rawBuffer);
+  const chunkCount = Math.max(1, Math.ceil(rawBytes.byteLength / MEDIA_CHUNK_BYTES));
+
+  const metaRef = doc(db, "conversations", conversationId, "media", mediaId);
+  await setDoc(metaRef, {
+    uploaderUid: myUid,
+    chunkCount,
+    byteSize: rawBytes.byteLength,
+    complete: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    for (let i = 0; i < chunkCount; i += 1) {
+      const start = i * MEDIA_CHUNK_BYTES;
+      const end = Math.min(rawBytes.byteLength, start + MEDIA_CHUNK_BYTES);
+      const slice = rawBytes.subarray(start, end);
+      const encrypted = await encryptBytes(cryptoCtx.sharedKey, slice);
+
+      await setDoc(doc(db, "conversations", conversationId, "media", mediaId, "chunks", String(i)), {
+        index: i,
+        iv: encrypted.iv,
+        ct: encrypted.ct,
+        createdAt: serverTimestamp(),
+      });
+
+      if (onProgress) {
+        onProgress(Math.round(((i + 1) / chunkCount) * 100));
+      }
+    }
+
+    await updateDoc(metaRef, {
+      complete: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    void deleteEncryptedDmMedia(myUid, conversationId, mediaId).catch(() => undefined);
+    throw err;
+  }
+
+  await cacheEncryptedMediaBlob(myUid, dmMediaCacheKey(conversationId, mediaId), vaultKey, rawBytes);
+
+  return {
+    id: mediaId,
+    name: file.name,
+    mimeType,
+    size: rawBytes.byteLength,
+    kind,
+    chunkCount,
+    ...(language ? { language } : {}),
+  };
+}
+
+export async function downloadEncryptedDmMedia(
+  myUid: string,
+  vaultKey: CryptoKey,
+  conversationId: string,
+  peerUid: string,
+  meta: AttachmentMeta
+): Promise<Blob> {
+  const cacheKey = dmMediaCacheKey(conversationId, meta.id);
+  const cached = await readCachedMediaBlob(myUid, cacheKey, vaultKey);
+  if (cached) {
+    return new Blob([cached], { type: meta.mimeType });
+  }
+
+  const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid);
+  if (!cryptoCtx.sharedKey) {
+    throw new Error("Peer encryption key is unavailable; cannot decrypt attachment.");
+  }
+
+  const chunksSnap = await getDocs(
+    query(
+      collection(db, "conversations", conversationId, "media", meta.id, "chunks"),
+      orderBy("index", "asc")
+    )
+  );
+  if (chunksSnap.empty) {
+    throw new Error("Encrypted attachment chunks are still syncing or unavailable.");
+  }
+
+  const decryptedParts: Uint8Array[] = [];
+  let totalLength = 0;
+  for (const chunkDoc of chunksSnap.docs) {
+    const data = chunkDoc.data();
+    const iv = typeof data.iv === "string" ? data.iv : "";
+    const ct = typeof data.ct === "string" ? data.ct : "";
+    if (!iv || !ct) {
+      throw new Error("Encrypted attachment chunk is corrupted.");
+    }
+    const plain = new Uint8Array(await decryptBytes(cryptoCtx.sharedKey, iv, ct));
+    decryptedParts.push(plain);
+    totalLength += plain.byteLength;
+  }
+
+  const combined = new Uint8Array(new ArrayBuffer(totalLength));
+  let offset = 0;
+  for (const part of decryptedParts) {
+    combined.set(part, offset);
+    offset += part.byteLength;
+  }
+
+  await cacheEncryptedMediaBlob(myUid, cacheKey, vaultKey, combined);
+  return new Blob([combined], { type: meta.mimeType });
+}
+
+export async function deleteEncryptedDmMedia(
+  myUid: string,
+  conversationId: string,
+  mediaId: string
+): Promise<void> {
+  await deleteCachedMediaBlob(myUid, dmMediaCacheKey(conversationId, mediaId));
+  const chunksSnap = await getDocs(
+    collection(db, "conversations", conversationId, "media", mediaId, "chunks")
+  );
+  if (!chunksSnap.empty) {
+    const batch = writeBatch(db);
+    for (const chunkDoc of chunksSnap.docs) {
+      batch.delete(chunkDoc.ref);
+    }
+    await batch.commit();
+  }
+  await deleteDoc(doc(db, "conversations", conversationId, "media", mediaId));
 }
 
 /* ================= Public Identity & Exact User Lookup ================= */
@@ -843,12 +1110,37 @@ async function patchDmPrefs(
   const ref = doc(db, "users", myUid, "dm_prefs", conversationId);
   const snap = await getDoc(ref);
   const prev = snap.exists() ? snap.data() : {};
-  await setDoc(ref, {
+  const nextNick =
+    "nickname" in patch
+      ? patch.nickname
+        ? patch.nickname.trim().slice(0, 32) || null
+        : null
+      : typeof prev.nickname === "string"
+        ? prev.nickname
+        : null;
+  const payload: Record<string, unknown> = {
     muted: typeof patch.muted === "boolean" ? patch.muted : Boolean(prev.muted),
     pinned: typeof patch.pinned === "boolean" ? patch.pinned : Boolean(prev.pinned),
     hidden: typeof patch.hidden === "boolean" ? patch.hidden : Boolean(prev.hidden),
     updatedAt: serverTimestamp(),
-  });
+  };
+  if (nextNick !== null) {
+    payload.nickname = nextNick;
+  }
+  await setDoc(ref, payload);
+}
+
+/**
+ * Sets or clears an owner-only custom nickname (for a friend conversationId or `"self"` for Me).
+ * Syncs across Desktop & Android inside `users/{uid}/dm_prefs/*` — invisible to everyone else.
+ */
+export async function setConversationNickname(
+  myUid: string,
+  conversationIdOrSelf: string,
+  nickname: string | null
+): Promise<void> {
+  const clean = nickname ? nickname.trim().slice(0, 32) : "";
+  await patchDmPrefs(myUid, conversationIdOrSelf, { nickname: clean || null });
 }
 
 export async function setConversationMuted(
@@ -941,7 +1233,8 @@ export function subscribeConversations(
   myUid: string,
   vaultKey: CryptoKey,
   onUpdate: (convs: ConversationSummary[]) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  onSelfNickname?: (nickname: string | null) => void
 ): Unsubscribe {
   const convQuery = query(
     collection(db, "conversations"),
@@ -1103,6 +1396,7 @@ export function subscribeConversations(
               conversationId: convId,
               senderUid: peerUid,
               senderUsername: senderName,
+              senderAvatarUrl: peerProfileCache.get(peerUid)?.avatarDataUrl ?? null,
               currentUid: myUid,
               previewText: item.text,
               sentAtMs: item.sentAtMs,
@@ -1128,6 +1422,7 @@ export function subscribeConversations(
             conversationId: convId,
             senderUid: peerUid,
             senderUsername: senderName,
+            senderAvatarUrl: peerProfileCache.get(peerUid)?.avatarDataUrl ?? null,
             currentUid: myUid,
             previewText: fallbackPreview || "New encrypted message",
             sentAtMs: fallbackSentAtMs,
@@ -1256,7 +1551,10 @@ export function subscribeConversations(
         ensurePeerWatchers(peerUid);
 
         const profile = peerProfiles.get(peerUid) ?? peerProfileCache.get(peerUid) ?? null;
-        if (profile) peerProfileCache.set(peerUid, profile);
+        if (profile) {
+          peerProfileCache.set(peerUid, profile);
+          maybeSyncConversationAvatarToAndroid(entry.id, profile.avatarDataUrl ?? null);
+        }
         const peerPubKey = profile?.identityPubKey ?? null;
         const status = parseDmStatus(d.status);
         const lastMessageAt = typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0;
@@ -1403,6 +1701,7 @@ export function subscribeConversations(
             muted: prefs.muted,
             pinned: prefs.pinned,
             hidden: prefs.hidden,
+            nickname: prefs.nickname ?? null,
             peerOnline: presence.online,
             peerLastSeenAt: presence.lastSeenAt,
             peerHasKey: Boolean(peerPubKey),
@@ -1486,6 +1785,7 @@ export function subscribeConversations(
               actionTarget: "friends:requests",
               senderUid: item.peerUid,
               senderUsername: senderName,
+              senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
               sentAtMs: item.eventTs,
             });
           }
@@ -1512,6 +1812,7 @@ export function subscribeConversations(
               actionTarget: item.convId,
               senderUid: item.peerUid,
               senderUsername: peerName,
+              senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
               sentAtMs: item.eventTs,
             });
           }
@@ -1614,6 +1915,7 @@ export function subscribeConversations(
                 conversationId: item.convId,
                 senderUid: item.lastMessageSenderUid,
                 senderUsername: senderName,
+                senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
                 currentUid: myUid,
                 previewText: item.previewText || "New encrypted message",
                 sentAtMs: item.lastMessageAt > 0 ? item.lastMessageAt : Date.now(),
@@ -1648,14 +1950,25 @@ export function subscribeConversations(
     prefsCol,
     (snapshot) => {
       prefsByConv.clear();
+      let selfNick: string | null = null;
       for (const docSnap of snapshot.docs) {
         const d = docSnap.data();
+        const nick =
+          typeof d.nickname === "string" && d.nickname.trim()
+            ? d.nickname.trim().slice(0, 32)
+            : null;
+        if (docSnap.id === "self") {
+          selfNick = nick;
+          continue;
+        }
         prefsByConv.set(docSnap.id, {
           muted: Boolean(d.muted),
           pinned: Boolean(d.pinned),
           hidden: Boolean(d.hidden),
+          nickname: nick,
         });
       }
+      onSelfNickname?.(selfNick);
       void emitSummaries(false);
     },
     () => {
@@ -2104,6 +2417,7 @@ export async function sendDmMessage(
   text: string,
   opts?: {
     replyTo?: ReplyRef;
+    attachments?: AttachmentMeta[];
     clientMessageId?: string;
     isRetry?: boolean;
     peerPubKey?: IdentityPublicKeyJwk | null;
@@ -2112,7 +2426,9 @@ export async function sendDmMessage(
   }
 ): Promise<DmMessage> {
   const trimmed = text.trim();
-  if (!trimmed) {
+  const attachments =
+    opts?.attachments && opts.attachments.length > 0 ? opts.attachments : undefined;
+  if (!trimmed && !attachments) {
     throw new Error("Message cannot be empty.");
   }
   if (trimmed.length > MAX_DM_TEXT_LENGTH) {
@@ -2135,6 +2451,7 @@ export async function sendDmMessage(
     timestamp: formatShortTime(now),
     createdAtMs: now,
     ...(replyTo ? { replyTo } : {}),
+    ...(attachments ? { attachments } : {}),
     deliveryStatus: "sending",
   };
 
@@ -2193,10 +2510,12 @@ export async function sendDmMessage(
       timestamp: optimisticMsg.timestamp,
       createdAtMs: now,
       ...(replyTo ? { replyTo } : {}),
+      ...(attachments ? { attachments } : {}),
     };
 
+    const previewSource = trimmed || describeAttachmentsPreview(attachments);
     const previewPayload: DecryptedPreviewPayload = {
-      text: truncateCodePoints(trimmed, PREVIEW_CHAR_LIMIT),
+      text: truncateCodePoints(previewSource, PREVIEW_CHAR_LIMIT),
       senderUid: myUid,
     };
 
@@ -2452,11 +2771,14 @@ export async function healStaleConversationPreview(
             lastMessageAt = Math.floor(payload.createdAtMs);
           }
           if (typeof payload.text === "string") {
-            const previewPayload: DecryptedPreviewPayload = {
-              text: truncateCodePoints(payload.text, PREVIEW_CHAR_LIMIT),
-              senderUid: authorUid,
-            };
-            lastMessagePreview = await encryptJsonPayload(cryptoCtx.sharedKey, previewPayload);
+            const pText = payload.text.trim() || describeAttachmentsPreview(payload.attachments);
+            if (pText) {
+              const previewPayload: DecryptedPreviewPayload = {
+                text: truncateCodePoints(pText, PREVIEW_CHAR_LIMIT),
+                senderUid: authorUid,
+              };
+              lastMessagePreview = await encryptJsonPayload(cryptoCtx.sharedKey, previewPayload);
+            }
           }
         }
       } catch {
@@ -2488,6 +2810,11 @@ export async function deleteDmMessage(
 ): Promise<void> {
   if (message.authorUid !== myUid) {
     throw new Error("You can only delete your own messages.");
+  }
+  if (message.attachments && message.attachments.length > 0) {
+    await Promise.allSettled(
+      message.attachments.map((att) => deleteEncryptedDmMedia(myUid, conversationId, att.id))
+    );
   }
   await deleteDoc(doc(db, "conversations", conversationId, "messages", message.id));
   await healStaleConversationPreview(myUid, conversationId, message.id, vaultKey, peerUid).catch(

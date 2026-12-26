@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  Activity,
   ArrowLeft,
   ArrowRight,
   AtSign,
@@ -9,6 +8,7 @@ import {
   Check,
   CheckCheck,
   Compass,
+  Copy,
   Download,
   HeadphoneOff,
   Headphones,
@@ -24,9 +24,12 @@ import {
   Mic,
   MicOff,
   Plus,
+  Power,
+  QrCode,
   Search,
   Settings,
   ShieldCheck,
+  Smartphone,
   Trash2,
   UserPlus,
   UserSearch,
@@ -35,12 +38,18 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { AccountSettingsModal, type AccountSettingsTab } from "./AccountSettingsModal";
+import { Avatar } from "./Avatar";
+import { AvatarCropModal } from "./AvatarCropModal";
+import { ConnectedDevicesModal } from "./ConnectedDevicesModal";
 import { DeleteAccountModal } from "./DeleteAccountModal";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
 import { emitUiHint } from "./NotificationToast";
+import { QrScannerModal } from "./QrScannerModal";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
 import { UpdateModal } from "./UpdateModal";
+import { VaultGatePanel } from "./VaultGatePanel";
 import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
@@ -48,6 +57,7 @@ import {
   deleteEncryptedSelfMessage,
   editSelfMessage,
   ensureVaultIdentityKeyPair,
+  getMessageCreatedMs,
   inspectSyncVault,
   migrateLegacyLocalMessages,
   purgeAndResetVault,
@@ -63,6 +73,10 @@ import {
   type VaultStatus,
 } from "../services/chatSync";
 import {
+  isAndroidClient,
+  startDeviceSessionHeartbeat,
+} from "../services/deviceSessionService";
+import {
   acceptRequest,
   blockUser,
   declineRequest,
@@ -72,11 +86,14 @@ import {
   removeFriend,
   sendFriendRequest,
   setConversationMuted,
+  setConversationNickname,
   setDmMessageNote,
   startPresenceHeartbeat,
   subscribeConversations,
+  subscribeMyPublicAvatar,
   togglePinDmMessage,
   unblockUser,
+  updateMyAvatar,
   type ConversationSummary,
   type DmMessage,
   type PublicProfile,
@@ -223,11 +240,63 @@ export function Dashboard({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [accountSettingsTab, setAccountSettingsTab] = useState<AccountSettingsTab | null>(null);
+  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [bgPrefsOpen, setBgPrefsOpen] = useState(false);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const isDesktopTauri =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    !isAndroidClient();
+
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    void invoke<boolean>("get_minimize_to_tray")
+      .then((val) => {
+        if (typeof val === "boolean") setMinimizeToTray(val);
+      })
+      .catch(() => undefined);
+  }, [isDesktopTauri]);
+
+  const handleSetCloseBehavior = (tray: boolean) => {
+    setMinimizeToTray(tray);
+    if (!isDesktopTauri) return;
+    void invoke<boolean>("set_minimize_to_tray", { enabled: tray }).catch(() => undefined);
+    emitUiHint(
+      "Background updated",
+      tray ? "Closing minimizes Nexus to the system tray." : "Closing exits Nexus completely."
+    );
+  };
   const [appVersion, setAppVersion] = useState<string>(APP_VERSION_FALLBACK);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
+  const [copiedHandle, setCopiedHandle] = useState(false);
+  const [myAvatarUrl, setMyAvatarUrl] = useState<string | null>(null);
+  const [selfNickname, setSelfNickname] = useState<string | null>(null);
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
+  const handleCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (handleCopyTimerRef.current !== null) {
+        window.clearTimeout(handleCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyProfileLink = useCallback(() => {
+    const link = `https://nexus.chat/u/${profile.username}`;
+    void navigator.clipboard?.writeText(link).then(() => {
+      setCopiedHandle(true);
+      if (handleCopyTimerRef.current !== null) {
+        window.clearTimeout(handleCopyTimerRef.current);
+      }
+      handleCopyTimerRef.current = window.setTimeout(() => setCopiedHandle(false), 1800);
+      emitUiHint("Copied", `@${profile.username} handle link copied.`, "info");
+    }).catch(() => undefined);
+  }, [profile.username]);
 
   const savedSpacePrefKey = `nexus_saved_space_open_${profile.uid}`;
   const skipDeletePrefKey = `nexus_skip_delete_msg_confirm_${profile.uid}`;
@@ -287,7 +356,8 @@ export function Dashboard({
 
   messagesRef.current = mergedSelfMessages;
 
-  const displayName = profile.username || profile.email.split("@")[0] || "User";
+  const baseDisplayName = profile.username || profile.email.split("@")[0] || "User";
+  const displayName = selfNickname?.trim() || baseDisplayName;
   const initial = displayName.charAt(0).toUpperCase();
   const avatarColor = useMemo(
     () => getAvatarColor(profile.uid || displayName),
@@ -376,6 +446,15 @@ export function Dashboard({
   }, [profile.uid, vaultAttempt, authVerified]);
 
   // Publish E2EE identity public key separately so profile/username updates never reset the vault
+  // Register device session heartbeat & auto-logout if revoked from another device
+  useEffect(() => {
+    if (!authVerified || !profile.uid) return;
+    return startDeviceSessionHeartbeat(() => {
+      emitUiHint("Session revoked", "This device was disconnected from another device.", "warning");
+      void onLogout();
+    });
+  }, [authVerified, profile.uid, onLogout]);
+
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) return;
     let active = true;
@@ -408,6 +487,15 @@ export function Dashboard({
   }, [activeConversationId]);
 
   // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
+  // Register device session heartbeat & auto-logout if revoked from another device
+  useEffect(() => {
+    if (!authVerified || !profile.uid) return;
+    return startDeviceSessionHeartbeat(() => {
+      emitUiHint("Session revoked", "This device was disconnected from another device.", "warning");
+      void onLogout();
+    });
+  }, [authVerified, profile.uid, onLogout]);
+
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) return;
     const unsubscribe = subscribeSelfMessages(
@@ -442,9 +530,16 @@ export function Dashboard({
       },
       (errMsg) => {
         emitUiHint("Sync warning", errMsg, "warning");
+      },
+      (nick) => {
+        setSelfNickname(nick);
       }
     );
-    return () => unsub();
+    const unsubAvatar = subscribeMyPublicAvatar(profile.uid, setMyAvatarUrl);
+    return () => {
+      unsub();
+      unsubAvatar();
+    };
   }, [authVerified, profile.uid, vaultStatus, vaultKey]);
 
   const navigate = useCallback((entry: NavEntry) => {
@@ -1043,16 +1138,9 @@ export function Dashboard({
       });
   };
 
-  const topTitle =
-    activeView === "friends"
-      ? "Friends"
-      : activeView === "me"
-        ? `${displayName} (Me)`
-        : `@${activeConversation?.peerProfile?.username || "Direct Message"}`;
-
   const renderFriendRow = (conv: ConversationSummary, variant: "friend" | "pending" | "request") => {
     const uname = conv.peerProfile?.username || "User";
-    const init = uname.charAt(0).toUpperCase();
+    const label = conv.nickname?.trim() || `@${uname}`;
     return (
       <div key={conv.id} className="dash-friend-row">
         <button
@@ -1060,20 +1148,22 @@ export function Dashboard({
           className="dash-friend-row-main"
           onClick={() => navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })}
         >
-          <div className="dash-avatar dash-avatar--sm dash-avatar--on-card">
-            <span>{init}</span>
-            {conv.peerOnline && <span className="dash-online-dot" aria-hidden="true" />}
-          </div>
+          <Avatar
+            label={conv.nickname || uname}
+            src={conv.peerProfile?.avatarDataUrl}
+            className="dash-avatar dash-avatar--sm dash-avatar--on-card"
+            online={conv.peerOnline}
+          />
           <div className="dash-friend-row-copy">
             <span className="dash-friend-row-name">
-              @{uname}
+              {label}
               {conv.muted && <BellOff size={11} strokeWidth={2} className="dash-muted-icon" />}
             </span>
             <span className="dash-friend-row-sub">
               {variant === "request"
-                ? "Incoming message request"
+                ? `@${uname} · Incoming request`
                 : variant === "pending"
-                  ? "Request pending"
+                  ? `@${uname} · Request pending`
                   : conv.peerOnline
                     ? "Online"
                     : "Offline"}
@@ -1152,63 +1242,103 @@ export function Dashboard({
               <Menu size={18} strokeWidth={2.2} />
             )}
           </button>
-          <button
-            type="button"
-            className="dash-icon-btn dash-nav-arrow"
-            aria-label="Back"
-            title="Back"
-            disabled={!canGoBack}
-            onClick={() =>
-              setNavState((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))
-            }
-          >
-            <ArrowLeft size={14} strokeWidth={1.9} />
-          </button>
-          <button
-            type="button"
-            className="dash-icon-btn dash-nav-arrow"
-            aria-label="Forward"
-            title="Forward"
-            disabled={!canGoForward}
-            onClick={() =>
-              setNavState((prev) =>
-                prev.index < prev.history.length - 1 ? { ...prev, index: prev.index + 1 } : prev
-              )
-            }
-          >
-            <ArrowRight size={14} strokeWidth={1.9} />
-          </button>
+          <div className="dash-keyblock-group dash-nav-arrow">
+            <button
+              type="button"
+              className="dash-keyblock-btn"
+              aria-label="Back"
+              title="Back"
+              disabled={!canGoBack}
+              onClick={() =>
+                setNavState((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev))
+              }
+            >
+              <ArrowLeft size={14} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              className="dash-keyblock-btn"
+              aria-label="Forward"
+              title="Forward"
+              disabled={!canGoForward}
+              onClick={() =>
+                setNavState((prev) =>
+                  prev.index < prev.history.length - 1 ? { ...prev, index: prev.index + 1 } : prev
+                )
+              }
+            >
+              <ArrowRight size={14} strokeWidth={1.9} />
+            </button>
+          </div>
         </div>
 
         <div className="dash-topbar-center" data-tauri-drag-region>
-          <span className="dash-topbar-dot" aria-hidden="true" />
-          {activeView === "friends" ? (
-            <Users size={15} strokeWidth={2} className="mobile-only-inline" aria-hidden="true" />
-          ) : (
-            <span className="dash-topbar-dot-initial mobile-only-inline" aria-hidden="true">
-              {activeView === "me"
-                ? initial
-                : (activeConversation?.peerProfile?.username || "D").charAt(0).toUpperCase()}
-            </span>
-          )}
-          <span className="dash-topbar-title">{topTitle}</span>
+          <svg
+            className="dash-brand-wordmark"
+            width="92"
+            height="22"
+            viewBox="0 0 120 28"
+            fill="none"
+            role="img"
+            aria-label="NEXUS"
+          >
+            <text
+              x="47"
+              y="22"
+              textAnchor="end"
+              fill="#FFFFFF"
+              fontFamily="Inter, Roboto, 'Segoe UI', system-ui, -apple-system, sans-serif"
+              fontSize="23"
+              fontWeight="800"
+              letterSpacing="0.8"
+            >
+              NE
+            </text>
+            <path
+              d="M50 6.2C54.2 6.2 56.2 11.4 60 14C63.8 16.6 65.8 21.8 70 21.8"
+              stroke="#FFFFFF"
+              strokeWidth="4.2"
+              strokeLinecap="round"
+            />
+            <path
+              d="M50 21.8C54.2 21.8 56.2 16.6 60 14C63.8 11.4 65.8 6.2 70 6.2"
+              stroke="#FFFFFF"
+              strokeWidth="4.2"
+              strokeLinecap="round"
+            />
+            <text
+              x="73"
+              y="22"
+              textAnchor="start"
+              fill="#FFFFFF"
+              fontFamily="Inter, Roboto, 'Segoe UI', system-ui, -apple-system, sans-serif"
+              fontSize="23"
+              fontWeight="800"
+              letterSpacing="0.8"
+            >
+              US
+            </text>
+          </svg>
         </div>
 
         <div className="dash-topbar-right">
-          <button
-            type="button"
-            className="dash-icon-btn"
-            aria-label="Message requests"
-            title="Message Requests"
-            onClick={() => navigate({ view: "friends", tab: "requests" })}
-          >
-            <Inbox size={14} strokeWidth={1.9} />
-          </button>
-          <button type="button" className="dash-icon-btn" aria-label="Help" title="Help">
-            <HelpCircle size={14} strokeWidth={1.9} />
-          </button>
-          <span className="dash-topbar-divider" aria-hidden="true" />
-          <WindowControls variant="circular" />
+          <div className="dash-topbar-util-group">
+            <button
+              type="button"
+              className="dash-icon-btn dash-icon-btn--sq"
+              aria-label="Message requests"
+              title="Message Requests"
+              onClick={() => navigate({ view: "friends", tab: "requests" })}
+            >
+              <Inbox size={15} strokeWidth={1.9} />
+            </button>
+            <span className="dash-topbar-util-sep" aria-hidden="true" />
+            <button type="button" className="dash-icon-btn dash-icon-btn--sq" aria-label="Help" title="Help">
+              <HelpCircle size={15} strokeWidth={1.9} />
+            </button>
+          </div>
+          <span className="dash-topbar-divider dash-topbar-divider--tapered" aria-hidden="true" />
+          <WindowControls variant="segmented" />
         </div>
       </header>
 
@@ -1306,10 +1436,8 @@ export function Dashboard({
                     <Users size={15} strokeWidth={1.9} />
                     <span>Friends</span>
                   </span>
-                  {incomingRequests.length > 0 ? (
+                  {incomingRequests.length > 0 && (
                     <span className="dash-dm-unread-pill">{incomingRequests.length}</span>
-                  ) : (
-                    activeView === "friends" && <span className="dash-active-dot" aria-hidden="true" />
                   )}
                 </button>
               </div>
@@ -1349,37 +1477,48 @@ export function Dashboard({
                     </button>
                   )}
 
-                  {showSelfDmRow && (
-                    <button
-                      type="button"
-                      className={`dash-dm-item ${activeView === "me" ? "is-active" : ""}`}
-                      onClick={() => navigate({ view: "me", tab: friendsTab })}
-                    >
-                      <div
-                        className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                        role="img"
-                        aria-label={`${displayName} avatar`}
+                  {showSelfDmRow && (() => {
+                    const lastSelf =
+                      mergedSelfMessages.length > 0
+                        ? mergedSelfMessages[mergedSelfMessages.length - 1]
+                        : null;
+                    const selfPreview = lastSelf
+                      ? lastSelf.text?.trim() ||
+                        lastSelf.attachments?.[0]?.name ||
+                        "Attachment"
+                      : "Saved space";
+                    const selfTimeMs = lastSelf ? getMessageCreatedMs(lastSelf) : null;
+                    const selfTime = selfTimeMs ? formatShortTime(selfTimeMs) : "";
+                    return (
+                      <button
+                        type="button"
+                        className={`dash-dm-item dash-dm-item--rich ${activeView === "me" ? "is-active" : ""}`}
+                        onClick={() => navigate({ view: "me", tab: friendsTab })}
                       >
-                        <span>{initial}</span>
-                        <span className="dash-online-dot" aria-hidden="true" />
-                      </div>
-                      <div className="dash-dm-item-meta">
-                        <span className="dash-dm-item-name">{displayName}</span>
-                        <span className="dash-dm-item-tag">(Me)</span>
-                      </div>
-                      {activeView === "me" ? (
-                        <span className="dash-active-dot" aria-hidden="true" />
-                      ) : (
-                        mergedSelfMessages.length > 0 && (
-                          <span className="dash-dm-count">{mergedSelfMessages.length}</span>
-                        )
-                      )}
-                    </button>
-                  )}
+                        <Avatar
+                          label={displayName}
+                          src={myAvatarUrl}
+                          className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
+                          online
+                          ariaLabel={`${displayName} avatar`}
+                        />
+                        <div className="dash-dm-item-col">
+                          <div className="dash-dm-item-top">
+                            <span className="dash-dm-item-name">{displayName}</span>
+                            <span className="dash-dm-item-tag">(Me)</span>
+                            {selfTime && <span className="dash-dm-item-time">{selfTime}</span>}
+                          </div>
+                          <div className="dash-dm-item-bottom">
+                            <span className="dash-dm-item-preview">{selfPreview}</span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })()}
 
                   {filteredSidebarConvos.map((conv) => {
                     const uname = conv.peerProfile?.username || "User";
-                    const init = uname.charAt(0).toUpperCase();
+                    const label = conv.nickname?.trim() || `@${uname}`;
                     const isActive = activeView === "dm" && activeConversationId === conv.id;
                     const isReq = conv.status === "pending" && conv.recipientUid === profile.uid;
                     const preview =
@@ -1395,15 +1534,15 @@ export function Dashboard({
                           navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })
                         }
                       >
-                        <div
+                        <Avatar
+                          label={conv.nickname || uname}
+                          src={conv.peerProfile?.avatarDataUrl}
                           className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                        >
-                          <span>{init}</span>
-                          {conv.peerOnline && <span className="dash-online-dot" aria-hidden="true" />}
-                        </div>
+                          online={conv.peerOnline}
+                        />
                         <div className="dash-dm-item-col">
                           <div className="dash-dm-item-top">
-                            <span className="dash-dm-item-name">@{uname}</span>
+                            <span className="dash-dm-item-name">{label}</span>
                             {isReq && <span className="dash-dm-req-tag">REQ</span>}
                             {conv.lastMessageAt > 0 && (
                               <span className="dash-dm-item-time">
@@ -1636,6 +1775,83 @@ export function Dashboard({
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
                       setMobileSidebarOpen(false);
+                      setDevicesModalOpen(true);
+                    }}
+                  >
+                    <Smartphone size={14} strokeWidth={2} />
+                    <span>Connected Devices</span>
+                  </button>
+
+                  {isAndroidClient() && (
+                    <button
+                      type="button"
+                      className="dash-popover-btn dash-popover-btn--left"
+                      onClick={() => {
+                        setSettingsOpen(false);
+                        setNotifPrefsOpen(false);
+                        setMobileSidebarOpen(false);
+                        setQrScannerOpen(true);
+                      }}
+                    >
+                      <QrCode size={14} strokeWidth={2} />
+                      <span>Scan QR Code</span>
+                    </button>
+                  )}
+
+                  {isDesktopTauri && (
+                    <>
+                      <button
+                        type="button"
+                        className="dash-popover-btn dash-popover-btn--left"
+                        aria-expanded={bgPrefsOpen}
+                        onClick={() => setBgPrefsOpen((p) => !p)}
+                      >
+                        <Power size={14} strokeWidth={2} />
+                        <span>Background</span>
+                      </button>
+
+                      {bgPrefsOpen && (
+                        <div className="dash-notif-prefs-box" role="radiogroup" aria-label="Window close behavior">
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={minimizeToTray}
+                            className={`dash-bg-option ${minimizeToTray ? "is-active" : ""}`}
+                            onClick={() => handleSetCloseBehavior(true)}
+                          >
+                            <span className="dash-bg-radio" aria-hidden="true" />
+                            <span className="dash-bg-copy">
+                              <strong>Minimize to tray</strong>
+                              <span>Keep running in background</span>
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={!minimizeToTray}
+                            className={`dash-bg-option ${!minimizeToTray ? "is-active" : ""}`}
+                            onClick={() => handleSetCloseBehavior(false)}
+                          >
+                            <span className="dash-bg-radio" aria-hidden="true" />
+                            <span className="dash-bg-copy">
+                              <strong>Quit completely</strong>
+                              <span>Stop everywhere on close</span>
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setBgPrefsOpen(false);
+                      setMobileSidebarOpen(false);
                       setUpdateModalOpen(true);
                     }}
                   >
@@ -1676,15 +1892,16 @@ export function Dashboard({
               )}
 
               <div className="dash-user-card">
+                <span className="dash-user-card-notch" aria-hidden="true" />
                 <div className="dash-user-identity">
-                  <div
-                    className="dash-avatar dash-avatar--sm dash-avatar--on-card"
-                    role="img"
-                    aria-label={`${displayName} avatar`}
-                  >
-                    <span>{initial}</span>
-                    <span className="dash-online-dot" aria-hidden="true" />
-                  </div>
+                  <Avatar
+                    label={displayName}
+                    src={myAvatarUrl}
+                    className="dash-avatar dash-avatar--sm dash-avatar--solid-white"
+                    online
+                    ariaLabel="Edit profile picture"
+                    onClick={() => setAvatarModalOpen(true)}
+                  />
                   <div className="dash-user-text">
                     <span className="dash-user-name">{displayName}</span>
                     <span className="dash-user-status">Online</span>
@@ -1736,7 +1953,20 @@ export function Dashboard({
         {/* 3 & 4. Main Workspace + Right Context Drawer */}
         <div className="dash-stage-wrap">
           <main className="dash-main">
-            {activeView === "friends" ? (
+            {vaultStatus === "needs_setup" ||
+            vaultStatus === "needs_unlock" ||
+            vaultStatus === "error" ? (
+              <VaultGatePanel
+                vaultStatus={vaultStatus}
+                vaultError={vaultError}
+                hasRecoveryKey={Boolean(vaultRecovery)}
+                onSetupVault={handleSetupVault}
+                onUnlockVault={handleUnlockVault}
+                onRecoverVault={handleRecoverVault}
+                onResetVault={handleResetVault}
+                onRetryVault={() => setVaultAttempt((a) => a + 1)}
+              />
+            ) : activeView === "friends" ? (
               <>
                 <div className="dash-main-header dash-friends-header">
                   <div className="dash-main-header-left">
@@ -1764,31 +1994,33 @@ export function Dashboard({
                       >
                         All
                       </button>
-                      <button
-                        role="tab"
-                        type="button"
-                        aria-selected={friendsTab === "pending"}
-                        className={`dash-seg-tab ${friendsTab === "pending" ? "is-active" : ""}`}
-                        onClick={() => navigate({ view: "friends", tab: "pending" })}
-                      >
-                        Pending
-                      </button>
-                      <button
-                        role="tab"
-                        type="button"
-                        aria-selected={friendsTab === "requests"}
-                        className={`dash-seg-tab dash-seg-tab--badge ${friendsTab === "requests" ? "is-active" : ""}`}
-                        onClick={() => navigate({ view: "friends", tab: "requests" })}
-                      >
-                        <span>Requests</span>
-                        {incomingRequests.length > 0 && (
-                          <span className="dash-tab-badge">{incomingRequests.length}</span>
-                        )}
-                      </button>
                     </div>
                   </div>
 
                   <div className="dash-main-header-right">
+                    <button
+                      type="button"
+                      className={`dash-circle-action dash-tooltip-btn dash-mobile-req-btn ${
+                        friendsTab === "requests" || friendsTab === "pending" ? "is-active" : ""
+                      }`}
+                      data-tooltip="Requests"
+                      aria-label="Pending requests"
+                      onClick={() => navigate({ view: "friends", tab: "requests" })}
+                    >
+                      <Inbox size={14} strokeWidth={1.9} />
+                      {incomingRequests.length > 0 && (
+                        <span className="dash-action-dot" aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-circle-action dash-tooltip-btn"
+                      data-tooltip="New DM"
+                      aria-label="New direct message"
+                      onClick={() => navigate({ view: "friends", tab: "add" })}
+                    >
+                      <MessageSquarePlus size={14.5} strokeWidth={1.9} />
+                    </button>
                     <button
                       type="button"
                       className={`dash-primary-pill ${friendsTab === "add" ? "is-active-tab" : ""}`}
@@ -1902,10 +2134,23 @@ export function Dashboard({
 
                 {friendsTab === "pending" && (
                   <section role="tabpanel" className="dash-friends-panel">
-                    <div className="dash-all-header">
-                      <span className="dash-label-caps dash-tabular">
-                        OUTGOING PENDING — {outgoingPending.length}
-                      </span>
+                    <div className="dash-req-bar">
+                      <span className="dash-req-bar-label">OUTGOING REQUESTS</span>
+                      <div className="dash-req-bar-tabs">
+                        <button
+                          type="button"
+                          className="dash-req-tab"
+                          onClick={() => navigate({ view: "friends", tab: "requests" })}
+                        >
+                          <span>Incoming</span>
+                          <span className="dash-req-tab-count">{incomingRequests.length}</span>
+                        </button>
+                        <span className="dash-req-tab-sep" aria-hidden="true">|</span>
+                        <button type="button" className="dash-req-tab is-active">
+                          <span>Outgoing</span>
+                          <span className="dash-req-tab-count">{outgoingPending.length}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {outgoingPending.length > 0 ? (
@@ -1930,10 +2175,23 @@ export function Dashboard({
 
                 {friendsTab === "requests" && (
                   <section role="tabpanel" className="dash-friends-panel">
-                    <div className="dash-all-header">
-                      <span className="dash-label-caps dash-tabular">
-                        INCOMING REQUESTS — {incomingRequests.length}
-                      </span>
+                    <div className="dash-req-bar">
+                      <span className="dash-req-bar-label">INCOMING REQUESTS</span>
+                      <div className="dash-req-bar-tabs">
+                        <button type="button" className="dash-req-tab is-active">
+                          <span>Incoming</span>
+                          <span className="dash-req-tab-count">{incomingRequests.length}</span>
+                        </button>
+                        <span className="dash-req-tab-sep" aria-hidden="true">|</span>
+                        <button
+                          type="button"
+                          className="dash-req-tab"
+                          onClick={() => navigate({ view: "friends", tab: "pending" })}
+                        >
+                          <span>Outgoing</span>
+                          <span className="dash-req-tab-count">{outgoingPending.length}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {incomingRequests.length > 0 ? (
@@ -2054,6 +2312,7 @@ export function Dashboard({
                 uid={profile.uid}
                 displayName={displayName}
                 initial={initial}
+                avatarDataUrl={myAvatarUrl}
                 messages={mergedSelfMessages}
                 vaultStatus={vaultStatus}
                 vaultKey={vaultKey}
@@ -2083,6 +2342,7 @@ export function Dashboard({
                 key={activeConversation.id}
                 myUid={profile.uid}
                 myDisplayName={displayName}
+                myAvatarUrl={myAvatarUrl}
                 conversation={activeConversation}
                 vaultKey={vaultKey}
                 infoPanelOpen={dmInfoOpen}
@@ -2098,30 +2358,22 @@ export function Dashboard({
                 focusMessageId={focusMessageId}
                 onFocusHandled={() => setFocusMessageId(null)}
               />
+            ) : vaultStatus !== "unlocked" ? (
+              <VaultGatePanel
+                vaultStatus={vaultStatus}
+                vaultError={vaultError}
+                hasRecoveryKey={Boolean(vaultRecovery)}
+                onSetupVault={handleSetupVault}
+                onUnlockVault={handleUnlockVault}
+                onRecoverVault={handleRecoverVault}
+                onResetVault={handleResetVault}
+                onRetryVault={() => setVaultAttempt((a) => a + 1)}
+              />
             ) : (
               <div className="dash-vault-gate">
                 <div className="dash-vault-loading">
-                  {vaultStatus === "unlocked" ? (
-                    <>
-                      <Loader2 size={16} className="is-spinning" />
-                      <span>Loading conversation...</span>
-                    </>
-                  ) : (
-                    <article className="dash-vault-card">
-                      <div className="dash-empty-icon-well">
-                        <Lock size={18} strokeWidth={1.9} />
-                      </div>
-                      <h2>Unlock vault to open this chat</h2>
-                      <p>Open Saved Space (Me) once to unlock your trusted device key.</p>
-                      <button
-                        type="button"
-                        className="dash-primary-pill"
-                        onClick={() => navigate({ view: "me", tab: friendsTab })}
-                      >
-                        Go to Unlock
-                      </button>
-                    </article>
-                  )}
+                  <Loader2 size={16} className="is-spinning" />
+                  <span>Loading conversation...</span>
                 </div>
               </div>
             )}
@@ -2139,55 +2391,72 @@ export function Dashboard({
           >
             <div className="dash-context-drawer-inner">
               {activeView === "friends" ? (
-                <aside aria-label="Active now" className="dash-context-panel">
+                <aside aria-label="Quick connect" className="dash-context-panel dash-qc-panel">
                   <div className="dash-context-header">
-                    <h2 className="dash-headline-md">Active Now</h2>
-                    <span className="dash-quiet-dot" aria-hidden="true" />
+                    <h2 className="dash-headline-md">Quick Connect</h2>
+                    <span className="dash-qc-dot" aria-hidden="true" />
                   </div>
 
-                  {onlineFriends.length > 0 ? (
-                    <div className="dash-pinned-list">
-                      {onlineFriends.map((c) => {
-                        const uname = c.peerProfile?.username || "User";
-                        return (
-                          <button
-                            key={c.id}
-                            type="button"
-                            className="dash-active-now-row"
-                            onClick={() =>
-                              navigate({ view: "dm", tab: friendsTab, conversationId: c.id })
-                            }
-                          >
-                            <div className="dash-avatar dash-avatar--sm dash-avatar--on-card">
-                              <span>{uname.charAt(0).toUpperCase()}</span>
-                              <span className="dash-online-dot" aria-hidden="true" />
-                            </div>
-                            <div className="dash-friend-row-copy">
-                              <span className="dash-friend-row-name">@{uname}</span>
-                              <span className="dash-friend-row-sub">Online · Tap to chat</span>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <article className="dash-quiet-card">
-                      <div className="dash-quiet-icon-well">
-                        <Activity size={16} strokeWidth={1.8} aria-hidden="true" />
+                  <div className="dash-qc-handle-card">
+                    <span className="dash-label-caps">YOUR HANDLE</span>
+                    <div className="dash-qc-handle-row">
+                      <div className="dash-qc-handle-copy">
+                        <span className="dash-qc-handle-name">@{profile.username}</span>
+                        <span className="dash-qc-handle-url">nexus.chat/u/{profile.username}</span>
                       </div>
-                      <h3>It&apos;s quiet for now...</h3>
-                      <p>When a friend comes online, they&apos;ll appear here for instant E2EE chat.</p>
-                    </article>
-                  )}
+                      <span className="dash-ci-safety-sep" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className="dash-qc-copy-btn"
+                        aria-label="Copy invite link"
+                        title="Copy handle link"
+                        onClick={handleCopyProfileLink}
+                      >
+                        {copiedHandle ? (
+                          <Check size={14} strokeWidth={2.2} />
+                        ) : (
+                          <Copy size={14} strokeWidth={1.9} />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="dash-qc-divider">
+                    <button
+                      type="button"
+                      className="dash-qc-row"
+                      onClick={() =>
+                        navigate({
+                          view: "friends",
+                          tab: incomingRequests.length > 0 ? "requests" : outgoingPending.length > 0 ? "pending" : "requests",
+                        })
+                      }
+                    >
+                      <span className="dash-qc-row-left">
+                        <Inbox size={15} strokeWidth={1.9} aria-hidden="true" />
+                        <span>Pending Requests</span>
+                      </span>
+                      <span className="dash-qc-row-count dash-tabular">
+                        {incomingRequests.length + outgoingPending.length}
+                      </span>
+                    </button>
+                  </div>
                 </aside>
               ) : activeView === "me" ? (
                 <SelfDmInfoPanel
                   displayName={displayName}
                   username={profile.username}
                   initial={initial}
+                  avatarDataUrl={myAvatarUrl}
                   messages={mergedSelfMessages}
                   hasRecoveryKey={Boolean(vaultRecovery)}
                   recoveryKeyId={vaultRecovery?.keyId}
+                  onEditAvatar={() => setAvatarModalOpen(true)}
+                  onClosePanel={() => setSavedSpaceOpen(false)}
+                  onSaveNickname={async (nick) => {
+                    await setConversationNickname(profile.uid, "self", nick);
+                    emitUiHint("Updated", nick ? `Renamed Saved Space to ${nick}.` : "Reset Saved Space name.");
+                  }}
                   onOpenRecoveryModal={() => {
                     setFreshRecoveryKey(null);
                     setRecoveryModalOpen(true);
@@ -2216,6 +2485,11 @@ export function Dashboard({
                     messages={activeDmMessages}
                     safetyFingerprint={activeDmFingerprint}
                     peerHasKey={activeDmPeerHasKey}
+                    onClosePanel={() => setDmInfoOpen(false)}
+                    onSaveNickname={async (nick) => {
+                      await setConversationNickname(profile.uid, activeConversation.id, nick);
+                      emitUiHint("Updated", nick ? `Private nickname set to ${nick}.` : "Nickname cleared.");
+                    }}
                     onToggleMute={() => {
                       const convId = activeConversation.id;
                       const prevMuted = activeConversation.muted;
@@ -2358,6 +2632,27 @@ export function Dashboard({
         />
       )}
 
+      {avatarModalOpen && (
+        <AvatarCropModal
+          currentAvatarUrl={myAvatarUrl}
+          displayLabel={displayName}
+          onClose={() => setAvatarModalOpen(false)}
+          onSave={async (dataUrl) => {
+            await updateMyAvatar(
+              profile.uid,
+              profile.username,
+              profile.usernameLower,
+              dataUrl
+            );
+            setMyAvatarUrl(dataUrl);
+            emitUiHint(
+              dataUrl ? "Avatar updated" : "Avatar removed",
+              dataUrl ? "Synced across Desktop & Android." : "Reverted to initial avatar."
+            );
+          }}
+        />
+      )}
+
       {updateModalOpen && (
         <UpdateModal
           currentVersion={appVersion}
@@ -2365,6 +2660,26 @@ export function Dashboard({
           onClose={() => setUpdateModalOpen(false)}
           onUpdateFound={(info) => {
             setAvailableUpdate(info.updateAvailable ? info : null);
+          }}
+        />
+      )}
+
+      {devicesModalOpen && (
+        <ConnectedDevicesModal
+          onClose={() => setDevicesModalOpen(false)}
+          onOpenQrScanner={() => {
+            setDevicesModalOpen(false);
+            setQrScannerOpen(true);
+          }}
+        />
+      )}
+
+      {qrScannerOpen && (
+        <QrScannerModal
+          onClose={() => setQrScannerOpen(false)}
+          onApproved={(deviceLabel) => {
+            setQrScannerOpen(false);
+            emitUiHint("Device linked", `Signed in on ${deviceLabel}.`);
           }}
         />
       )}

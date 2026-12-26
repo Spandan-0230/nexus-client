@@ -5,7 +5,6 @@ import {
   File,
   FileText,
   Film,
-  Music,
   RefreshCw,
   X,
 } from "lucide-react";
@@ -14,15 +13,26 @@ import {
   formatFileSize,
   type AttachmentMeta,
 } from "../services/chatSync";
+import { downloadEncryptedDmMedia } from "../services/dmService";
 import { CodeBlockCard, RichMessageBody } from "./RichMessageBody";
+import { VoiceNotePlayer } from "./VoiceNotePlayer";
 
 interface AttachmentPreviewProps {
   uid: string;
   vaultKey: CryptoKey;
   attachment: AttachmentMeta;
+  /** When set, fetches & decrypts from `conversations/{conversationId}/media` using ECDH shared key. */
+  conversationId?: string;
+  peerUid?: string;
 }
 
-export function AttachmentPreview({ uid, vaultKey, attachment }: AttachmentPreviewProps) {
+export function AttachmentPreview({
+  uid,
+  vaultKey,
+  attachment,
+  conversationId,
+  peerUid,
+}: AttachmentPreviewProps) {
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
@@ -36,7 +46,12 @@ export function AttachmentPreview({ uid, vaultKey, attachment }: AttachmentPrevi
     setStatus("loading");
     setErrorMsg(null);
 
-    void downloadEncryptedMedia(uid, vaultKey, attachment)
+    const fetcher =
+      conversationId && peerUid
+        ? downloadEncryptedDmMedia(uid, vaultKey, conversationId, peerUid, attachment)
+        : downloadEncryptedMedia(uid, vaultKey, attachment);
+
+    void fetcher
       .then(async (blob) => {
         if (!active) return;
         createdUrl = URL.createObjectURL(blob);
@@ -58,7 +73,7 @@ export function AttachmentPreview({ uid, vaultKey, attachment }: AttachmentPrevi
       active = false;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [uid, vaultKey, attachment.id, attempt]);
+  }, [uid, vaultKey, attachment.id, conversationId, peerUid, attempt]);
 
   useEffect(() => {
     if (!lightboxOpen) return;
@@ -201,23 +216,12 @@ export function AttachmentPreview({ uid, vaultKey, attachment }: AttachmentPrevi
 
   if (attachment.kind === "audio" && objectUrl) {
     return (
-      <div className="att-audio-card">
-        <div className="att-media-footer">
-          <Music size={13} strokeWidth={2} />
-          <span className="att-name">{attachment.name}</span>
-          <span className="att-meta">{formatFileSize(attachment.size)}</span>
-          <button
-            type="button"
-            className="att-action-btn"
-            title="Download"
-            aria-label={`Download ${attachment.name}`}
-            onClick={handleDownload}
-          >
-            <Download size={12} strokeWidth={2} />
-          </button>
-        </div>
-        <audio src={objectUrl} controls preload="metadata" className="att-audio" />
-      </div>
+      <VoiceNotePlayer
+        src={objectUrl}
+        name={attachment.name}
+        sizeLabel={formatFileSize(attachment.size)}
+        onDownload={handleDownload}
+      />
     );
   }
 

@@ -179,6 +179,86 @@ function drawCornerBadge(
   ctx.restore();
 }
 
+export async function generateNotificationBadgeWithAvatar(opts: {
+  category: NotificationCategory;
+  senderName?: string;
+  groupName?: string;
+  avatarUrl?: string | null;
+}): Promise<GeneratedBadge | null> {
+  if (typeof document === "undefined") return null;
+  const safeUrl =
+    opts.avatarUrl &&
+    opts.avatarUrl.length >= 32 &&
+    opts.avatarUrl.length <= 80_000 &&
+    /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(opts.avatarUrl)
+      ? opts.avatarUrl
+      : null;
+  if (!safeUrl || opts.category === "system") {
+    return generateNotificationBadge(opts);
+  }
+
+  const key = sanitizeKey(`v3_pfp_${opts.category}_${hashString(safeUrl).toString(16)}`);
+  const cached = badgeCache.get(key);
+  if (cached) return { key, pngBase64: cached };
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("decode failed"));
+      el.src = safeUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = BADGE_SIZE;
+    canvas.height = BADGE_SIZE;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return generateNotificationBadge(opts);
+
+    const s = BADGE_SIZE;
+    const half = s * 0.5;
+    const r = s * 0.46;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(half, half, r, 0, Math.PI * 2);
+    ctx.clip();
+    const scale = Math.max((r * 2) / img.naturalWidth, (r * 2) / img.naturalHeight);
+    const dw = img.naturalWidth * scale;
+    const dh = img.naturalHeight * scale;
+    ctx.drawImage(img, half - dw / 2, half - dh / 2, dw, dh);
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(half, half, r, 0, Math.PI * 2);
+    ctx.lineWidth = s * 0.025;
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.stroke();
+
+    if (opts.category !== "message") {
+      const cornerKind =
+        opts.category === "group_message"
+          ? "groups"
+          : opts.category === "friend_request_received"
+            ? "request_in"
+            : opts.category === "friend_request_accepted"
+              ? "request_ok"
+              : opts.category === "friend_request_declined"
+                ? "request_no"
+                : "request_out";
+      drawCornerBadge(ctx, s, cornerKind);
+    }
+
+    const dataUrl = canvas.toDataURL("image/png");
+    const prefix = "data:image/png;base64,";
+    if (!dataUrl.startsWith(prefix)) return generateNotificationBadge(opts);
+    const pngBase64 = dataUrl.slice(prefix.length);
+    cacheBadge(key, pngBase64);
+    return { key, pngBase64 };
+  } catch {
+    return generateNotificationBadge(opts);
+  }
+}
+
 export function generateNotificationBadge(opts: {
   category: NotificationCategory;
   senderName?: string;

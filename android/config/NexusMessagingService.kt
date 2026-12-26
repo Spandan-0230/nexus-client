@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -61,6 +63,7 @@ class NexusMessagingService : FirebaseMessagingService() {
     const val PREFS_NOTIF = "nexus_notif_prefs"
     const val KEY_NOTIF_JSON = "prefs_json"
     const val PREFS_NOTIF_KEYS = "nexus_notif_keys"
+    const val PREFS_NOTIF_AVATARS = "nexus_notif_avatars"
     const val PREFS_DELIVERED = "nexus_notif_delivered"
     private const val KEY_DELIVERED_LIST = "ids"
     private const val MAX_DELIVERED_IDS = 200
@@ -104,12 +107,30 @@ class NexusMessagingService : FirebaseMessagingService() {
       return (h and 0x7FFFFFFFL).toInt()
     }
 
+    fun saveConversationAvatar(context: Context, convId: String, avatarDataUrl: String) {
+      if (!TARGET_PATTERN.matches(convId)) return
+      val clean = avatarDataUrl.trim()
+      val prefs = context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE)
+      if (clean.isEmpty()) {
+        prefs.edit().remove(convId).apply()
+        return
+      }
+      if (clean.length in 32..80_000 && clean.startsWith("data:image/")) {
+        prefs.edit().putString(convId, clean).apply()
+      }
+    }
+
+    fun loadConversationAvatar(context: Context, convId: String): String? {
+      if (convId.isEmpty()) return null
+      return context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE)
+        .getString(convId, null)
+    }
+
     /**
-     * Renders a crisp 256×256 full-bleed dark-monochrome initial avatar so Android 12–15's
-     * Conversation template masks it edge-to-edge into the exact squircle/circle PFP shape
-     * (matching WhatsApp/Telegram/Instagram conversation notifications), with tight glyph centering.
+     * Renders a crisp 256×256 subtly rounded square avatar (16% corner radius, hairline border).
+     * Uses the cached real user PFP bitmap when available, falling back to the initial avatar.
      */
-    fun renderAvatarBitmap(label: String, category: String): Bitmap {
+    fun renderAvatarBitmap(label: String, category: String, avatarDataUrl: String? = null): Bitmap {
       val size = 256
       val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
       val canvas = Canvas(bmp)
@@ -121,6 +142,46 @@ class NexusMessagingService : FirebaseMessagingService() {
 
       val cornerRadius = size * 0.16f
       val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
+
+      if (!avatarDataUrl.isNullOrEmpty() && category != "system") {
+        try {
+          val commaIdx = avatarDataUrl.indexOf(',')
+          if (commaIdx > 0 && avatarDataUrl.startsWith("data:image/")) {
+            val rawBytes = Base64.decode(avatarDataUrl.substring(commaIdx + 1), Base64.DEFAULT)
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+              val side = minOf(decoded.width, decoded.height)
+              val sx = (decoded.width - side) / 2
+              val sy = (decoded.height - side) / 2
+              val square = Bitmap.createBitmap(decoded, sx, sy, side, side)
+              val scaled = Bitmap.createScaledBitmap(square, size, size, true)
+              val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+              }
+              canvas.drawRoundRect(rect, cornerRadius, cornerRadius, imgPaint)
+              val borderStroke = size * 0.014f
+              val borderHalf = borderStroke * 0.5f
+              val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = borderStroke
+                color = 0x2EFFFFFF
+              }
+              canvas.drawRoundRect(
+                RectF(borderHalf, borderHalf, size - borderHalf, size - borderHalf),
+                cornerRadius - borderHalf,
+                cornerRadius - borderHalf,
+                borderPaint
+              )
+              if (square !== decoded) square.recycle()
+              if (scaled !== square) scaled.recycle()
+              decoded.recycle()
+              return bmp
+            }
+          }
+        } catch (_: Exception) {
+          // Fall through cleanly to crisp initial avatar
+        }
+      }
       val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = if (category == "system") {
           LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), 0xFF23242B.toInt(), 0xFF0A0A0D.toInt(), Shader.TileMode.CLAMP)
@@ -298,6 +359,7 @@ class NexusMessagingService : FirebaseMessagingService() {
 
     fun clearAllNotificationState(context: Context) {
       context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
       try {
@@ -701,7 +763,11 @@ class NexusMessagingService : FirebaseMessagingService() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    val avatarBmp = renderAvatarBitmap(senderName, category)
+    val avatarBmp = renderAvatarBitmap(
+      senderName,
+      category,
+      loadConversationAvatar(applicationContext, conversationId)
+    )
     val builder = NotificationCompat.Builder(applicationContext, channelId)
       .setSmallIcon(smallIcon)
       .setContentTitle(title)

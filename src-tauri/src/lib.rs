@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(not(target_os = "android"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
@@ -17,6 +17,47 @@ mod win_notifications;
 
 struct OAuthSessionState {
     session_seq: Arc<AtomicU64>,
+}
+
+struct DesktopClosePrefs {
+    minimize_to_tray: AtomicBool,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_close_pref(app: &AppHandle) -> bool {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let path = dir.join("close_behavior.txt");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            return raw.trim() != "exit";
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn save_close_pref(app: &AppHandle, minimize_to_tray: bool) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("close_behavior.txt");
+        let _ = std::fs::write(path, if minimize_to_tray { "tray" } else { "exit" });
+    }
+}
+
+#[tauri::command]
+fn get_minimize_to_tray(state: State<'_, DesktopClosePrefs>) -> bool {
+    state.minimize_to_tray.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(
+    _app: AppHandle,
+    state: State<'_, DesktopClosePrefs>,
+    enabled: bool,
+) -> bool {
+    state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    save_close_pref(&_app, enabled);
+    enabled
 }
 
 #[derive(Serialize)]
@@ -677,11 +718,19 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.on_window_event(|window, event| {
-        // Hide to system tray on close so live notifications keep firing in the background
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             if window.label() == "main" {
-                let _ = window.hide();
-                api.prevent_close();
+                let minimize = window
+                    .app_handle()
+                    .state::<DesktopClosePrefs>()
+                    .minimize_to_tray
+                    .load(Ordering::Relaxed);
+                if minimize {
+                    let _ = window.hide();
+                    api.prevent_close();
+                } else {
+                    window.app_handle().exit(0);
+                }
             }
         }
     });
@@ -690,7 +739,17 @@ pub fn run() {
         .manage(OAuthSessionState {
             session_seq: Arc::new(AtomicU64::new(0)),
         })
+        .manage(DesktopClosePrefs {
+            minimize_to_tray: AtomicBool::new(true),
+        })
         .setup(|_app| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let saved = load_close_pref(_app.handle());
+                _app.state::<DesktopClosePrefs>()
+                    .minimize_to_tray
+                    .store(saved, Ordering::Relaxed);
+            }
             #[cfg(target_os = "windows")]
             {
                 configure_desktop_webview(_app);
@@ -709,7 +768,9 @@ pub fn run() {
             send_desktop_notification,
             get_app_version,
             check_app_update,
-            install_app_update
+            install_app_update,
+            get_minimize_to_tray,
+            set_minimize_to_tray
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexus client");

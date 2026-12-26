@@ -1,0 +1,245 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowUp, Trash2 } from "lucide-react";
+
+interface VoiceRecorderBarProps {
+  onSend: (file: File) => void;
+  onCancel: () => void;
+  onError: (msg: string) => void;
+}
+
+const MAX_RECORD_MS = 5 * 60 * 1000;
+const METER_BARS = 18;
+
+function pickAudioMime(): { mimeType: string; ext: string } {
+  if (typeof MediaRecorder === "undefined") {
+    return { mimeType: "", ext: "webm" };
+  }
+  const candidates = [
+    { mimeType: "audio/webm;codecs=opus", ext: "webm" },
+    { mimeType: "audio/webm", ext: "webm" },
+    { mimeType: "audio/mp4", ext: "m4a" },
+    { mimeType: "audio/ogg;codecs=opus", ext: "ogg" },
+  ];
+  for (const c of candidates) {
+    if (typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(c.mimeType)) {
+      return c;
+    }
+  }
+  return { mimeType: "", ext: "webm" };
+}
+
+function formatTimer(ms: number): string {
+  const totalSecs = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBarProps) {
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [levels, setLevels] = useState<number[]>(() => Array(METER_BARS).fill(0.18));
+  const [ready, setReady] = useState(false);
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
+  const actionRef = useRef<"send" | "cancel">("cancel");
+  const startMsRef = useRef<number>(0);
+  const mimeRef = useRef<{ mimeType: string; ext: string }>({ mimeType: "audio/webm", ext: "webm" });
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  const cleanupMedia = () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const start = async () => {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof MediaRecorder === "undefined"
+      ) {
+        onError("Voice recording is not supported on this device.");
+        onCancel();
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (cancelled) {
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        streamRef.current = stream;
+
+        const chosen = pickAudioMime();
+        mimeRef.current = chosen;
+        const recorder = chosen.mimeType
+          ? new MediaRecorder(stream, { mimeType: chosen.mimeType })
+          : new MediaRecorder(stream);
+        recorderRef.current = recorder;
+        chunksRef.current = [];
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+        };
+
+        recorder.onstop = () => {
+          const action = actionRef.current;
+          const recordedType = chosen.mimeType || recorder.mimeType || "audio/webm";
+          const blob = new Blob(chunksRef.current, { type: recordedType });
+          chunksRef.current = [];
+          cleanupMedia();
+          if (action === "send" && blob.size > 0) {
+            const file = new File(
+              [blob],
+              `voice-message-${Date.now()}.${chosen.ext}`,
+              { type: recordedType }
+            );
+            onSend(file);
+          } else {
+            onCancel();
+          }
+        };
+
+        // Live level meter via Web Audio AnalyserNode (optional; degrades gracefully)
+        try {
+          const ctx = new AudioContext();
+          audioCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          src.connect(analyser);
+          const buf = new Uint8Array(analyser.frequencyBinCount);
+          let lastSample = 0;
+          const tick = (now: number) => {
+            if (cancelled) return;
+            if (now - lastSample > 65) {
+              lastSample = now;
+              analyser.getByteFrequencyData(buf);
+              let sum = 0;
+              for (let i = 0; i < buf.length; i += 1) sum += buf[i];
+              const avg = sum / Math.max(1, buf.length * 255);
+              const val = Math.min(1, Math.max(0.16, avg * 2.8));
+              setLevels((prev) => [...prev.slice(1), val]);
+            }
+            rafRef.current = requestAnimationFrame(tick);
+          };
+          rafRef.current = requestAnimationFrame(tick);
+        } catch {
+          // AudioContext unavailable; timer still works
+        }
+
+        recorder.start(200);
+        startMsRef.current = Date.now();
+        setReady(true);
+      } catch (err) {
+        cleanupMedia();
+        const msg =
+          err instanceof DOMException && err.name === "NotAllowedError"
+            ? "Microphone permission was denied."
+            : "Could not access microphone.";
+        onError(msg);
+        onCancel();
+      }
+    };
+
+    void start();
+
+    const interval = window.setInterval(() => {
+      if (!startMsRef.current) return;
+      const ms = Date.now() - startMsRef.current;
+      setElapsedMs(ms);
+      if (ms >= MAX_RECORD_MS && recorderRef.current?.state === "recording") {
+        actionRef.current = "send";
+        recorderRef.current.stop();
+      }
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        actionRef.current = "cancel";
+        try {
+          recorderRef.current.stop();
+        } catch {
+          cleanupMedia();
+        }
+      } else {
+        cleanupMedia();
+      }
+    };
+  }, []);
+
+  const handleDiscard = () => {
+    actionRef.current = "cancel";
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    } else {
+      cleanupMedia();
+      onCancel();
+    }
+  };
+
+  const handleFinishSend = () => {
+    actionRef.current = "send";
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+  };
+
+  return (
+    <div className="nx-rec-bar" role="region" aria-label="Recording voice message">
+      <button
+        type="button"
+        className="nx-composer-icon-btn nx-rec-cancel"
+        aria-label="Discard voice message"
+        title="Discard"
+        onClick={handleDiscard}
+      >
+        <Trash2 size={15} strokeWidth={1.9} />
+      </button>
+
+      <div className="nx-rec-status">
+        <span className="nx-rec-dot" aria-hidden="true" />
+        <span className="nx-rec-timer">{formatTimer(elapsedMs)}</span>
+      </div>
+
+      <div className="nx-rec-meter" aria-hidden="true">
+        {levels.map((lvl, idx) => (
+          <span
+            key={idx}
+            className="nx-rec-bar-tick"
+            style={{ height: `${Math.round(lvl * 100)}%` }}
+          />
+        ))}
+      </div>
+
+      <button
+        type="button"
+        className="dash-dm-send-btn"
+        disabled={!ready}
+        aria-label="Send voice message"
+        title="Send voice message"
+        onClick={handleFinishSend}
+      >
+        <ArrowUp size={15} strokeWidth={2.4} />
+      </button>
+    </div>
+  );
+}

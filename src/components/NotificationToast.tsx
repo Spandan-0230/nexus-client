@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Info, Lock, Send, UserCheck, UserPlus, Users, UserX, X } from "lucide-react";
+import { Info, Send, UserCheck, UserPlus, Users, UserX, X } from "lucide-react";
 import {
   dismissToast as dismissServiceToast,
   formatNotificationTime,
@@ -21,6 +21,7 @@ interface DisplayToast {
   category: NotificationCategory;
   actionTarget?: string;
   senderUsername?: string;
+  senderAvatarUrl?: string | null;
   groupName?: string;
   title: string;
   body: string;
@@ -120,6 +121,13 @@ function ToastCard({
       : item.body;
 
   const renderAvatar = () => {
+    if (
+      item.senderAvatarUrl &&
+      /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(item.senderAvatarUrl) &&
+      (item.category === "message" || item.category === "friend_request_received" || item.category === "friend_request_accepted")
+    ) {
+      return <img src={item.senderAvatarUrl} alt="" className="nx-toast-avatar-img" draggable={false} />;
+    }
     switch (item.category) {
       case "group_message":
         return <Users size={14} strokeWidth={2.1} />;
@@ -163,11 +171,12 @@ function ToastCard({
       <div className="nx-toast-body">
         <div className="nx-toast-head">
           <span className="nx-toast-title">{item.title}</span>
-          {item.encrypted && (
-            <Lock size={10} strokeWidth={2.2} className="nx-toast-lock" aria-hidden="true" />
+          {item.category === "group_message" && catLabel && (
+            <span className="nx-toast-cat">{catLabel}</span>
           )}
-          {catLabel && <span className="nx-toast-cat">{catLabel}</span>}
-          {timeLabel && <span className="nx-toast-time">{timeLabel}</span>}
+          {timeLabel && item.source === "service" && (
+            <span className="nx-toast-time">{timeLabel}</span>
+          )}
         </div>
         <span className="nx-toast-preview">{previewText}</span>
       </div>
@@ -242,6 +251,7 @@ export function NotificationToast({
       category: t.category,
       actionTarget: t.actionTarget || t.conversationId,
       senderUsername: t.senderUsername || undefined,
+      senderAvatarUrl: t.senderAvatarUrl ?? null,
       groupName: t.groupName,
       title: t.title || t.senderUsername,
       body: t.body,

@@ -19,7 +19,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import { generateNotificationBadge } from "./badgeGenerator";
+import { generateNotificationBadge, generateNotificationBadgeWithAvatar } from "./badgeGenerator";
 
 export type NotificationCategory =
   | "message"
@@ -47,6 +47,7 @@ export interface ToastNotification {
   actionTarget: string;
   senderUid: string;
   senderUsername: string;
+  senderAvatarUrl?: string | null;
   groupName?: string;
   title: string;
   body: string;
@@ -58,6 +59,7 @@ export interface IncomingMessageNotificationInput {
   conversationId: string;
   senderUid: string;
   senderUsername: string;
+  senderAvatarUrl?: string | null;
   currentUid: string;
   previewText: string;
   sentAtMs?: number;
@@ -71,6 +73,7 @@ export interface IncomingGroupMessageNotificationInput {
   groupName: string;
   senderUid: string;
   senderUsername: string;
+  senderAvatarUrl?: string | null;
   currentUid: string;
   previewText: string;
   sentAtMs?: number;
@@ -88,6 +91,7 @@ export interface NotificationEventInput {
   actionTarget?: string;
   senderUid?: string;
   senderUsername?: string;
+  senderAvatarUrl?: string | null;
   groupName?: string;
   sentAtMs?: number;
   isConversationMutedRemote?: boolean;
@@ -633,7 +637,8 @@ function dispatchOsNotification(
   dedupeTag: string,
   senderName?: string,
   groupName?: string,
-  messageId?: string
+  messageId?: string,
+  senderAvatarUrl?: string | null
 ): void {
   const androidBridge = getAndroidBridge();
   const androidTitle =
@@ -676,24 +681,37 @@ function dispatchOsNotification(
 
   // Native Desktop OS notification bar (Windows WinRT Toast with Nexus AUMID — zero PowerShell)
   if (isTauriDesktop()) {
-    const badge = generateNotificationBadge({
-      category,
-      senderName: senderName || title,
-      groupName,
-    });
-    void invoke("send_desktop_notification", {
-      title,
-      body,
-      category,
-      groupName: groupName || null,
-      senderName: senderName || null,
-      target,
-      sentAtMs: Math.round(sentAtMs),
-      tag: dedupeTag,
-      badgeKey: badge?.key ?? null,
-      badgePngBase64: badge?.pngBase64 ?? null,
-      silent: true,
-    }).catch(() => undefined);
+    const sendToast = (badge: { key: string; pngBase64: string } | null) => {
+      void invoke("send_desktop_notification", {
+        title,
+        body,
+        category,
+        groupName: groupName || null,
+        senderName: senderName || null,
+        target,
+        sentAtMs: Math.round(sentAtMs),
+        tag: dedupeTag,
+        badgeKey: badge?.key ?? null,
+        badgePngBase64: badge?.pngBase64 ?? null,
+        silent: true,
+      }).catch(() => undefined);
+    };
+    if (senderAvatarUrl) {
+      void generateNotificationBadgeWithAvatar({
+        category,
+        senderName: senderName || title,
+        groupName,
+        avatarUrl: senderAvatarUrl,
+      }).then(sendToast);
+    } else {
+      sendToast(
+        generateNotificationBadge({
+          category,
+          senderName: senderName || title,
+          groupName,
+        })
+      );
+    }
     return;
   }
 
@@ -783,6 +801,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
     actionTarget,
     senderUid: input.senderUid || "",
     senderUsername: cleanSender,
+    ...(input.senderAvatarUrl ? { senderAvatarUrl: input.senderAvatarUrl } : {}),
     ...(cleanGroup ? { groupName: cleanGroup } : {}),
     title: input.title,
     body,
@@ -813,7 +832,8 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
       tag,
       cleanSender || undefined,
       cleanGroup,
-      rawMsgId
+      rawMsgId,
+      input.senderAvatarUrl
     );
   }
 
@@ -835,6 +855,7 @@ export function notifyIncomingMessage(
     actionTarget: input.conversationId,
     senderUid: input.senderUid,
     senderUsername: cleanUsername,
+    senderAvatarUrl: input.senderAvatarUrl,
     sentAtMs: input.sentAtMs,
     isInitialSnapshot: input.isInitialSnapshot,
     isConversationMutedRemote: input.isConversationMutedRemote,

@@ -4,6 +4,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -19,18 +21,24 @@ import {
   Clock,
   Copy,
   CornerUpLeft,
-  Info,
+  File as FileIcon,
+  Film,
+  Image as ImageIcon,
   Loader2,
   Lock,
+  Mic,
+  Music,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Reply,
   RotateCcw,
   Search,
   ShieldCheck,
+  Smile,
   StickyNote,
   Trash2,
   UserMinus,
@@ -38,7 +46,10 @@ import {
 } from "lucide-react";
 import {
   canEditMessage,
+  classifyAttachment,
+  formatFileSize,
   getEditRemainingMs,
+  type AttachmentMeta,
   type ReplyRef,
 } from "../services/chatSync";
 import {
@@ -51,26 +62,31 @@ import {
   markConversationRead,
   MAX_DM_TEXT_LENGTH,
   sendDmMessage,
-  setConversationMuted,
   setDmMessageNote,
   setTypingState,
   subscribeConversationMessages,
   togglePinDmMessage,
   unblockUser,
+  uploadEncryptedDmMedia,
   type ConversationSummary,
   type DmMessage,
 } from "../services/dmService";
+import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
   setActiveConversationId,
-  setConversationMutedLocal,
 } from "../services/notificationService";
+import { AttachmentPreview } from "./AttachmentPreview";
+import { Avatar } from "./Avatar";
+import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
 import { emitUiHint } from "./NotificationToast";
 import { RichMessageBody } from "./RichMessageBody";
+import { VoiceRecorderBar } from "./VoiceRecorderBar";
 
 interface FriendDmViewProps {
   myUid: string;
   myDisplayName: string;
+  myAvatarUrl?: string | null;
   conversation: ConversationSummary;
   vaultKey: CryptoKey;
   infoPanelOpen: boolean;
@@ -89,12 +105,14 @@ interface FriendDmInfoPanelProps {
   messages: DmMessage[];
   safetyFingerprint: string | null;
   peerHasKey: boolean;
+  onSaveNickname?: (nickname: string | null) => Promise<void>;
   onToggleMute: () => void;
   onToggleBlock: () => void;
   onRemoveFriend: () => void;
   onJumpToMessage: (id: string) => void;
   onTogglePin: (msg: DmMessage) => void;
   onRemoveNote: (msgId: string) => void;
+  onClosePanel?: () => void;
 }
 
 interface MenuState {
@@ -104,7 +122,7 @@ interface MenuState {
   asSheet: boolean;
 }
 
-const GROUP_WINDOW_MS = 5 * 60 * 1000;
+const GROUP_WINDOW_MS = 10 * 60 * 1000;
 
 function isCompactViewport(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
@@ -152,6 +170,57 @@ function formatRemainingEditTime(remainingMs: number): string {
   return `${totalSecs}s left`;
 }
 
+const RECEIPTS_STORAGE_PREFIX = "nexus_receipts_v1:";
+const MAX_STORED_RECEIPTS = 400;
+
+interface StoredReceiptTimes {
+  d?: number;
+  r?: number;
+}
+
+function loadReceiptTimes(myUid: string, convId: string): Record<string, StoredReceiptTimes> {
+  try {
+    const raw = localStorage.getItem(`${RECEIPTS_STORAGE_PREFIX}${myUid}:${convId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, StoredReceiptTimes>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveReceiptTimes(myUid: string, convId: string, map: Record<string, StoredReceiptTimes>): void {
+  try {
+    const entries = Object.entries(map);
+    const trimmed =
+      entries.length > MAX_STORED_RECEIPTS
+        ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_RECEIPTS))
+        : map;
+    localStorage.setItem(`${RECEIPTS_STORAGE_PREFIX}${myUid}:${convId}`, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function formatReceiptTime(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 function formatLastSeen(lastSeenAt: number | null): string {
   if (!lastSeenAt) return "Offline";
   const diffMin = Math.floor((Date.now() - lastSeenAt) / 60_000);
@@ -162,15 +231,43 @@ function formatLastSeen(lastSeenAt: number | null): string {
   return `Last seen ${new Date(lastSeenAt).toLocaleDateString()}`;
 }
 
+interface PendingFile {
+  id: string;
+  file: File;
+  kind: AttachmentMeta["kind"];
+  previewUrl?: string;
+}
+
 function buildReplySnippet(msg: DmMessage): string {
   const clean = msg.text.replace(/\s+/g, " ").trim();
   if (clean) return clean.length > 90 ? `${clean.slice(0, 90)}…` : clean;
+  if (msg.attachments && msg.attachments.length > 0) {
+    const first = msg.attachments[0];
+    if (msg.attachments.length === 1) {
+      if (first.kind === "audio" && /^voice[-_ ]?(message|note)/i.test(first.name)) {
+        return "Voice message";
+      }
+      if (first.kind === "image") return "Photo";
+      if (first.kind === "video") return "Video";
+      return `Attachment: ${first.name}`;
+    }
+    return `${msg.attachments.length} attachments`;
+  }
   return "Message";
+}
+
+function getCopyableDmText(msg: DmMessage): string {
+  if (msg.text.trim()) return msg.text;
+  if (msg.attachments && msg.attachments.length > 0) {
+    return msg.attachments.map((a) => a.name).join("\n");
+  }
+  return "";
 }
 
 export function FriendDmView({
   myUid,
   myDisplayName,
+  myAvatarUrl,
   conversation,
   vaultKey,
   infoPanelOpen,
@@ -198,6 +295,11 @@ export function FriendDmView({
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
+  const [uploadState, setUploadState] = useState<{ label: string; pct: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
   const [sendingCount, setSendingCount] = useState(0);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<ReplyRef | null>(null);
@@ -219,9 +321,16 @@ export function FriendDmView({
   const [dontShowAgain, setDontShowAgain] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [receiptTimes, setReceiptTimes] = useState<Record<string, StoredReceiptTimes>>(() =>
+    loadReceiptTimes(myUid, conversation.id)
+  );
+  const receiptBaselineReadyRef = useRef(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const pendingFilesRef = useRef<PendingFile[]>([]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -231,6 +340,7 @@ export function FriendDmView({
   const lastMarkedKeyRef = useRef<string | null>(null);
   const lastMarkedAtRef = useRef<number>(0);
   const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+  pendingFilesRef.current = pendingFiles;
   const onMessagesSnapshotRef = useRef(onMessagesSnapshot);
   onMessagesSnapshotRef.current = onMessagesSnapshot;
   const conversationMetaRef = useRef({
@@ -247,7 +357,8 @@ export function FriendDmView({
   };
 
   const peerUsername = conversation.peerProfile?.username || "User";
-  const peerInitial = peerUsername.charAt(0).toUpperCase();
+  const peerLabel = conversation.nickname?.trim() || peerUsername;
+  const peerAvatarUrl = conversation.peerProfile?.avatarDataUrl ?? null;
   const isIncomingPending =
     conversation.status === "pending" && conversation.recipientUid === myUid;
   const isOutgoingPending =
@@ -267,6 +378,8 @@ export function FriendDmView({
   useEffect(() => {
     lastMarkedKeyRef.current = null;
     lastMarkedAtRef.current = 0;
+    receiptBaselineReadyRef.current = false;
+    setReceiptTimes(loadReceiptTimes(myUid, conversation.id));
     setActiveConversationId(conversation.id);
     const tryMarkVisibleRead = () => {
       if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) {
@@ -395,6 +508,45 @@ export function FriendDmView({
     return Array.from(map.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
   }, [messages, optimisticMsgs]);
 
+  // Record real wall-clock delivered/read timestamps whenever outgoing messages transition live.
+  useEffect(() => {
+    if (loading) return;
+    if (!receiptBaselineReadyRef.current) {
+      receiptBaselineReadyRef.current = true;
+      // Seed only newly observed state markers after initial load; avoid fabricating old timestamps.
+      return;
+    }
+    const now = Date.now();
+    let changed = false;
+    setReceiptTimes((prev) => {
+      let next = prev;
+      for (const msg of mergedMessages) {
+        if (msg.authorUid !== myUid) continue;
+        if ((msg.deliveryStatus ?? "synced") !== "synced") continue;
+        const read = peerLastReadAt >= msg.createdAtMs;
+        const delivered = read || peerLastDeliveredAt >= msg.createdAtMs;
+        if (!delivered && !read) continue;
+        const cur = next[msg.id];
+        const needD = delivered && !cur?.d;
+        const needR = read && !cur?.r;
+        if (!needD && !needR) continue;
+        if (!changed) {
+          next = { ...prev };
+          changed = true;
+        }
+        next[msg.id] = {
+          ...(cur ?? {}),
+          ...(needD ? { d: now } : {}),
+          ...(needR ? { r: now } : {}),
+        };
+      }
+      if (changed) {
+        saveReceiptTimes(myUid, conversation.id, next);
+      }
+      return next;
+    });
+  }, [loading, mergedMessages, myUid, conversation.id, peerLastDeliveredAt, peerLastReadAt]);
+
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return mergedMessages.filter((msg) => {
@@ -410,10 +562,21 @@ export function FriendDmView({
   }, [mergedMessages, filterMode, searchQuery]);
 
   const isFiltered = filterMode !== "all" || searchQuery.trim().length > 0;
-  const pinnedCount = useMemo(() => mergedMessages.filter((m) => m.pinned).length, [mergedMessages]);
-  const notesCount = useMemo(
-    () => mergedMessages.filter((m) => m.note && m.note.trim().length > 0).length,
-    [mergedMessages]
+  const authorByMsgId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of mergedMessages) map.set(m.id, m.authorUid);
+    return map;
+  }, [mergedMessages]);
+
+  const resolveReplyAuthorName = useCallback(
+    (ref?: ReplyRef | null): string | null => {
+      if (!ref) return null;
+      const uid = ref.authorUid ?? authorByMsgId.get(ref.id);
+      if (uid === myUid) return myDisplayName;
+      if (uid === conversation.peerUid) return peerLabel;
+      return null;
+    },
+    [authorByMsgId, myUid, myDisplayName, conversation.peerUid, peerLabel]
   );
 
   useEffect(() => {
@@ -438,6 +601,9 @@ export function FriendDmView({
     return () => {
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+      for (const pf of pendingFilesRef.current) {
+        if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+      }
     };
   }, []);
 
@@ -497,14 +663,126 @@ export function FriendDmView({
     }
   };
 
+  const addFiles = (fileList: FileList | File[]) => {
+    if (!canSend) return;
+    setComposerError(null);
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const accepted: PendingFile[] = [];
+    for (const file of incoming) {
+      if (file.size > MAX_MEDIA_FILE_BYTES) {
+        setComposerError(
+          `"${file.name}" (${formatFileSize(file.size)}) exceeds the 10 MB synced file limit.`
+        );
+        continue;
+      }
+      if (file.size === 0) {
+        setComposerError(`"${file.name}" is empty.`);
+        continue;
+      }
+      const { kind } = classifyAttachment(file);
+      accepted.push({
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        file,
+        kind,
+        previewUrl: kind === "image" ? URL.createObjectURL(file) : undefined,
+      });
+    }
+
+    if (accepted.length > 0) {
+      setPendingFiles((prev) => {
+        const combined = [...prev, ...accepted];
+        const kept = combined.slice(0, 6);
+        for (const dropped of combined.slice(6)) {
+          if (dropped.previewUrl) URL.revokeObjectURL(dropped.previewUrl);
+        }
+        return kept;
+      });
+    }
+  };
+
+  const removePendingFile = (id: string) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((f) => f.id !== id);
+    });
+  };
+
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!canSend || !e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!canSend || !e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!canSend) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!canSend) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      addFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!canSend) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      addFiles(files);
+    }
+  };
+
+  const insertEmoji = (emoji: string) => {
+    const el = composerRef.current;
+    if (!el) {
+      handleDraftChange(draft + emoji);
+      return;
+    }
+    const start = el.selectionStart ?? draft.length;
+    const end = el.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + emoji + draft.slice(end);
+    handleDraftChange(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + emoji.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
   const dispatchSend = async (
     text: string,
     replyTo?: ReplyRef,
     retryId?: string,
-    restoreOnPreOptimisticError?: { text: string; replyTarget: ReplyRef | null }
+    restoreOnPreOptimisticError?: { text: string; replyTarget: ReplyRef | null },
+    attachments?: AttachmentMeta[]
   ) => {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    const hasAtts = Boolean(attachments && attachments.length > 0);
+    if (!trimmed && !hasAtts) return;
     if (trimmed.length > MAX_DM_TEXT_LENGTH) {
       if (restoreOnPreOptimisticError) {
         setDraft((prev) => (prev ? prev : restoreOnPreOptimisticError.text));
@@ -530,6 +808,7 @@ export function FriendDmView({
     try {
       await sendDmMessage(myUid, vaultKey, conversation.peerUid, trimmed, {
         replyTo,
+        attachments,
         clientMessageId,
         isRetry: Boolean(retryId),
         peerPubKey: conversation.peerProfile?.identityPubKey ?? undefined,
@@ -562,32 +841,55 @@ export function FriendDmView({
     }
   };
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!canSend || !draft.trim()) return;
+  const uploadAndSendFiles = async (files: File[], text: string, replyTo: ReplyRef | null) => {
+    setSendingCount((c) => c + 1);
+    setComposerError(null);
+    const uploaded: AttachmentMeta[] = [];
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const f = files[i];
+        setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${files.length})`, pct: 0 });
+        const meta = await uploadEncryptedDmMedia(
+          myUid,
+          vaultKey,
+          conversation.id,
+          conversation.peerUid,
+          f,
+          (pct) => setUploadState({ label: `Encrypting ${f.name} (${i + 1}/${files.length})`, pct })
+        );
+        uploaded.push(meta);
+      }
+      setUploadState(null);
+      await dispatchSend(text, replyTo ?? undefined, undefined, undefined, uploaded);
+    } catch (err) {
+      setUploadState(null);
+      setComposerError(err instanceof Error ? err.message : "Could not encrypt and upload file.");
+    } finally {
+      setSendingCount((c) => Math.max(0, c - 1));
+    }
+  };
+
+  const triggerSubmit = () => {
+    if (!canSend || uploadState) return;
+    if (!draft.trim() && pendingFiles.length === 0) return;
     const textToSend = draft;
     const replyToSend = replyTarget;
+    const filesToSend = pendingFiles.map((p) => p.file);
     setDraft("");
     setReplyTarget(null);
+    setEmojiOpen(false);
     if (isFiltered) {
       setFilterMode("all");
       setSearchQuery("");
       setSearchOpen(false);
     }
-    void dispatchSend(textToSend, replyToSend ?? undefined, undefined, {
-      text: textToSend,
-      replyTarget: replyToSend,
-    });
-  };
-
-  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      if (!canSend || !draft.trim()) return;
-      const textToSend = draft;
-      const replyToSend = replyTarget;
-      setDraft("");
-      setReplyTarget(null);
+    if (filesToSend.length > 0) {
+      for (const pf of pendingFiles) {
+        if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
+      }
+      setPendingFiles([]);
+      void uploadAndSendFiles(filesToSend, textToSend, replyToSend);
+    } else {
       void dispatchSend(textToSend, replyToSend ?? undefined, undefined, {
         text: textToSend,
         replyTarget: replyToSend,
@@ -595,8 +897,28 @@ export function FriendDmView({
     }
   };
 
+  const handleSendVoiceNote = (file: File) => {
+    setIsRecording(false);
+    if (!canSend) return;
+    const replyToSend = replyTarget;
+    setReplyTarget(null);
+    void uploadAndSendFiles([file], "", replyToSend);
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    triggerSubmit();
+  };
+
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      triggerSubmit();
+    }
+  };
+
   const handleReplyAction = (msg: DmMessage) => {
-    setReplyTarget({ id: msg.id, snippet: buildReplySnippet(msg) });
+    setReplyTarget({ id: msg.id, snippet: buildReplySnippet(msg), authorUid: msg.authorUid });
     composerRef.current?.focus();
   };
 
@@ -645,9 +967,10 @@ export function FriendDmView({
   };
 
   const handleCopy = async (msg: DmMessage) => {
-    if (!msg.text) return;
+    const text = getCopyableDmText(msg);
+    if (!text) return;
     try {
-      await navigator.clipboard.writeText(msg.text);
+      await navigator.clipboard.writeText(text);
       setCopiedId(msg.id);
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
@@ -678,26 +1001,6 @@ export function FriendDmView({
       await deleteDmMessage(myUid, conversation.id, target, vaultKey, conversation.peerUid);
     } catch (err) {
       emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
-    }
-  };
-
-  const handleToggleMute = async () => {
-    const prevMuted = conversation.muted;
-    const next = !prevMuted;
-    setConversationMutedLocal(conversation.id, next);
-    try {
-      await setConversationMuted(myUid, conversation.id, next);
-      emitUiHint(
-        next ? "Conversation muted" : "Notifications enabled",
-        next ? `Muted alerts from @${peerUsername}.` : `Unmuted alerts from @${peerUsername}.`
-      );
-    } catch (err) {
-      setConversationMutedLocal(conversation.id, prevMuted);
-      emitUiHint(
-        "Action failed",
-        err instanceof Error ? err.message : "Could not update mute setting.",
-        "warning"
-      );
     }
   };
 
@@ -865,7 +1168,22 @@ export function FriendDmView({
   };
 
   return (
-    <div className="dash-dm-view dash-fdm-view">
+    <div
+      className="dash-dm-view dash-fdm-view"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {isDragging && (
+        <div className="dash-drop-overlay" aria-hidden="true">
+          <div className="dash-drop-card">
+            <Plus size={22} strokeWidth={1.9} />
+            <strong>Drop files to encrypt &amp; send</strong>
+            <span>Images, videos, audio, code, documents (up to 10 MB each)</span>
+          </div>
+        </div>
+      )}
       {/* Header */}
       <div className="dash-main-header">
         <div className="dash-main-header-left">
@@ -880,13 +1198,16 @@ export function FriendDmView({
             </button>
           )}
           <div className="dash-dm-header-identity">
-            <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" role="img" aria-label={`${peerUsername} avatar`}>
-              <span>{peerInitial}</span>
-              {conversation.peerOnline && <span className="dash-online-dot" aria-hidden="true" />}
-            </div>
+            <Avatar
+              label={peerLabel}
+              src={peerAvatarUrl}
+              className="dash-avatar dash-avatar--sm dash-avatar--on-black"
+              online={conversation.peerOnline}
+              ariaLabel={`${peerLabel} avatar`}
+            />
             <div className="dash-dm-header-titles">
               <div className="dash-dm-header-row">
-                <h1 className="dash-headline-md">@{peerUsername}</h1>
+                <h1 className="dash-headline-md">{conversation.nickname ? peerLabel : `@${peerUsername}`}</h1>
                 {conversation.status === "pending" && (
                   <span className="dash-request-tag">Request</span>
                 )}
@@ -895,10 +1216,9 @@ export function FriendDmView({
                 {peerTyping ? (
                   <span className="dash-typing-subtitle">typing...</span>
                 ) : peerHasKey ? (
-                  <>
-                    <Lock size={10} strokeWidth={2.2} aria-hidden="true" />
-                    <span>End-to-end encrypted</span>
-                  </>
+                  <span>
+                    {conversation.peerOnline ? "Online" : formatLastSeen(conversation.peerLastSeenAt)}
+                  </span>
                 ) : (
                   <>
                     <AlertCircle size={10} strokeWidth={2.2} aria-hidden="true" />
@@ -911,74 +1231,27 @@ export function FriendDmView({
         </div>
 
         <div className="dash-main-header-right">
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${conversation.muted ? "is-active" : ""}`}
-            data-tooltip={conversation.muted ? "Unmute" : "Mute"}
-            aria-label={conversation.muted ? "Unmute conversation" : "Mute conversation"}
-            onClick={() => void handleToggleMute()}
-          >
-            {conversation.muted ? (
-              <BellOff size={14} strokeWidth={1.9} />
-            ) : (
-              <Bell size={14} strokeWidth={1.9} />
-            )}
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${filterMode === "pinned" ? "is-active" : ""}`}
-            data-tooltip={filterMode === "pinned" ? "Show all" : "Pinned"}
-            aria-label="Filter pinned messages"
-            aria-pressed={filterMode === "pinned"}
-            onClick={() => setFilterMode((m) => (m === "pinned" ? "all" : "pinned"))}
-          >
-            <Pin size={14} strokeWidth={1.9} />
-            {pinnedCount > 0 && <span className="dash-action-dot" aria-hidden="true" />}
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${searchOpen ? "is-active" : ""}`}
-            data-tooltip="Search"
-            aria-label="Search conversation"
-            onClick={() => {
-              setSearchOpen((prev) => {
-                if (prev) setSearchQuery("");
-                return !prev;
-              });
-            }}
-          >
-            <Search size={14} strokeWidth={1.9} />
-          </button>
-
-          <button
-            type="button"
-            className={`dash-circle-action dash-tooltip-btn ${infoPanelOpen ? "is-active" : ""}`}
-            data-tooltip={infoPanelOpen ? "Hide Info" : "Peer Info & Safety Code"}
-            aria-label={infoPanelOpen ? "Hide peer info panel" : "Show peer info and safety code"}
-            aria-expanded={infoPanelOpen}
-            onClick={onToggleInfoPanel}
-          >
-            {infoPanelOpen ? (
-              <PanelRightClose size={14} strokeWidth={1.9} />
-            ) : (
-              <PanelRightOpen size={14} strokeWidth={1.9} />
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Collapsible Search Strip */}
-      {searchOpen && (
-        <div className="dash-dm-search-strip">
-          <div className="dash-input-box">
-            <Search size={14} strokeWidth={1.9} className="dash-input-icon" aria-hidden="true" />
+          <div className={`dash-expand-search ${searchOpen ? "is-open" : ""}`}>
+            <button
+              type="button"
+              className="dash-expand-search-toggle"
+              aria-label="Search conversation"
+              aria-expanded={searchOpen}
+              onClick={() => {
+                setSearchOpen((prev) => {
+                  if (prev) setSearchQuery("");
+                  return !prev;
+                });
+              }}
+            >
+              <Search size={15} strokeWidth={1.9} />
+            </button>
             <input
               ref={searchInputRef}
               type="search"
+              tabIndex={searchOpen ? 0 : -1}
               aria-label="Search messages"
-              placeholder="Search messages or private notes..."
+              placeholder="Search messages…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -988,22 +1261,39 @@ export function FriendDmView({
                 }
               }}
             />
-            {searchQuery && (
+            {searchOpen && (
               <button
                 type="button"
-                className="dash-input-clear"
-                aria-label="Clear search"
-                onClick={() => setSearchQuery("")}
+                className="dash-expand-search-close"
+                aria-label="Close search"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchOpen(false);
+                }}
               >
-                <X size={13} strokeWidth={2} />
+                <X size={13.5} strokeWidth={2} />
               </button>
             )}
           </div>
-          <span className="dash-count-pill">
-            {filteredMessages.length} {filteredMessages.length === 1 ? "MATCH" : "MATCHES"}
-          </span>
+
+          <span className="dash-header-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`dash-dock-toggle-btn dash-tooltip-btn ${infoPanelOpen ? "is-active" : ""}`}
+            data-tooltip={infoPanelOpen ? "Hide Info" : "Contact Info"}
+            aria-label={infoPanelOpen ? "Hide contact info panel" : "Show contact info panel"}
+            aria-pressed={infoPanelOpen}
+            onClick={onToggleInfoPanel}
+          >
+            {infoPanelOpen ? (
+              <PanelRightClose size={15.5} strokeWidth={1.9} />
+            ) : (
+              <PanelRightOpen size={15.5} strokeWidth={1.9} />
+            )}
+          </button>
         </div>
-      )}
+      </div>
 
       {/* Request / Block / Missing Key Banners */}
       {isIncomingPending && (
@@ -1137,9 +1427,11 @@ export function FriendDmView({
               </article>
             ) : (
               <article className="dash-empty-card dash-fdm-intro-card">
-                <div className="dash-avatar dash-avatar--hero dash-avatar--on-card">
-                  <span>{peerInitial}</span>
-                </div>
+                <Avatar
+                  label={peerLabel}
+                  src={peerAvatarUrl}
+                  className="dash-avatar dash-avatar--hero dash-avatar--on-card"
+                />
                 <div className="dash-empty-copy">
                   <h2>@{peerUsername}</h2>
                   <p>
@@ -1172,6 +1464,8 @@ export function FriendDmView({
               const dateLabel = showDateDivider ? formatDateDivider(msg.createdAtMs) : null;
 
               const isMine = msg.authorUid === myUid;
+              const authorLabel = isMine ? myDisplayName : peerLabel;
+              const authorAvatarUrl = isMine ? myAvatarUrl : peerAvatarUrl;
               const isGrouped =
                 !showDateDivider &&
                 prev !== null &&
@@ -1226,8 +1520,8 @@ export function FriendDmView({
                     isOwn={isMine}
                     canEdit={editable}
                     disabled={isEditing || isEditingNote}
-                    ariaLabel={`${isMine ? myDisplayName : peerUsername}: ${msg.text}`}
-                    className={`dash-fdm-row ${isMine ? "is-mine" : "is-peer"} ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""}`}
+                    ariaLabel={`${authorLabel}: ${msg.text}`}
+                    className={`dash-dm-row dash-fdm-flat-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""} ${status === "sending" ? "is-sending" : ""} ${status === "error" ? "is-error" : ""}`}
                     onReply={() => handleReplyAction(msg)}
                     onEdit={() => startEditing(msg)}
                     onEditExpired={() =>
@@ -1239,30 +1533,57 @@ export function FriendDmView({
                     }
                     onOpenMenu={(coords) => openMenu(coords, msg)}
                   >
-                    <div className="dash-fdm-align">
-                      {!isMine && !isGrouped && (
-                        <div className="dash-avatar dash-avatar--sm dash-avatar--on-black dash-fdm-avatar" aria-hidden="true">
-                          <span>{peerInitial}</span>
-                        </div>
+                    {msg.replyTo && (() => {
+                      const replyAuthor = resolveReplyAuthorName(msg.replyTo);
+                      return (
+                        <button
+                          type="button"
+                          className="dash-reply-row"
+                          onClick={() => scrollToMessage(msg.replyTo!.id)}
+                        >
+                          <span className="dash-reply-spline" aria-hidden="true" />
+                          <CornerUpLeft size={11} strokeWidth={2} className="dash-reply-arrow" aria-hidden="true" />
+                          <span className="dash-reply-label">
+                            {replyAuthor ? (
+                              <>Replying to <strong>{replyAuthor}</strong><span className="dash-reply-dot">·</span></>
+                            ) : (
+                              <>Replying<span className="dash-reply-dot">·</span></>
+                            )}
+                            <span className="dash-reply-snippet">{msg.replyTo.snippet}</span>
+                          </span>
+                        </button>
+                      );
+                    })()}
+
+                    <div className="dash-dm-row-main">
+                      {isGrouped ? (
+                        <span className="dash-dm-gutter-time" aria-hidden="true">
+                          {msg.timestamp}
+                        </span>
+                      ) : (
+                        <Avatar
+                          label={authorLabel}
+                          src={authorAvatarUrl}
+                          className={`dash-avatar dash-avatar--sm ${isMine ? "dash-avatar--on-card" : "dash-avatar--on-black"}`}
+                        />
                       )}
-                      {!isMine && isGrouped && <div className="dash-fdm-avatar-spacer" aria-hidden="true" />}
 
-                      <div className={`dash-fdm-bubble ${isMine ? "is-mine" : "is-peer"} ${status === "error" ? "is-error" : ""}`}>
-                        {msg.replyTo && (
-                          <button
-                            type="button"
-                            className="dash-fdm-reply-quote"
-                            onClick={() => scrollToMessage(msg.replyTo!.id)}
-                          >
-                            <CornerUpLeft size={10.5} strokeWidth={2.1} aria-hidden="true" />
-                            <span>{msg.replyTo.snippet}</span>
-                          </button>
-                        )}
-
-                        {msg.pinned && (
-                          <div className="dash-fdm-pin-label">
-                            <Pin size={9.5} strokeWidth={2.2} />
-                            <span>Pinned</span>
+                      <div className="dash-dm-content">
+                        {!isGrouped && (
+                          <div className="dash-dm-meta-line">
+                            <span className="dash-dm-author">{authorLabel}</span>
+                            <span className="dash-dm-time">{msg.timestamp}</span>
+                            {msg.editedAt && (
+                              <span className="dash-dm-edited-meta" title={editedTooltip}>
+                                (edited)
+                              </span>
+                            )}
+                            {msg.pinned && (
+                              <span className="dash-dm-pinned-tag">
+                                <Pin size={10} strokeWidth={2.2} />
+                                Pinned
+                              </span>
+                            )}
                           </div>
                         )}
 
@@ -1319,7 +1640,107 @@ export function FriendDmView({
                             </div>
                           </div>
                         ) : (
-                          <RichMessageBody text={msg.text} />
+                          <>
+                            <div className="dash-fdm-body-line">
+                              <div className="dash-dm-text-wrap dash-fdm-text-wrap">
+                                {msg.text && <RichMessageBody text={msg.text} />}
+                                {isGrouped && msg.editedAt && (
+                                  <span className="dash-dm-edited" title={editedTooltip}>
+                                    (edited)
+                                  </span>
+                                )}
+                              </div>
+                              {isMine && (() => {
+                                const rec = receiptTimes[msg.id];
+                                const deliveredLabel = isRead || isDelivered
+                                  ? rec?.d
+                                    ? formatReceiptTime(rec.d)
+                                    : "Delivered"
+                                  : "Pending";
+                                const readLabel = isRead
+                                  ? rec?.r
+                                    ? formatReceiptTime(rec.r)
+                                    : "Read"
+                                  : "Pending";
+                                return (
+                                  <span
+                                    className={`dash-row-status-right ${tickStateClass}`}
+                                    tabIndex={0}
+                                    aria-label={tickTitle}
+                                  >
+                                    <span className="dash-row-time">{msg.timestamp}</span>
+                                    <span className={`dash-msg-status dash-msg-status--${status} ${tickStateClass}`}>
+                                      {status === "sending" ? (
+                                        <Clock size={10.5} strokeWidth={2.1} />
+                                      ) : status === "error" ? (
+                                        <AlertCircle size={11} strokeWidth={2.2} />
+                                      ) : isRead || isDelivered ? (
+                                        <CheckCheck size={12.5} strokeWidth={2.25} />
+                                      ) : (
+                                        <Check size={11} strokeWidth={2.25} />
+                                      )}
+                                    </span>
+
+                                    <span className="dash-receipt-popover" role="tooltip">
+                                      <span className="dash-receipt-row">
+                                        <span className="dash-receipt-key is-read">
+                                          <CheckCheck size={11} strokeWidth={2.25} />
+                                          <span>Read</span>
+                                        </span>
+                                        <span className={`dash-receipt-val ${isRead ? "" : "is-pending"}`}>
+                                          {readLabel}
+                                        </span>
+                                      </span>
+                                      <span className="dash-receipt-row">
+                                        <span className="dash-receipt-key">
+                                          <CheckCheck size={11} strokeWidth={2.25} />
+                                          <span>Delivered</span>
+                                        </span>
+                                        <span className={`dash-receipt-val ${isRead || isDelivered ? "" : "is-pending"}`}>
+                                          {deliveredLabel}
+                                        </span>
+                                      </span>
+                                      <span className="dash-receipt-row">
+                                        <span className="dash-receipt-key">
+                                          <Check size={11} strokeWidth={2.25} />
+                                          <span>Sent</span>
+                                        </span>
+                                        <span className="dash-receipt-val">
+                                          {formatReceiptTime(msg.createdAtMs)}
+                                        </span>
+                                      </span>
+                                    </span>
+                                  </span>
+                                );
+                              })()}
+                            </div>
+
+                            {msg.attachments && msg.attachments.length > 0 && (
+                              <div className="dash-att-grid">
+                                {msg.attachments.map((att) => (
+                                  <AttachmentPreview
+                                    key={att.id}
+                                    uid={myUid}
+                                    vaultKey={vaultKey}
+                                    attachment={att}
+                                    conversationId={conversation.id}
+                                    peerUid={conversation.peerUid}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {status === "error" && (
+                          <button
+                            type="button"
+                            className="dash-msg-retry-btn"
+                            onClick={() => void dispatchSend(msg.text, msg.replyTo, msg.id, undefined, msg.attachments)}
+                          >
+                            <RotateCcw size={11} strokeWidth={2.2} />
+                            <span>Retry</span>
+                          </button>
                         )}
 
                         {isEditingNote ? (
@@ -1393,110 +1814,76 @@ export function FriendDmView({
                             </button>
                           )
                         )}
-
-                        <div className="dash-fdm-meta">
-                          <span className="dash-dm-time">{msg.timestamp}</span>
-                          {msg.editedAt && (
-                            <span className="dash-dm-edited-meta" title={editedTooltip}>
-                              (edited)
-                            </span>
-                          )}
-                          {isMine && (
-                            <span
-                              className={`dash-msg-status dash-msg-status--${status} ${tickStateClass}`}
-                              title={tickTitle}
-                              aria-label={tickTitle}
-                            >
-                              {status === "sending" ? (
-                                <Clock size={10.5} strokeWidth={2.1} />
-                              ) : status === "error" ? (
-                                <AlertCircle size={11} strokeWidth={2.2} />
-                              ) : isRead || isDelivered ? (
-                                <CheckCheck size={13} strokeWidth={2.25} />
-                              ) : (
-                                <Check size={11.5} strokeWidth={2.2} />
-                              )}
-                            </span>
-                          )}
-                        </div>
-
-                        {status === "error" && (
-                          <button
-                            type="button"
-                            className="dash-msg-retry-btn"
-                            onClick={() => void dispatchSend(msg.text, msg.replyTo, msg.id)}
-                          >
-                            <RotateCcw size={11} strokeWidth={2.2} />
-                            <span>Retry</span>
-                          </button>
-                        )}
                       </div>
                     </div>
 
-                    {/* Desktop hover toolbar */}
+                    {/* Two-Island Floating Action Keyblock (Desktop) */}
                     {!isEditing && (
-                      <div className={`dash-dm-toolbar dash-fdm-toolbar ${isMine ? "is-mine" : "is-peer"}`} role="toolbar" aria-label="Message actions">
-                        <button
-                          type="button"
-                          className="dash-toolbar-btn dash-tooltip-btn"
-                          data-tooltip="Reply"
-                          aria-label="Reply"
-                          onClick={() => handleReplyAction(msg)}
-                        >
-                          <Reply size={13} strokeWidth={2} />
-                        </button>
-                        {isMine && (
+                      <div className="dash-kb-toolbar" role="toolbar" aria-label="Message actions">
+                        <div className="dash-kb-island">
                           <button
                             type="button"
-                            className={`dash-toolbar-btn dash-tooltip-btn ${!editable ? "is-disabled" : ""}`}
-                            data-tooltip={editable ? "Edit" : "Edit expired (15m)"}
-                            aria-label="Edit message"
-                            disabled={!editable}
-                            onClick={() => startEditing(msg)}
+                            className="dash-kb-btn dash-kb-btn--reply"
+                            aria-label="Reply"
+                            title="Reply"
+                            onClick={() => handleReplyAction(msg)}
                           >
-                            <Pencil size={13} strokeWidth={2} />
+                            <Reply size={13} strokeWidth={2} />
+                            <span>Reply</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`dash-toolbar-btn dash-tooltip-btn ${msg.note ? "is-active" : ""}`}
-                          data-tooltip={msg.note ? "Edit private note" : "Add private note"}
-                          aria-label="Private note"
-                          onClick={() => startNoteEditing(msg)}
-                        >
-                          <StickyNote size={13} strokeWidth={2} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
-                          data-tooltip={msg.pinned ? "Unpin" : "Pin"}
-                          aria-label="Pin message"
-                          onClick={() =>
-                            void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
-                              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-                            })
-                          }
-                        >
-                          {msg.pinned ? <PinOff size={13} strokeWidth={2} /> : <Pin size={13} strokeWidth={2} />}
-                        </button>
-                        <button
-                          type="button"
-                          className="dash-toolbar-btn dash-tooltip-btn"
-                          data-tooltip={copiedId === msg.id ? "Copied" : "Copy"}
-                          aria-label="Copy message"
-                          onClick={() => void handleCopy(msg)}
-                        >
-                          {copiedId === msg.id ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={2} />}
-                        </button>
+                          {isMine && (
+                            <button
+                              type="button"
+                              className={`dash-kb-btn ${!editable ? "is-disabled" : ""}`}
+                              title={editable ? "Edit" : "Edit expired (15m)"}
+                              aria-label="Edit message"
+                              disabled={!editable}
+                              onClick={() => startEditing(msg)}
+                            >
+                              <Pencil size={13} strokeWidth={1.9} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={`dash-kb-btn ${msg.note ? "is-active" : ""}`}
+                            title={msg.note ? "Edit private note" : "Add to notes"}
+                            aria-label="Private note"
+                            onClick={() => startNoteEditing(msg)}
+                          >
+                            <StickyNote size={13} strokeWidth={1.9} />
+                          </button>
+                          <button
+                            type="button"
+                            className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
+                            title={msg.pinned ? "Unpin" : "Pin"}
+                            aria-label="Pin message"
+                            onClick={() =>
+                              void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
+                                emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+                              })
+                            }
+                          >
+                            {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="dash-kb-btn"
+                            title={copiedId === msg.id ? "Copied" : "Copy"}
+                            aria-label="Copy message"
+                            onClick={() => void handleCopy(msg)}
+                          >
+                            {copiedId === msg.id ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
+                          </button>
+                        </div>
                         {isMine && (
                           <button
                             type="button"
-                            className="dash-toolbar-btn dash-toolbar-btn--danger dash-tooltip-btn"
-                            data-tooltip="Delete"
+                            className="dash-kb-delete"
+                            title="Delete"
                             aria-label="Delete message"
                             onClick={() => handleRequestDelete(msg)}
                           >
-                            <Trash2 size={13} strokeWidth={2} />
+                            <Trash2 size={13.5} strokeWidth={1.9} />
                           </button>
                         )}
                       </div>
@@ -1508,9 +1895,11 @@ export function FriendDmView({
 
             {peerTyping && (
               <div className="dash-typing-row" aria-live="polite" aria-label={`${peerUsername} is typing`}>
-                <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" aria-hidden="true">
-                  <span>{peerInitial}</span>
-                </div>
+                <Avatar
+                  label={peerLabel}
+                  src={peerAvatarUrl}
+                  className="dash-avatar dash-avatar--sm dash-avatar--on-black"
+                />
                 <div className="dash-typing-indicator">
                   <span />
                   <span />
@@ -1526,20 +1915,78 @@ export function FriendDmView({
 
       {/* Composer */}
       <div className="dash-dm-composer-wrap">
-        {replyTarget && (
-          <div className="dash-composer-reply-bar">
-            <div className="dash-composer-reply-info">
-              <Reply size={12} strokeWidth={2} />
-              <span>Replying: {replyTarget.snippet}</span>
+        {replyTarget && (() => {
+          const replyAuthor = resolveReplyAuthorName(replyTarget);
+          return (
+            <div className="dash-composer-reply-bar">
+              <div className="dash-composer-reply-info">
+                <CornerUpLeft size={12} strokeWidth={2} />
+                <span>
+                  {replyAuthor ? (
+                    <>Replying to <strong>{replyAuthor}</strong> · </>
+                  ) : (
+                    <>Replying · </>
+                  )}
+                  {replyTarget.snippet}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="dash-input-clear"
+                aria-label="Cancel reply"
+                onClick={() => setReplyTarget(null)}
+              >
+                <X size={12} strokeWidth={2} />
+              </button>
             </div>
-            <button
-              type="button"
-              className="dash-input-clear"
-              aria-label="Cancel reply"
-              onClick={() => setReplyTarget(null)}
-            >
-              <X size={12} strokeWidth={2} />
-            </button>
+          );
+        })()}
+
+        {pendingFiles.length > 0 && (
+          <div className="dash-pending-files">
+            {pendingFiles.map((pf) => (
+              <div key={pf.id} className="dash-pending-chip">
+                {pf.previewUrl ? (
+                  <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-thumb" />
+                ) : (
+                  <span className="dash-pending-icon">
+                    {pf.kind === "video" ? (
+                      <Film size={13} />
+                    ) : pf.kind === "audio" ? (
+                      <Music size={13} />
+                    ) : pf.kind === "image" ? (
+                      <ImageIcon size={13} />
+                    ) : (
+                      <FileIcon size={13} />
+                    )}
+                  </span>
+                )}
+                <div className="dash-pending-meta">
+                  <span className="dash-pending-name">{pf.file.name}</span>
+                  <span className="dash-pending-size">{formatFileSize(pf.file.size)}</span>
+                </div>
+                <button
+                  type="button"
+                  className="dash-input-clear"
+                  aria-label={`Remove ${pf.file.name}`}
+                  onClick={() => removePendingFile(pf.id)}
+                >
+                  <X size={11} strokeWidth={2.2} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {uploadState && (
+          <div className="dash-upload-progress">
+            <div className="dash-upload-progress-head">
+              <span>{uploadState.label}</span>
+              <span>{uploadState.pct}%</span>
+            </div>
+            <div className="dash-upload-track">
+              <div className="dash-upload-fill" style={{ width: `${uploadState.pct}%` }} />
+            </div>
           </div>
         )}
 
@@ -1549,43 +1996,113 @@ export function FriendDmView({
           </div>
         )}
 
-        <form className="dash-dm-composer" onSubmit={handleSubmit}>
-          <textarea
-            ref={composerRef}
-            rows={1}
-            className="dash-dm-composer-input"
-            disabled={!canSend}
-            maxLength={MAX_DM_TEXT_LENGTH}
-            placeholder={
-              isBlocked
-                ? "Conversation blocked"
-                : isDeclined
-                  ? "Request declined"
-                  : !peerHasKey
-                    ? `Waiting for @${peerUsername}'s encryption key...`
-                    : `Message @${peerUsername}`
-            }
-            aria-label={`Message ${peerUsername}`}
-            value={draft}
-            onChange={(e) => handleDraftChange(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-          />
-          <button
-            type="submit"
-            className="dash-dm-send-btn"
-            disabled={!canSend || !draft.trim()}
-            aria-label="Send message"
-            title={sendingCount > 0 ? "Sending... (Enter to send another)" : "Send (Enter)"}
-          >
-            <ArrowUp size={15} strokeWidth={2.4} />
-          </button>
-        </form>
+        <div className="nx-composer-anchor">
+          {emojiOpen && (
+            <EmojiPicker
+              onSelect={insertEmoji}
+              onClose={() => setEmojiOpen(false)}
+            />
+          )}
+
+          {isRecording ? (
+            <VoiceRecorderBar
+              onSend={handleSendVoiceNote}
+              onCancel={() => setIsRecording(false)}
+              onError={(msg) => setComposerError(msg)}
+            />
+          ) : (
+            <form className="dash-dm-composer nx-capsule-composer" onSubmit={handleSubmit}>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="nx-composer-icon-btn"
+                disabled={!canSend || Boolean(uploadState)}
+                aria-label="Attach files"
+                title="Attach files"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Plus size={17} strokeWidth={1.9} />
+              </button>
+
+              <textarea
+                ref={composerRef}
+                rows={1}
+                className="dash-dm-composer-input"
+                disabled={!canSend}
+                maxLength={MAX_DM_TEXT_LENGTH}
+                placeholder={
+                  isBlocked
+                    ? "Conversation blocked"
+                    : isDeclined
+                      ? "Request declined"
+                      : !peerHasKey
+                        ? `Waiting for @${peerUsername}'s encryption key...`
+                        : `Message @${peerUsername}`
+                }
+                aria-label={`Message ${peerUsername}`}
+                value={draft}
+                onChange={(e) => handleDraftChange(e.target.value)}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+              />
+
+              <div className="nx-composer-trailing">
+                <button
+                  type="button"
+                  className={`nx-composer-icon-btn ${emojiOpen ? "is-active" : ""}`}
+                  disabled={!canSend}
+                  aria-label="Insert emoji"
+                  aria-expanded={emojiOpen}
+                  title="Emoji"
+                  onClick={() => setEmojiOpen((prev) => !prev)}
+                >
+                  <Smile size={16.5} strokeWidth={1.85} />
+                </button>
+                <button
+                  type="button"
+                  className="nx-composer-icon-btn"
+                  disabled={!canSend || Boolean(uploadState)}
+                  aria-label="Record voice message"
+                  title="Voice message"
+                  onClick={() => {
+                    setEmojiOpen(false);
+                    setComposerError(null);
+                    setIsRecording(true);
+                  }}
+                >
+                  <Mic size={16} strokeWidth={1.85} />
+                </button>
+                <span className="nx-composer-divider" aria-hidden="true" />
+                <button
+                  type="submit"
+                  className="dash-dm-send-btn"
+                  disabled={!canSend || Boolean(uploadState) || (!draft.trim() && pendingFiles.length === 0)}
+                  aria-label="Send message"
+                  title={sendingCount > 0 ? "Sending... (Enter to send another)" : "Send (Enter)"}
+                >
+                  {uploadState ? (
+                    <Loader2 size={14} strokeWidth={2.2} className="is-spinning" />
+                  ) : (
+                    <ArrowUp size={15.5} strokeWidth={2.35} />
+                  )}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
 
         <div className="dash-e2ee-note">
           <Lock size={11} strokeWidth={2.1} aria-hidden="true" />
-          <span>
-            ECDH P-256 · End-to-end encrypted · {notesCount > 0 ? `${notesCount} private note${notesCount === 1 ? "" : "s"}` : "Swipe or drag right to reply"}
-          </span>
+          <span>ECDH P-256 · End-to-end encrypted</span>
         </div>
       </div>
 
@@ -1677,18 +2194,57 @@ export function FriendDmInfoPanel({
   messages,
   safetyFingerprint,
   peerHasKey,
+  onSaveNickname,
   onToggleMute,
   onToggleBlock,
   onRemoveFriend,
   onJumpToMessage,
   onTogglePin,
   onRemoveNote,
+  onClosePanel,
 }: FriendDmInfoPanelProps) {
   const [panelTab, setPanelTab] = useState<"pinned" | "notes">("pinned");
   const [copiedKey, setCopiedKey] = useState(false);
+  const [editingNick, setEditingNick] = useState(false);
+  const [nickDraft, setNickDraft] = useState(conversation.nickname || "");
+  const [nickBusy, setNickBusy] = useState(false);
+  const [holdPct, setHoldPct] = useState(0);
+  const holdRafRef = useRef<number | null>(null);
+  const holdStartRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (holdRafRef.current !== null) cancelAnimationFrame(holdRafRef.current);
+    };
+  }, []);
+
+  const stopHoldRemove = () => {
+    if (holdRafRef.current !== null) {
+      cancelAnimationFrame(holdRafRef.current);
+      holdRafRef.current = null;
+    }
+    setHoldPct(0);
+  };
+
+  const startHoldRemove = () => {
+    stopHoldRemove();
+    holdStartRef.current = performance.now();
+    const tick = (now: number) => {
+      const pct = Math.min(100, ((now - holdStartRef.current) / 900) * 100);
+      setHoldPct(pct);
+      if (pct >= 100) {
+        stopHoldRemove();
+        onRemoveFriend();
+      } else {
+        holdRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+    holdRafRef.current = requestAnimationFrame(tick);
+  };
 
   const peerUsername = conversation.peerProfile?.username || "User";
-  const peerInitial = peerUsername.charAt(0).toUpperCase();
+  const peerLabel = conversation.nickname?.trim() || `@${peerUsername}`;
+  const peerAvatarUrl = conversation.peerProfile?.avatarDataUrl ?? null;
   const isBlocked = conversation.status === "blocked";
   const blockedByMe = isBlocked && conversation.blockedBy === myUid;
   const blockedByPeer = isBlocked && !blockedByMe;
@@ -1713,159 +2269,259 @@ export function FriendDmInfoPanel({
     }
   };
 
+  const handleSaveNick = async () => {
+    if (!onSaveNickname) return;
+    setNickBusy(true);
+    try {
+      await onSaveNickname(nickDraft.trim() || null);
+      setEditingNick(false);
+    } finally {
+      setNickBusy(false);
+    }
+  };
+
   return (
-    <aside className="dash-context-panel" aria-label={`Details for @${peerUsername}`}>
-      <div className="dash-context-header">
-        <h2 className="dash-headline-md">Contact Info</h2>
-        <Info size={14} strokeWidth={1.9} className="dash-muted-icon" aria-hidden="true" />
-      </div>
-
-      <article className="dash-profile-summary-card">
-        <div className="dash-avatar dash-avatar--lg dash-avatar--on-card">
-          <span>{peerInitial}</span>
-          {conversation.peerOnline && <span className="dash-online-dot dash-online-dot--lg" aria-hidden="true" />}
-        </div>
-        <div className="dash-profile-summary-text">
-          <h3>@{peerUsername}</h3>
-          <span>{conversation.peerOnline ? "Online" : formatLastSeen(conversation.peerLastSeenAt)}</span>
-        </div>
-
-        <div className="dash-fdm-quick-actions">
-          <button type="button" className="dash-fdm-action-pill" onClick={onToggleMute}>
-            {conversation.muted ? <BellOff size={13} strokeWidth={2} /> : <Bell size={13} strokeWidth={2} />}
-            <span>{conversation.muted ? "Unmute" : "Mute"}</span>
-          </button>
-          <button
-            type="button"
-            className="dash-fdm-action-pill dash-fdm-action-pill--danger"
-            disabled={blockedByPeer}
-            onClick={onToggleBlock}
-          >
-            <Ban size={13} strokeWidth={2} />
-            <span>{blockedByMe ? "Unblock" : blockedByPeer ? "Blocked by peer" : "Block"}</span>
-          </button>
-        </div>
-      </article>
-
-      {/* Key Safety Code Fingerprint */}
-      <article className="dash-safety-card">
-        <div className="dash-safety-card-head">
-          <ShieldCheck size={14} strokeWidth={2} />
-          <span>Safety Number</span>
-        </div>
-        {peerHasKey && safetyFingerprint ? (
-          <>
-            <code className="dash-safety-code">{safetyFingerprint}</code>
-            <p>Compare this code with @{peerUsername} to verify end-to-end encryption.</p>
-            <button type="button" className="dash-pill-secondary dash-pill-secondary--sm" onClick={() => void copySafetyCode()}>
-              {copiedKey ? <Check size={11} strokeWidth={2.3} /> : <Copy size={11} strokeWidth={2} />}
-              <span>{copiedKey ? "Copied" : "Copy safety code"}</span>
+    <aside className="dash-context-panel dash-ci-panel" aria-label={`Details for @${peerUsername}`}>
+      <div className="dash-ci-top">
+        <div className="dash-ci-header">
+          <div className="dash-ci-header-title">
+            <ShieldCheck size={15} strokeWidth={1.9} className="dash-muted-icon" aria-hidden="true" />
+            <h2 className="dash-headline-md">Contact Info</h2>
+          </div>
+          {onClosePanel && (
+            <button
+              type="button"
+              className="dash-ci-close-btn"
+              aria-label="Close contact info"
+              title="Close panel"
+              onClick={onClosePanel}
+            >
+              <X size={15} strokeWidth={2} />
             </button>
-          </>
-        ) : (
-          <p>Safety code will appear once @{peerUsername} activates their E2EE key.</p>
-        )}
-      </article>
-
-      {/* Pinned / Private Notes Tabs */}
-      <div className="dash-pinned-section">
-        <div role="tablist" aria-label="Conversation items" className="dash-segmented dash-panel-tabs">
-          <button
-            role="tab"
-            type="button"
-            aria-selected={panelTab === "pinned"}
-            className={`dash-seg-tab ${panelTab === "pinned" ? "is-active" : ""}`}
-            onClick={() => setPanelTab("pinned")}
-          >
-            Pinned ({pinnedMessages.length})
-          </button>
-          <button
-            role="tab"
-            type="button"
-            aria-selected={panelTab === "notes"}
-            className={`dash-seg-tab ${panelTab === "notes" ? "is-active" : ""}`}
-            onClick={() => setPanelTab("notes")}
-          >
-            Notes ({notedMessages.length})
-          </button>
+          )}
         </div>
 
-        {panelTab === "pinned" ? (
-          pinnedMessages.length === 0 ? (
-            <article className="dash-quiet-card">
-              <div className="dash-quiet-icon-well">
-                <Pin size={14} strokeWidth={1.8} />
+        {/* Identity & Quick Keyblock Actions */}
+        <section className="dash-ci-section">
+          <div className="dash-ci-identity-row">
+            <div className="dash-ci-identity-left">
+              <Avatar
+                label={conversation.nickname || peerUsername}
+                src={peerAvatarUrl}
+                className="dash-ci-avatar"
+                online={conversation.peerOnline}
+                ariaLabel={`${peerUsername} avatar`}
+              />
+              <div className="dash-info-identity-copy">
+                <span className="dash-ci-kicker">CONTACT</span>
+                {editingNick ? (
+                  <div className="dash-nick-edit-row">
+                    <input
+                      type="text"
+                      maxLength={32}
+                      autoFocus
+                      className="dash-nick-input"
+                      value={nickDraft}
+                      placeholder={`Nickname for @${peerUsername}`}
+                      onChange={(e) => setNickDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleSaveNick();
+                        else if (e.key === "Escape") setEditingNick(false);
+                      }}
+                    />
+                    <button type="button" className="dash-ci-edit-btn" disabled={nickBusy} onClick={() => void handleSaveNick()} aria-label="Save nickname">
+                      <Check size={13} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                ) : (
+                  <span className="dash-ci-name">{peerLabel}</span>
+                )}
+                <span className="dash-ci-sub">
+                  @{peerUsername} · {conversation.peerOnline ? "Online" : formatLastSeen(conversation.peerLastSeenAt)}
+                </span>
               </div>
-              <h3>No pinned messages</h3>
-              <p>Pin important messages in this chat for quick lookup.</p>
-            </article>
+            </div>
+            {onSaveNickname && !editingNick && (
+              <button
+                type="button"
+                className="dash-ci-edit-btn"
+                title="Set private nickname (only you see this)"
+                aria-label="Edit nickname"
+                onClick={() => {
+                  setNickDraft(conversation.nickname || "");
+                  setEditingNick(true);
+                }}
+              >
+                <Pencil size={13} strokeWidth={1.9} />
+              </button>
+            )}
+          </div>
+
+          <div className="dash-ci-keyblock">
+            <button type="button" className="dash-ci-kb-btn" onClick={onToggleMute}>
+              <span className="dash-ci-notch" aria-hidden="true" />
+              {conversation.muted ? <Bell size={14} strokeWidth={1.9} /> : <BellOff size={14} strokeWidth={1.9} />}
+              <span>{conversation.muted ? "Unmute" : "Mute"}</span>
+            </button>
+            <button
+              type="button"
+              className="dash-ci-kb-btn dash-ci-kb-btn--danger"
+              disabled={blockedByPeer}
+              onClick={onToggleBlock}
+            >
+              <span className="dash-ci-notch dash-ci-notch--danger" aria-hidden="true" />
+              <Ban size={14} strokeWidth={1.9} />
+              <span>{blockedByMe ? "Unblock" : blockedByPeer ? "Blocked" : "Block"}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Safety Number Section */}
+        <section className="dash-ci-section">
+          <div className="dash-ci-safety-head">
+            <span className="dash-ci-safety-label">
+              <ShieldCheck size={13} strokeWidth={2} />
+              <span>SAFETY NUMBER</span>
+            </span>
+            {peerHasKey && safetyFingerprint && (
+              <span className="dash-ci-verified">VERIFIED</span>
+            )}
+          </div>
+          {peerHasKey && safetyFingerprint ? (
+            <>
+              <button
+                type="button"
+                className="dash-ci-safety-btn"
+                onClick={() => void copySafetyCode()}
+                title="Copy safety number"
+              >
+                <span className="dash-ci-safety-code">
+                  {copiedKey ? "Copied to clipboard" : safetyFingerprint}
+                </span>
+                <span className="dash-ci-safety-sep" aria-hidden="true" />
+                {copiedKey ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
+              </button>
+              <p className="dash-ci-safety-desc">
+                Compare with @{peerUsername} to verify end-to-end encryption.
+              </p>
+            </>
           ) : (
-            <div className="dash-pinned-list">
-              {pinnedMessages.map((msg) => (
-                <div key={msg.id} className="dash-pinned-item">
+            <p className="dash-ci-safety-desc">
+              Safety code will appear once @{peerUsername} activates their E2EE key.
+            </p>
+          )}
+        </section>
+
+        {/* Underline Pinned / Notes Tabs */}
+        <div className="dash-ci-tabs-wrap">
+          <div role="tablist" aria-label="Conversation items" className="dash-ci-tabs">
+            <span className="dash-ci-tabs-sep" aria-hidden="true" />
+            <button
+              role="tab"
+              type="button"
+              aria-selected={panelTab === "pinned"}
+              className={`dash-ci-tab ${panelTab === "pinned" ? "is-active" : ""}`}
+              onClick={() => setPanelTab("pinned")}
+            >
+              <Pin size={13} strokeWidth={1.9} />
+              <span>Pinned</span>
+              <span className="dash-ci-tab-count">{pinnedMessages.length}</span>
+            </button>
+            <button
+              role="tab"
+              type="button"
+              aria-selected={panelTab === "notes"}
+              className={`dash-ci-tab ${panelTab === "notes" ? "is-active" : ""}`}
+              onClick={() => setPanelTab("notes")}
+            >
+              <StickyNote size={13} strokeWidth={1.9} />
+              <span>Notes</span>
+              <span className="dash-ci-tab-count">{notedMessages.length}</span>
+            </button>
+          </div>
+
+          <div className="dash-ci-list">
+            {panelTab === "pinned" ? (
+              pinnedMessages.length === 0 ? (
+                <p className="dash-ci-empty">No pinned messages yet.</p>
+              ) : (
+                pinnedMessages.map((msg) => (
+                  <div key={msg.id} className="dash-ci-quote">
+                    <div className="dash-ci-quote-head">
+                      <span className="dash-ci-quote-meta">
+                        <strong>{msg.authorUid === myUid ? "You" : peerLabel}</strong>
+                        <span>· {msg.timestamp}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="dash-ci-quote-x"
+                        aria-label="Unpin message"
+                        onClick={() => onTogglePin(msg)}
+                      >
+                        <X size={12} strokeWidth={2} />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="dash-ci-quote-body"
+                      onClick={() => onJumpToMessage(msg.id)}
+                    >
+                      {msg.text}
+                    </button>
+                  </div>
+                ))
+              )
+            ) : notedMessages.length === 0 ? (
+              <p className="dash-ci-empty">
+                Private notes you add are encrypted with your vault key — only you see them.
+              </p>
+            ) : (
+              notedMessages.map((msg) => (
+                <div key={msg.id} className="dash-ci-quote">
+                  <div className="dash-ci-quote-head">
+                    <span className="dash-ci-quote-meta">
+                      <strong>Private Note</strong>
+                      <span>· {msg.timestamp}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="dash-ci-quote-x"
+                      aria-label="Remove note"
+                      onClick={() => onRemoveNote(msg.id)}
+                    >
+                      <X size={12} strokeWidth={2} />
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    className="dash-pinned-item-body"
+                    className="dash-ci-quote-body"
                     onClick={() => onJumpToMessage(msg.id)}
                   >
-                    <span className="dash-pinned-snippet">{msg.text}</span>
-                    <span className="dash-pinned-time">{msg.timestamp}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="dash-pinned-unpin"
-                    aria-label="Unpin message"
-                    onClick={() => onTogglePin(msg)}
-                  >
-                    <X size={13} strokeWidth={2} />
+                    {msg.note}
                   </button>
                 </div>
-              ))}
-            </div>
-          )
-        ) : notedMessages.length === 0 ? (
-          <article className="dash-quiet-card">
-            <div className="dash-quiet-icon-well">
-              <StickyNote size={14} strokeWidth={1.8} />
-            </div>
-            <h3>No private notes</h3>
-            <p>Notes you add here are encrypted with your own vault key — your friend never sees them.</p>
-          </article>
-        ) : (
-          <div className="dash-pinned-list">
-            {notedMessages.map((msg) => (
-              <div key={msg.id} className="dash-pinned-item">
-                <button
-                  type="button"
-                  className="dash-pinned-item-body"
-                  onClick={() => onJumpToMessage(msg.id)}
-                >
-                  <span className="dash-pinned-note-text">{msg.note}</span>
-                  <span className="dash-pinned-time">{msg.text.slice(0, 42)}</span>
-                </button>
-                <button
-                  type="button"
-                  className="dash-pinned-unpin"
-                  aria-label="Remove note"
-                  onClick={() => onRemoveNote(msg.id)}
-                >
-                  <X size={13} strokeWidth={2} />
-                </button>
-              </div>
-            ))}
+              ))
+            )}
           </div>
-        )}
+        </div>
       </div>
 
       {conversation.status === "accepted" && (
-        <button
-          type="button"
-          className="dash-recovery-row-btn dash-fdm-remove-btn"
-          onClick={onRemoveFriend}
-        >
-          <UserMinus size={13} strokeWidth={2} />
-          <span>Remove Friend</span>
-        </button>
+        <div className="dash-ci-footer">
+          <button
+            type="button"
+            className="dash-hold-remove-btn"
+            onPointerDown={startHoldRemove}
+            onPointerUp={stopHoldRemove}
+            onPointerLeave={stopHoldRemove}
+            onPointerCancel={stopHoldRemove}
+          >
+            <span className="dash-hold-remove-fill" style={{ width: `${holdPct}%` }} aria-hidden="true" />
+            <span className="dash-ci-notch dash-ci-notch--danger dash-ci-notch--footer" aria-hidden="true" />
+            <UserMinus size={14} strokeWidth={1.9} className="dash-hold-remove-fg" />
+            <span className="dash-hold-remove-fg">Hold to Remove Friend</span>
+          </button>
+        </div>
       )}
     </aside>
   );

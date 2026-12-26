@@ -12,6 +12,7 @@ import {
   sendPasswordResetEmail,
   setPersistence,
   signInWithCredential,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -31,7 +32,9 @@ import { auth, db, firebaseConfig, githubProvider, googleProvider } from "../lib
 
 export interface QrSessionResponse {
   sessionId: string;
+  secret?: string;
   qrPayload: string;
+  expiresAtMs?: number;
   expiresInSecs: number;
 }
 
@@ -299,6 +302,29 @@ async function retryOnNetworkError<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function createQrSession(): Promise<QrSessionResponse> {
+  if (AUTH_API_URL) {
+    try {
+      const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/create`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceLabel:
+            typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
+              ? "Windows Desktop"
+              : typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent)
+                ? "Mac Desktop"
+                : "Nexus Desktop",
+          platform: isTauriRuntime() ? "desktop" : "web",
+        }),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as QrSessionResponse;
+        if (data?.sessionId && data?.qrPayload) return data;
+      }
+    } catch {
+      // Fall through to local stub if offline
+    }
+  }
   if (isTauriRuntime()) {
     return invoke<QrSessionResponse>("create_qr_session");
   }
@@ -306,7 +332,86 @@ export async function createQrSession(): Promise<QrSessionResponse> {
   return {
     sessionId: `NX-${randomCode}`,
     qrPayload: `https://nexus.app/auth/qr?token=NX-${randomCode}`,
-    expiresInSecs: 120,
+    expiresInSecs: 30,
+  };
+}
+
+export async function claimQrSession(
+  sessionId: string,
+  secret: string
+): Promise<
+  | { status: "pending" }
+  | { status: "expired" }
+  | { status: "approved"; customToken: string; uid: string; username: string }
+> {
+  if (!AUTH_API_URL || !sessionId || !secret) return { status: "expired" };
+  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/claim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId, secret }),
+  });
+  if (!resp.ok) return { status: "expired" };
+  const data = (await resp.json().catch(() => null)) as
+    | { status?: string; customToken?: string; uid?: string; username?: string }
+    | null;
+  if (data?.status === "approved" && typeof data.customToken === "string") {
+    return {
+      status: "approved",
+      customToken: data.customToken,
+      uid: data.uid || "",
+      username: data.username || "",
+    };
+  }
+  if (data?.status === "pending") return { status: "pending" };
+  return { status: "expired" };
+}
+
+export async function approveQrSession(
+  sessionId: string,
+  secret: string
+): Promise<{ deviceLabel: string; platform: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error("Sign in first to approve another device.");
+  const idToken = await user.getIdToken();
+  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/approve`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ sessionId, secret }),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    deviceLabel?: string;
+    platform?: string;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || "Could not approve QR sign-in.");
+  }
+  return {
+    deviceLabel: data.deviceLabel || "Nexus Desktop",
+    platform: data.platform || "desktop",
+  };
+}
+
+export async function completeQrSignIn(customToken: string): Promise<AuthFlowResult> {
+  await setPersistence(auth, browserLocalPersistence);
+  const cred = await signInWithCustomToken(auth, customToken);
+  const profile = await fetchUserProfile(cred.user.uid);
+  if (profile && profile.setupComplete) {
+    return {
+      status: "authenticated",
+      profile,
+      message: `Signed in as @${profile.username}`,
+    };
+  }
+  return {
+    status: "needs_setup",
+    userEmail: cred.user.email || "",
+    suggestedName: (cred.user.displayName || cred.user.email?.split("@")[0] || "nexus_user")
+      .replace(/[^a-zA-Z0-9_]/g, "_")
+      .slice(0, 20),
   };
 }
 

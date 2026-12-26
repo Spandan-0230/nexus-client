@@ -568,6 +568,7 @@ async function purgeAccountPermanently(
           const patch: Record<string, unknown> = {
             [`typing.${uid}`]: FieldValue.delete(),
             [`unreadCounts.${uid}`]: FieldValue.delete(),
+            [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
             updatedAt: FieldValue.serverTimestamp(),
           };
           if (data.status === "pending") {
@@ -1262,6 +1263,14 @@ app.get("/api/users/lookup", async (req, res) => {
 
     if (pubSnap.exists) {
       const pubData = pubSnap.data() ?? {};
+      const rawAvatar = pubData.avatarDataUrl;
+      const avatarDataUrl =
+        typeof rawAvatar === "string" &&
+        rawAvatar.length >= 32 &&
+        rawAvatar.length <= 80_000 &&
+        /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(rawAvatar)
+          ? rawAvatar
+          : null;
       res.json({
         ok: true,
         user: {
@@ -1269,6 +1278,7 @@ app.get("/api/users/lookup", async (req, res) => {
           username: String(pubData.username || normalized),
           usernameLower: String(pubData.usernameLower || normalized).toLowerCase(),
           identityPubKey: sanitizeIdentityPubKey(pubData.identityPubKey),
+          avatarDataUrl,
         },
       });
       return;
@@ -2270,6 +2280,322 @@ app.post("/api/auth/password-reset", async (req, res) => {
 
     logServerError("password-reset", err);
     res.status(500).json({ error: "Failed to send password reset email." });
+  }
+});
+
+const QR_SESSIONS_COLLECTION = "qr_login_sessions";
+const USER_SESSIONS_SUBCOLLECTION = "sessions";
+const QR_SESSION_TTL_MS = 35_000;
+const QR_SESSION_ID_RE = /^[a-f0-9]{32}$/;
+const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+
+function hashQrSecret(secret: string): string {
+  return crypto.createHash("sha256").update(`nexus-qr-v1:${secret}`).digest("hex");
+}
+
+app.post("/api/auth/qr/create", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("qr-create", clientIp, 60)) {
+    res.status(429).json({ error: "Too many QR requests. Please wait a moment." });
+    return;
+  }
+
+  const rawLabel = typeof req.body?.deviceLabel === "string" ? req.body.deviceLabel.trim() : "";
+  const deviceLabel = rawLabel.slice(0, 64) || "Nexus Desktop";
+  const rawPlat = typeof req.body?.platform === "string" ? req.body.platform.trim() : "";
+  const platform = rawPlat === "android" || rawPlat === "web" ? rawPlat : "desktop";
+
+  const sessionId = crypto.randomBytes(16).toString("hex");
+  const secret = crypto.randomBytes(32).toString("base64url");
+  const secretHash = hashQrSecret(secret);
+  const now = Date.now();
+  const expiresAtMs = now + QR_SESSION_TTL_MS;
+
+  try {
+    const db = admin.firestore();
+    await db.collection(QR_SESSIONS_COLLECTION).doc(sessionId).set({
+      secretHash,
+      status: "pending",
+      deviceLabel,
+      platform,
+      createdAtMs: now,
+      expiresAtMs,
+    });
+    res.json({
+      sessionId,
+      secret,
+      qrPayload: `nexus://qr?s=${sessionId}&k=${secret}`,
+      expiresAtMs,
+      expiresInSecs: 30,
+    });
+  } catch (err) {
+    logServerError("qr-create", err);
+    res.status(500).json({ error: "Could not start QR sign-in session." });
+  }
+});
+
+app.post("/api/auth/qr/approve", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("qr-approve", clientIp, 40)) {
+    res.status(429).json({ error: "Too many approval attempts." });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Sign in on this device before approving a QR login." });
+    return;
+  }
+
+  const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+  const secret = typeof req.body?.secret === "string" ? req.body.secret.trim() : "";
+  if (!QR_SESSION_ID_RE.test(sessionId) || secret.length < 32 || secret.length > 128) {
+    res.status(400).json({ error: "Invalid QR code." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const pendingState = await getActivePendingDeletion(decoded.uid);
+    if (pendingState.state !== "none") {
+      res.status(403).json({ error: "Account is scheduled for deletion and cannot approve QR logins." });
+      return;
+    }
+
+    const userSnap = await db.collection("users").doc(decoded.uid).get();
+    const username =
+      userSnap.exists && typeof userSnap.data()?.username === "string"
+        ? (userSnap.data()?.username as string)
+        : "";
+
+    const expectedHash = hashQrSecret(secret);
+    const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
+    const sessionRef = db.collection(QR_SESSIONS_COLLECTION).doc(sessionId);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists) return { ok: false as const, status: 404, error: "QR code expired or invalid." };
+      const data = snap.data() || {};
+      const storedHash = typeof data.secretHash === "string" ? data.secretHash : "";
+      if (!safeEqualHex(expectedHash, storedHash)) {
+        return { ok: false as const, status: 403, error: "QR signature mismatch." };
+      }
+      const expiresAtMs = typeof data.expiresAtMs === "number" ? data.expiresAtMs : 0;
+      if (Date.now() > expiresAtMs) {
+        tx.delete(sessionRef);
+        return { ok: false as const, status: 410, error: "QR code expired. Scan the refreshed code." };
+      }
+      if (data.status !== "pending") {
+        return { ok: false as const, status: 409, error: "QR code was already used." };
+      }
+      tx.update(sessionRef, {
+        status: "approved",
+        customToken,
+        uid: decoded.uid,
+        username,
+        approvedAtMs: Date.now(),
+      });
+      return {
+        ok: true as const,
+        deviceLabel: typeof data.deviceLabel === "string" ? data.deviceLabel : "Nexus Desktop",
+        platform: typeof data.platform === "string" ? data.platform : "desktop",
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      deviceLabel: outcome.deviceLabel,
+      platform: outcome.platform,
+    });
+  } catch (err) {
+    logServerError("qr-approve", err);
+    res.status(500).json({ error: "Could not approve QR sign-in." });
+  }
+});
+
+app.post("/api/auth/qr/claim", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("qr-claim", clientIp, 300)) {
+    res.status(429).json({ error: "Polling too fast." });
+    return;
+  }
+
+  const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+  const secret = typeof req.body?.secret === "string" ? req.body.secret.trim() : "";
+  if (!QR_SESSION_ID_RE.test(sessionId) || secret.length < 32 || secret.length > 128) {
+    res.status(400).json({ error: "Invalid QR session." });
+    return;
+  }
+
+  const expectedHash = hashQrSecret(secret);
+
+  try {
+    const db = admin.firestore();
+    const sessionRef = db.collection(QR_SESSIONS_COLLECTION).doc(sessionId);
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists) return { status: "expired" as const };
+      const data = snap.data() || {};
+      const storedHash = typeof data.secretHash === "string" ? data.secretHash : "";
+      if (!safeEqualHex(expectedHash, storedHash)) {
+        return { status: "invalid" as const };
+      }
+      const expiresAtMs = typeof data.expiresAtMs === "number" ? data.expiresAtMs : 0;
+      if (Date.now() > expiresAtMs) {
+        tx.delete(sessionRef);
+        return { status: "expired" as const };
+      }
+      if (data.status === "approved" && typeof data.customToken === "string") {
+        // Strictly single-use: delete immediately on claim
+        tx.delete(sessionRef);
+        return {
+          status: "approved" as const,
+          customToken: data.customToken,
+          uid: typeof data.uid === "string" ? data.uid : "",
+          username: typeof data.username === "string" ? data.username : "",
+        };
+      }
+      return { status: "pending" as const };
+    });
+
+    if (result.status === "invalid") {
+      res.status(403).json({ error: "Invalid QR session." });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    logServerError("qr-claim", err);
+    res.status(500).json({ error: "Could not check QR sign-in status." });
+  }
+});
+
+app.post("/api/auth/devices/heartbeat", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  const deviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const name = rawName.slice(0, 64) || "Nexus Device";
+  const rawPlat = typeof req.body?.platform === "string" ? req.body.platform.trim() : "";
+  const platform = rawPlat === "android" || rawPlat === "desktop" ? rawPlat : "web";
+  if (!DEVICE_ID_RE.test(deviceId)) {
+    res.status(400).json({ error: "Invalid device ID." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const ref = db
+      .collection("users")
+      .doc(decoded.uid)
+      .collection(USER_SESSIONS_SUBCOLLECTION)
+      .doc(deviceId);
+    const snap = await ref.get();
+    if (snap.exists && snap.data()?.revoked === true) {
+      res.json({ ok: false, revoked: true });
+      return;
+    }
+    const now = Date.now();
+    await ref.set(
+      {
+        deviceId,
+        name,
+        platform,
+        revoked: false,
+        createdAtMs:
+          snap.exists && typeof snap.data()?.createdAtMs === "number"
+            ? (snap.data()?.createdAtMs as number)
+            : now,
+        lastActiveAtMs: now,
+      },
+      { merge: true }
+    );
+    res.json({ ok: true, revoked: false });
+  } catch (err) {
+    logServerError("device-heartbeat", err);
+    res.status(500).json({ error: "Could not update device session." });
+  }
+});
+
+app.get("/api/auth/devices", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const snap = await db
+      .collection("users")
+      .doc(decoded.uid)
+      .collection(USER_SESSIONS_SUBCOLLECTION)
+      .get();
+    const devices = snap.docs
+      .map((d) => d.data())
+      .filter((d) => d.revoked !== true)
+      .map((d) => ({
+        deviceId: typeof d.deviceId === "string" ? d.deviceId : "",
+        name: typeof d.name === "string" ? d.name : "Nexus Device",
+        platform: d.platform === "android" || d.platform === "desktop" ? d.platform : "web",
+        createdAtMs: typeof d.createdAtMs === "number" ? d.createdAtMs : 0,
+        lastActiveAtMs: typeof d.lastActiveAtMs === "number" ? d.lastActiveAtMs : 0,
+      }))
+      .filter((d) => d.deviceId)
+      .sort((a, b) => b.lastActiveAtMs - a.lastActiveAtMs);
+    res.json({ devices });
+  } catch (err) {
+    logServerError("devices-list", err);
+    res.status(500).json({ error: "Could not load connected devices." });
+  }
+});
+
+app.delete("/api/auth/devices/:deviceId", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  const targetId = typeof req.params.deviceId === "string" ? req.params.deviceId.trim() : "";
+  if (!DEVICE_ID_RE.test(targetId)) {
+    res.status(400).json({ error: "Invalid device ID." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const ref = db
+      .collection("users")
+      .doc(decoded.uid)
+      .collection(USER_SESSIONS_SUBCOLLECTION)
+      .doc(targetId);
+    await ref.set(
+      {
+        deviceId: targetId,
+        revoked: true,
+        revokedAtMs: Date.now(),
+      },
+      { merge: true }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    logServerError("device-revoke", err);
+    res.status(500).json({ error: "Could not disconnect device." });
   }
 });
 

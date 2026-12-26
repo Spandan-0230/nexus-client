@@ -874,7 +874,11 @@ class MainActivity : TauriActivity() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       )
 
-      val avatarBmp = NexusMessagingService.renderAvatarBitmap(safeTitle, normCat)
+      val avatarBmp = NexusMessagingService.renderAvatarBitmap(
+        safeTitle,
+        normCat,
+        NexusMessagingService.loadConversationAvatar(this@MainActivity, safeTarget)
+      )
       val builder = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(smallIcon)
         .setContentTitle(safeTitle)
@@ -963,6 +967,11 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun syncConversationKey(convId: String, rawKeyBase64: String) {
       NexusMessagingService.saveConversationKey(applicationContext, convId.trim(), rawKeyBase64)
+    }
+
+    @JavascriptInterface
+    fun syncConversationAvatar(convId: String, avatarDataUrl: String) {
+      NexusMessagingService.saveConversationAvatar(applicationContext, convId.trim(), avatarDataUrl)
     }
 
     @JavascriptInterface

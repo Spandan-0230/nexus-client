@@ -63,6 +63,7 @@ service cloud.firestore {
     //   - muted: bool (required)
     //   - pinned: bool (required)
     //   - hidden: bool (required)
+    //   - nickname: string | null (optional, <= 32 chars when non-null)
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/dm_notes
@@ -124,6 +125,7 @@ service cloud.firestore {
     //   - username: string (required, matches ^[a-zA-Z0-9_]{3,20}$)
     //   - usernameLower: string (required, matches ^[a-z0-9_]{3,20}$ and equals username.lower())
     //   - identityPubKey: map (optional, { kty: 'EC', crv: 'P-256', x: 32..128, y: 32..128 })
+    //   - avatarDataUrl: string | null (optional, 32..80000 chars, data:image/(webp|jpeg|png);base64,...)
     //   - updatedAt: timestamp (required)
     //
     // Collection: presence
@@ -166,6 +168,24 @@ service cloud.firestore {
     //   - clientUpdatedAt: int (required, >= 0)
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: conversations/{convId}/media
+    // Document ID: {mediaId} (1..128 chars, not '.' or '..', no '/')
+    // Fields:
+    //   - uploaderUid: string (required, 1..128 chars, immutable on update, must equal request.auth.uid on create)
+    //   - chunkCount: int (required, 1..25, immutable on update)
+    //   - byteSize: int (required, 1..12000000, immutable on update)
+    //   - complete: bool (required)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: conversations/{convId}/media/{mediaId}/chunks
+    // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
+    // Fields:
+    //   - index: int (required, 0..24 and < parent chunkCount, immutable — updates disabled)
+    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
+    //   - createdAt: timestamp (required, immutable — updates disabled)
     //
     // Server-only collections (default-denied):
     //   - email_otps
@@ -507,6 +527,7 @@ service cloud.firestore {
         'username',
         'usernameLower',
         'identityPubKey',
+        'avatarDataUrl',
         'updatedAt'
       ];
       let requiredFields = [
@@ -526,6 +547,12 @@ service cloud.firestore {
              data.usernameLower.matches('^[a-z0-9_]{3,20}$') &&
              data.usernameLower == data.username.lower() &&
              (!('identityPubKey' in data) || isValidP256PublicKey(data.identityPubKey)) &&
+             (!('avatarDataUrl' in data) ||
+              data.avatarDataUrl == null ||
+              (data.avatarDataUrl is string &&
+               data.avatarDataUrl.size() >= 32 &&
+               data.avatarDataUrl.size() <= 80000 &&
+               data.avatarDataUrl.matches('^data:image/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$'))) &&
              data.updatedAt is timestamp;
     }
 
@@ -585,12 +612,17 @@ service cloud.firestore {
     }
 
     function isValidDmPrefs(data) {
-      let allowedFields = ['muted', 'pinned', 'hidden', 'updatedAt'];
+      let allowedFields = ['muted', 'pinned', 'hidden', 'nickname', 'updatedAt'];
+      let requiredFields = ['muted', 'pinned', 'hidden', 'updatedAt'];
       return hasOnlyAllowedFields(allowedFields) &&
-             hasRequiredFields(allowedFields) &&
+             hasRequiredFields(requiredFields) &&
              data.muted is bool &&
              data.pinned is bool &&
              data.hidden is bool &&
+             (!('nickname' in data) ||
+              data.nickname == null ||
+              (data.nickname is string &&
+               data.nickname.size() <= 32)) &&
              data.updatedAt is timestamp;
     }
 
@@ -968,6 +1000,49 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidDmMedia(data) {
+      let allowedFields = [
+        'uploaderUid',
+        'chunkCount',
+        'byteSize',
+        'complete',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.uploaderUid is string &&
+             data.uploaderUid.size() >= 1 &&
+             data.uploaderUid.size() <= 128 &&
+             data.chunkCount is int &&
+             data.chunkCount >= 1 &&
+             data.chunkCount <= 25 &&
+             data.byteSize is int &&
+             data.byteSize >= 1 &&
+             data.byteSize <= 12000000 &&
+             data.complete is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isDmMediaUploader(convId, mediaId) {
+      let mediaPath = /databases/$(database)/documents/conversations/$(convId)/media/$(mediaId);
+      return isValidMsgId(mediaId) &&
+             exists(mediaPath) &&
+             get(mediaPath).data.uploaderUid == request.auth.uid;
+    }
+
+    function isValidDmMediaChunkCreate(convId, mediaId, chunkId, data) {
+      let mediaPath = /databases/$(database)/documents/conversations/$(convId)/media/$(mediaId);
+      return isValidMsgId(mediaId) &&
+             chunkId.matches('^[0-9]{1,2}$') &&
+             exists(mediaPath) &&
+             get(mediaPath).data.uploaderUid == request.auth.uid &&
+             isValidSelfMediaChunk(data) &&
+             chunkId == string(data.index) &&
+             data.index < get(mediaPath).data.chunkCount;
+    }
+
     function isValidDevice(data) {
       let allowedFields = ['token', 'platform', 'updatedAt'];
       return hasOnlyAllowedFields(allowedFields) &&
@@ -1215,6 +1290,43 @@ service cloud.firestore {
 
         allow delete: if isConvParticipant(convId) &&
                         resource.data.authorUid == request.auth.uid;
+      }
+
+      // E2EE chunked media attachments within a conversation (ciphertext only; metadata in message ct)
+      match /media/{mediaId} {
+        allow get, list: if isConvParticipant(convId);
+
+        allow create: if isConvOpenForMessages(convId) &&
+                        isValidMsgId(mediaId) &&
+                        request.resource.data.uploaderUid == request.auth.uid &&
+                        isValidDmMedia(request.resource.data);
+
+        allow update: if isConvParticipant(convId) &&
+                        isValidMsgId(mediaId) &&
+                        resource.data.uploaderUid == request.auth.uid &&
+                        areImmutableFieldsUnchanged(['uploaderUid', 'chunkCount', 'byteSize', 'createdAt']) &&
+                        request.resource.data.uploaderUid == resource.data.uploaderUid &&
+                        request.resource.data.chunkCount == resource.data.chunkCount &&
+                        request.resource.data.byteSize == resource.data.byteSize &&
+                        request.resource.data.createdAt == resource.data.createdAt &&
+                        isValidDmMedia(request.resource.data);
+
+        allow delete: if isConvParticipant(convId) &&
+                        isValidMsgId(mediaId) &&
+                        resource.data.uploaderUid == request.auth.uid;
+
+        // Immutable encrypted media chunks belonging to the parent media document
+        match /chunks/{chunkId} {
+          allow get, list: if isConvParticipant(convId);
+
+          allow create: if isConvOpenForMessages(convId) &&
+                          isValidDmMediaChunkCreate(convId, mediaId, chunkId, request.resource.data);
+
+          allow update: if false;
+
+          allow delete: if isConvParticipant(convId) &&
+                          isDmMediaUploader(convId, mediaId);
+        }
       }
     }
 

@@ -23,6 +23,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Mic,
   Music,
   PanelRightClose,
   PanelRightOpen,
@@ -30,11 +31,13 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Plus,
   RefreshCw,
   Reply,
   RotateCcw,
   Search,
   ShieldCheck,
+  Smile,
   StickyNote,
   Trash2,
   X,
@@ -50,9 +53,12 @@ import {
 } from "../services/chatSync";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import { AttachmentPreview } from "./AttachmentPreview";
+import { Avatar } from "./Avatar";
+import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
 import { emitUiHint } from "./NotificationToast";
 import { RichMessageBody } from "./RichMessageBody";
+import { VoiceRecorderBar } from "./VoiceRecorderBar";
 
 export type { SelfMessage };
 
@@ -67,6 +73,7 @@ interface SelfDmViewProps {
   uid: string;
   displayName: string;
   initial: string;
+  avatarDataUrl?: string | null;
   messages: SelfMessage[];
   vaultStatus: VaultStatus;
   vaultKey: CryptoKey | null;
@@ -101,13 +108,17 @@ interface SelfDmInfoPanelProps {
   displayName: string;
   username: string;
   initial: string;
+  avatarDataUrl?: string | null;
   messages: SelfMessage[];
   hasRecoveryKey: boolean;
   recoveryKeyId?: string | null;
+  onEditAvatar?: () => void;
+  onSaveNickname?: (nickname: string | null) => Promise<void>;
   onOpenRecoveryModal: () => void;
   onJumpToMessage: (id: string) => void;
   onTogglePin: (id: string) => void;
   onRemoveNote: (id: string) => void;
+  onClosePanel?: () => void;
 }
 
 interface MenuState {
@@ -117,7 +128,7 @@ interface MenuState {
   asSheet: boolean;
 }
 
-const GROUP_WINDOW_MS = 5 * 60 * 1000;
+const GROUP_WINDOW_MS = 10 * 60 * 1000;
 
 function formatDateDivider(iso?: string, createdAtMs?: number): string | null {
   const date =
@@ -200,6 +211,7 @@ export function SelfDmView({
   uid,
   displayName,
   initial,
+  avatarDataUrl,
   messages,
   vaultStatus,
   vaultKey,
@@ -231,6 +243,8 @@ export function SelfDmView({
   const [sending, setSending] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -587,8 +601,44 @@ export function SelfDmView({
   };
 
   const handleReplyAction = (msg: SelfMessage) => {
-    setReplyTarget({ id: msg.id, snippet: buildReplySnippet(msg) });
+    setReplyTarget({ id: msg.id, snippet: buildReplySnippet(msg), authorUid: uid });
     composerRef.current?.focus();
+  };
+
+  const insertEmoji = (emoji: string) => {
+    const el = composerRef.current;
+    if (!el) {
+      setDraft((prev) => prev + emoji);
+      return;
+    }
+    const start = el.selectionStart ?? draft.length;
+    const end = el.selectionEnd ?? draft.length;
+    const next = draft.slice(0, start) + emoji + draft.slice(end);
+    setDraft(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + emoji.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const handleSendVoiceNote = (file: File) => {
+    setIsRecording(false);
+    if (vaultStatus !== "unlocked" || sending) return;
+    setSending(true);
+    setComposerError(null);
+    const replyToSend = replyTarget ?? undefined;
+    setReplyTarget(null);
+    void onSendMessage("", [file], replyToSend, (label, pct) => {
+      setUploadState({ label, pct });
+    })
+      .catch((err) => {
+        setComposerError(err instanceof Error ? err.message : "Could not send voice message.");
+      })
+      .finally(() => {
+        setSending(false);
+        setUploadState(null);
+      });
   };
 
   const startNoteEditing = (msg: SelfMessage) => {
@@ -893,10 +943,13 @@ export function SelfDmView({
       <div className="dash-main-header">
         <div className="dash-main-header-left">
           <div className="dash-dm-header-identity">
-            <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" role="img" aria-label={`${displayName} avatar`}>
-              <span>{initial}</span>
-              <span className="dash-online-dot" aria-hidden="true" />
-            </div>
+            <Avatar
+              label={displayName}
+              src={avatarDataUrl}
+              className="dash-avatar dash-avatar--sm dash-avatar--on-black"
+              online
+              ariaLabel={`${displayName} avatar`}
+            />
             <div className="dash-dm-header-titles">
               <div className="dash-dm-header-row">
                 <h1 className="dash-headline-md">{displayName}</h1>
@@ -1383,12 +1436,16 @@ export function SelfDmView({
                         {msg.replyTo && (
                           <button
                             type="button"
-                            className="dash-reply-quote"
+                            className="dash-reply-row"
                             onClick={() => scrollToMessage(msg.replyTo!.id)}
                           >
-                            <CornerUpLeft size={11} strokeWidth={2} aria-hidden="true" />
-                            <strong>{displayName}</strong>
-                            <span>{msg.replyTo.snippet}</span>
+                            <span className="dash-reply-spline" aria-hidden="true" />
+                            <CornerUpLeft size={11} strokeWidth={2} className="dash-reply-arrow" aria-hidden="true" />
+                            <span className="dash-reply-label">
+                              Replying to <strong>{displayName}</strong>
+                              <span className="dash-reply-dot">·</span>
+                              <span className="dash-reply-snippet">{msg.replyTo.snippet}</span>
+                            </span>
                           </button>
                         )}
 
@@ -1398,9 +1455,11 @@ export function SelfDmView({
                               {msg.timestamp}
                             </span>
                           ) : (
-                            <div className="dash-avatar dash-avatar--sm dash-avatar--on-black" aria-hidden="true">
-                              <span>{initial}</span>
-                            </div>
+                            <Avatar
+                              label={displayName || initial}
+                              src={avatarDataUrl}
+                              className="dash-avatar dash-avatar--sm dash-avatar--on-black"
+                            />
                           )}
 
                           <div className="dash-dm-content">
@@ -1634,75 +1693,70 @@ export function SelfDmView({
                           </div>
                         </div>
 
-                        {/* Floating Hover Action Toolbar (Desktop) */}
+                        {/* Two-Island Floating Action Keyblock (Desktop) */}
                         {!isEditing && (
-                          <div className="dash-dm-toolbar" role="toolbar" aria-label="Message actions">
+                          <div className="dash-kb-toolbar" role="toolbar" aria-label="Message actions">
+                            <div className="dash-kb-island">
+                              <button
+                                type="button"
+                                className="dash-kb-btn dash-kb-btn--reply"
+                                aria-label="Reply"
+                                title="Reply"
+                                onClick={() => handleReplyAction(msg)}
+                              >
+                                <Reply size={13} strokeWidth={2} />
+                                <span>Reply</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={`dash-kb-btn ${!editable ? "is-disabled" : ""}`}
+                                title={editable ? "Edit" : "Edit expired (15m)"}
+                                aria-label={editable ? "Edit message" : "Edit window expired"}
+                                disabled={!editable}
+                                onClick={() => startEditing(msg)}
+                              >
+                                <Pencil size={13} strokeWidth={1.9} />
+                              </button>
+                              <button
+                                type="button"
+                                className={`dash-kb-btn ${msg.note ? "is-active" : ""}`}
+                                title={msg.note ? "Edit note" : "Add to notes"}
+                                aria-label={msg.note ? "Edit note" : "Add note"}
+                                onClick={() => startNoteEditing(msg)}
+                              >
+                                <StickyNote size={13} strokeWidth={1.9} />
+                              </button>
+                              <button
+                                type="button"
+                                className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
+                                title={msg.pinned ? "Unpin" : "Pin"}
+                                aria-label={msg.pinned ? "Unpin message" : "Pin message"}
+                                onClick={() =>
+                                  void onTogglePin(msg.id).catch((err) => {
+                                    emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+                                  })
+                                }
+                              >
+                                {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="dash-kb-btn"
+                                title={copiedId === msg.id ? "Copied" : "Copy"}
+                                aria-label="Copy message"
+                                onClick={() => void handleCopy(msg)}
+                              >
+                                {copiedId === msg.id ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
+                              </button>
+                            </div>
                             <button
                               type="button"
-                              className="dash-toolbar-btn dash-tooltip-btn"
-                              data-tooltip="Reply"
-                              aria-label="Reply"
-                              onClick={() => handleReplyAction(msg)}
-                            >
-                              <Reply size={13} strokeWidth={2} />
-                            </button>
-                            <button
-                              type="button"
-                              className={`dash-toolbar-btn dash-tooltip-btn ${msg.note ? "is-active" : ""}`}
-                              data-tooltip={msg.note ? "Edit note" : "Add note"}
-                              aria-label={msg.note ? "Edit note" : "Add note"}
-                              onClick={() => startNoteEditing(msg)}
-                            >
-                              <StickyNote size={13} strokeWidth={2} />
-                            </button>
-                            <button
-                              type="button"
-                              className={`dash-toolbar-btn dash-tooltip-btn ${msg.pinned ? "is-active" : ""}`}
-                              data-tooltip={msg.pinned ? "Unpin" : "Pin"}
-                              aria-label={msg.pinned ? "Unpin message" : "Pin message"}
-                              onClick={() =>
-                                void onTogglePin(msg.id).catch((err) => {
-                                  emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
-                                })
-                              }
-                            >
-                              {msg.pinned ? (
-                                <PinOff size={13} strokeWidth={2} />
-                              ) : (
-                                <Pin size={13} strokeWidth={2} />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              className="dash-toolbar-btn dash-tooltip-btn"
-                              data-tooltip={copiedId === msg.id ? "Copied" : "Copy"}
-                              aria-label="Copy message"
-                              onClick={() => void handleCopy(msg)}
-                            >
-                              {copiedId === msg.id ? (
-                                <Check size={13} strokeWidth={2.2} />
-                              ) : (
-                                <Copy size={13} strokeWidth={2} />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              className={`dash-toolbar-btn dash-tooltip-btn ${!editable ? "is-disabled" : ""}`}
-                              data-tooltip={editable ? "Edit" : "Edit expired (15m)"}
-                              aria-label={editable ? "Edit message" : "Edit window expired"}
-                              disabled={!editable}
-                              onClick={() => startEditing(msg)}
-                            >
-                              <Pencil size={13} strokeWidth={2} />
-                            </button>
-                            <button
-                              type="button"
-                              className="dash-toolbar-btn dash-toolbar-btn--danger dash-tooltip-btn"
-                              data-tooltip="Delete"
+                              className="dash-kb-delete"
+                              title="Delete"
                               aria-label="Delete message"
                               onClick={() => handleRequestDelete(msg)}
                             >
-                              <Trash2 size={13} strokeWidth={2} />
+                              <Trash2 size={13.5} strokeWidth={1.9} />
                             </button>
                           </div>
                         )}
@@ -1720,9 +1774,9 @@ export function SelfDmView({
             {replyTarget && (
               <div className="dash-composer-reply-bar">
                 <div className="dash-composer-reply-info">
-                  <Reply size={12} strokeWidth={2} />
+                  <CornerUpLeft size={12} strokeWidth={2} />
                   <span>
-                    Replying to <strong>{displayName}</strong>: {replyTarget.snippet}
+                    Replying to <strong>{displayName}</strong> · {replyTarget.snippet}
                   </span>
                 </div>
                 <button
@@ -1790,55 +1844,99 @@ export function SelfDmView({
               </div>
             )}
 
-            <form className="dash-dm-composer" onSubmit={handleComposerSubmit}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => {
-                  if (e.target.files) addFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="dash-attach-btn dash-tooltip-btn"
-                data-tooltip="Attach files"
-                aria-label="Attach files"
-                disabled={sending}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Paperclip size={15} strokeWidth={1.9} />
-              </button>
-              <textarea
-                ref={composerRef}
-                rows={1}
-                className="dash-dm-composer-input"
-                placeholder={`Message @${displayName} (Me) · Markdown, code, & files`}
-                aria-label={`Message ${displayName} (Me)`}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                onPaste={handlePaste}
-              />
-              <button
-                type="submit"
-                className="dash-dm-send-btn"
-                disabled={sending || (!draft.trim() && pendingFiles.length === 0)}
-                aria-label="Send message"
-                title="Send (Enter)"
-              >
-                {sending ? (
-                  <Loader2 size={14} strokeWidth={2.2} className="is-spinning" />
-                ) : (
-                  <ArrowUp size={15} strokeWidth={2.4} />
-                )}
-              </button>
-            </form>
+            <div className="nx-composer-anchor">
+              {emojiOpen && (
+                <EmojiPicker
+                  onSelect={insertEmoji}
+                  onClose={() => setEmojiOpen(false)}
+                />
+              )}
+
+              {isRecording ? (
+                <VoiceRecorderBar
+                  onSend={handleSendVoiceNote}
+                  onCancel={() => setIsRecording(false)}
+                  onError={(msg) => setComposerError(msg)}
+                />
+              ) : (
+                <form className="dash-dm-composer nx-capsule-composer" onSubmit={handleComposerSubmit}>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      if (e.target.files) addFiles(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="nx-composer-icon-btn"
+                    aria-label="Attach files"
+                    title="Attach files"
+                    disabled={sending}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Plus size={17} strokeWidth={1.9} />
+                  </button>
+                  <textarea
+                    ref={composerRef}
+                    rows={1}
+                    className="dash-dm-composer-input"
+                    placeholder={`Message @${displayName} (Me)`}
+                    aria-label={`Message ${displayName} (Me)`}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={handleComposerKeyDown}
+                    onPaste={handlePaste}
+                  />
+                  <div className="nx-composer-trailing">
+                    <button
+                      type="button"
+                      className={`nx-composer-icon-btn ${emojiOpen ? "is-active" : ""}`}
+                      aria-label="Insert emoji"
+                      aria-expanded={emojiOpen}
+                      title="Emoji"
+                      onClick={() => setEmojiOpen((prev) => !prev)}
+                    >
+                      <Smile size={16.5} strokeWidth={1.85} />
+                    </button>
+                    <button
+                      type="button"
+                      className="nx-composer-icon-btn"
+                      aria-label="Record voice message"
+                      title="Voice message"
+                      disabled={sending}
+                      onClick={() => {
+                        setEmojiOpen(false);
+                        setComposerError(null);
+                        setIsRecording(true);
+                      }}
+                    >
+                      <Mic size={16} strokeWidth={1.85} />
+                    </button>
+                    <span className="nx-composer-divider" aria-hidden="true" />
+                    <button
+                      type="submit"
+                      className="dash-dm-send-btn"
+                      disabled={sending || (!draft.trim() && pendingFiles.length === 0)}
+                      aria-label="Send message"
+                      title="Send (Enter)"
+                    >
+                      {sending ? (
+                        <Loader2 size={14} strokeWidth={2.2} className="is-spinning" />
+                      ) : (
+                        <ArrowUp size={15.5} strokeWidth={2.35} />
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
             <div className="dash-e2ee-note">
               <Lock size={11} strokeWidth={2.1} aria-hidden="true" />
-              <span>End-to-end encrypted · Drag right to reply · Double-click to edit (15m)</span>
+              <span>End-to-end encrypted · Saved space</span>
             </div>
           </div>
         </>
@@ -1951,15 +2049,22 @@ export function SelfDmInfoPanel({
   displayName,
   username,
   initial,
+  avatarDataUrl,
   messages,
   hasRecoveryKey,
   recoveryKeyId,
+  onEditAvatar,
+  onSaveNickname,
   onOpenRecoveryModal,
   onJumpToMessage,
   onTogglePin,
   onRemoveNote,
+  onClosePanel,
 }: SelfDmInfoPanelProps) {
   const [panelTab, setPanelTab] = useState<"pinned" | "notes">("pinned");
+  const [editingNick, setEditingNick] = useState(false);
+  const [nickDraft, setNickDraft] = useState(displayName);
+  const [nickBusy, setNickBusy] = useState(false);
 
   const pinnedMessages = useMemo(
     () => messages.filter((msg) => msg.pinned).slice().reverse(),
@@ -1970,151 +2075,235 @@ export function SelfDmInfoPanel({
     [messages]
   );
 
+  const handleSaveNick = async () => {
+    if (!onSaveNickname) return;
+    setNickBusy(true);
+    try {
+      const cleaned = nickDraft.trim();
+      await onSaveNickname(cleaned && cleaned !== username ? cleaned : null);
+      setEditingNick(false);
+    } finally {
+      setNickBusy(false);
+    }
+  };
+
   return (
-    <aside className="dash-context-panel" aria-label="Saved Space details">
-      <div className="dash-context-header">
-        <h2 className="dash-headline-md">Saved Space</h2>
-        <span className="dash-quiet-dot" aria-hidden="true" />
-      </div>
-
-      <article className="dash-profile-summary-card">
-        <div className="dash-avatar dash-avatar--lg dash-avatar--on-card" role="img" aria-label={`${displayName} avatar`}>
-          <span>{initial}</span>
-          <span className="dash-online-dot dash-online-dot--lg" aria-hidden="true" />
-        </div>
-        <div className="dash-profile-summary-text">
-          <h3>{displayName}</h3>
-          <span>@{username || displayName}</span>
-        </div>
-        <div className="dash-profile-stats dash-profile-stats--3">
-          <div className="dash-stat-box">
-            <span className="dash-stat-label">MSGS</span>
-            <span className="dash-stat-value">{messages.length}</span>
+    <aside className="dash-context-panel dash-ci-panel" aria-label="Saved Space details">
+      <div className="dash-ci-top">
+        <div className="dash-ci-header">
+          <div className="dash-ci-header-title">
+            <ShieldCheck size={15} strokeWidth={1.9} className="dash-muted-icon" aria-hidden="true" />
+            <h2 className="dash-headline-md">Saved Space</h2>
           </div>
-          <div className="dash-stat-box">
-            <span className="dash-stat-label">PINNED</span>
-            <span className="dash-stat-value">{pinnedMessages.length}</span>
-          </div>
-          <div className="dash-stat-box">
-            <span className="dash-stat-label">NOTES</span>
-            <span className="dash-stat-value">{notedMessages.length}</span>
-          </div>
-        </div>
-      </article>
-
-      <div className="dash-pinned-section">
-        <div role="tablist" aria-label="Saved items" className="dash-segmented dash-panel-tabs">
-          <button
-            role="tab"
-            type="button"
-            aria-selected={panelTab === "pinned"}
-            className={`dash-seg-tab ${panelTab === "pinned" ? "is-active" : ""}`}
-            onClick={() => setPanelTab("pinned")}
-          >
-            Pinned ({pinnedMessages.length})
-          </button>
-          <button
-            role="tab"
-            type="button"
-            aria-selected={panelTab === "notes"}
-            className={`dash-seg-tab ${panelTab === "notes" ? "is-active" : ""}`}
-            onClick={() => setPanelTab("notes")}
-          >
-            Notes ({notedMessages.length})
-          </button>
+          {onClosePanel && (
+            <button
+              type="button"
+              className="dash-ci-close-btn"
+              aria-label="Close Saved Space"
+              title="Close panel"
+              onClick={onClosePanel}
+            >
+              <X size={15} strokeWidth={2} />
+            </button>
+          )}
         </div>
 
-        {panelTab === "pinned" ? (
-          pinnedMessages.length === 0 ? (
-            <article className="dash-quiet-card">
-              <div className="dash-quiet-icon-well">
-                <Pin size={15} strokeWidth={1.8} />
+        {/* Identity Section (matching Contact Info layout) */}
+        <section className="dash-ci-section">
+          <div className="dash-ci-identity-row">
+            <div className="dash-ci-identity-left">
+              <Avatar
+                label={displayName || initial}
+                src={avatarDataUrl}
+                className="dash-ci-avatar"
+                online
+                ariaLabel={onEditAvatar ? "Change profile picture" : `${displayName} avatar`}
+                onClick={onEditAvatar}
+              />
+              <div className="dash-info-identity-copy">
+                <span className="dash-ci-kicker">YOUR SPACE</span>
+                {editingNick ? (
+                  <div className="dash-nick-edit-row">
+                    <input
+                      type="text"
+                      maxLength={32}
+                      autoFocus
+                      className="dash-nick-input"
+                      value={nickDraft}
+                      placeholder={username || "Nickname"}
+                      onChange={(e) => setNickDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleSaveNick();
+                        else if (e.key === "Escape") setEditingNick(false);
+                      }}
+                    />
+                    <button type="button" className="dash-ci-edit-btn" disabled={nickBusy} onClick={() => void handleSaveNick()} aria-label="Save name">
+                      <Check size={13} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                ) : (
+                  <span className="dash-ci-name">{displayName}</span>
+                )}
+                <span className="dash-ci-sub">@{username || displayName} · Private E2EE</span>
               </div>
-              <h3>No pinned messages</h3>
-              <p>Hover, right-click, or long-press any message to pin it here for quick access.</p>
-            </article>
-          ) : (
-            <div className="dash-pinned-list">
-              {pinnedMessages.map((msg) => (
-                <div key={msg.id} className="dash-pinned-item">
+            </div>
+            {onSaveNickname && !editingNick && (
+              <button
+                type="button"
+                className="dash-ci-edit-btn"
+                title="Rename Saved Space (only you see this)"
+                aria-label="Rename Saved Space"
+                onClick={() => {
+                  setNickDraft(displayName);
+                  setEditingNick(true);
+                }}
+              >
+                <Pencil size={13} strokeWidth={1.9} />
+              </button>
+            )}
+          </div>
+
+          <div className="dash-profile-stats dash-profile-stats--3">
+            <div className="dash-stat-box">
+              <span className="dash-stat-label">MSGS</span>
+              <span className="dash-stat-value">{messages.length}</span>
+            </div>
+            <div className="dash-stat-box">
+              <span className="dash-stat-label">PINNED</span>
+              <span className="dash-stat-value">{pinnedMessages.length}</span>
+            </div>
+            <div className="dash-stat-box">
+              <span className="dash-stat-label">NOTES</span>
+              <span className="dash-stat-value">{notedMessages.length}</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Recovery Key Section (matching Safety Number box + divider) */}
+        <section className="dash-ci-section">
+          <div className="dash-ci-safety-head">
+            <span className="dash-ci-safety-label">
+              <KeyRound size={13} strokeWidth={2} />
+              <span>RECOVERY KEY</span>
+            </span>
+            <span className="dash-ci-verified">{hasRecoveryKey ? "ACTIVE" : "NOT SET"}</span>
+          </div>
+          <button
+            type="button"
+            className="dash-ci-safety-btn"
+            onClick={onOpenRecoveryModal}
+            title="Manage emergency recovery key"
+          >
+            <span className="dash-ci-safety-code">
+              {hasRecoveryKey ? `ID · ${recoveryKeyId || "active"}` : "Set up Emergency Recovery Key"}
+            </span>
+            <span className="dash-ci-safety-sep" aria-hidden="true" />
+            <KeyRound size={13} strokeWidth={1.9} />
+          </button>
+          <p className="dash-ci-safety-desc">
+            Unlocks your encrypted vault if you ever forget your Sync Passphrase.
+          </p>
+        </section>
+
+        {/* Underline Pinned / Notes Tabs (matching Contact Info) */}
+        <div className="dash-ci-tabs-wrap">
+          <div role="tablist" aria-label="Saved items" className="dash-ci-tabs">
+            <span className="dash-ci-tabs-sep" aria-hidden="true" />
+            <button
+              role="tab"
+              type="button"
+              aria-selected={panelTab === "pinned"}
+              className={`dash-ci-tab ${panelTab === "pinned" ? "is-active" : ""}`}
+              onClick={() => setPanelTab("pinned")}
+            >
+              <Pin size={13} strokeWidth={1.9} />
+              <span>Pinned</span>
+              <span className="dash-ci-tab-count">{pinnedMessages.length}</span>
+            </button>
+            <button
+              role="tab"
+              type="button"
+              aria-selected={panelTab === "notes"}
+              className={`dash-ci-tab ${panelTab === "notes" ? "is-active" : ""}`}
+              onClick={() => setPanelTab("notes")}
+            >
+              <StickyNote size={13} strokeWidth={1.9} />
+              <span>Notes</span>
+              <span className="dash-ci-tab-count">{notedMessages.length}</span>
+            </button>
+          </div>
+
+          <div className="dash-ci-list">
+            {panelTab === "pinned" ? (
+              pinnedMessages.length === 0 ? (
+                <p className="dash-ci-empty">No pinned messages yet.</p>
+              ) : (
+                pinnedMessages.map((msg) => (
+                  <div key={msg.id} className="dash-ci-quote">
+                    <div className="dash-ci-quote-head">
+                      <span className="dash-ci-quote-meta">
+                        <strong>{displayName}</strong>
+                        <span>· {msg.timestamp}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="dash-ci-quote-x"
+                        aria-label="Unpin message"
+                        onClick={() => onTogglePin(msg.id)}
+                      >
+                        <X size={12} strokeWidth={2} />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="dash-ci-quote-body"
+                      onClick={() => onJumpToMessage(msg.id)}
+                    >
+                      {msg.text || msg.attachments?.map((a) => a.name).join(", ")}
+                    </button>
+                  </div>
+                ))
+              )
+            ) : notedMessages.length === 0 ? (
+              <p className="dash-ci-empty">
+                Personal notes you add stay encrypted and organized here.
+              </p>
+            ) : (
+              notedMessages.map((msg) => (
+                <div key={msg.id} className="dash-ci-quote">
+                  <div className="dash-ci-quote-head">
+                    <span className="dash-ci-quote-meta">
+                      <strong>Note</strong>
+                      <span>· {msg.timestamp}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="dash-ci-quote-x"
+                      aria-label="Remove note"
+                      onClick={() => onRemoveNote(msg.id)}
+                    >
+                      <X size={12} strokeWidth={2} />
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    className="dash-pinned-item-body"
+                    className="dash-ci-quote-body"
                     onClick={() => onJumpToMessage(msg.id)}
                   >
-                    <span className="dash-pinned-snippet">
-                      {msg.text || msg.attachments?.map((a) => a.name).join(", ")}
-                    </span>
-                    <span className="dash-pinned-time">{msg.timestamp}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="dash-pinned-unpin"
-                    aria-label="Unpin message"
-                    title="Unpin"
-                    onClick={() => onTogglePin(msg.id)}
-                  >
-                    <X size={13} strokeWidth={2} />
+                    {msg.note}
                   </button>
                 </div>
-              ))}
-            </div>
-          )
-        ) : notedMessages.length === 0 ? (
-          <article className="dash-quiet-card">
-            <div className="dash-quiet-icon-well">
-              <StickyNote size={15} strokeWidth={1.8} />
-            </div>
-            <h3>No custom notes</h3>
-            <p>Attach personal notes to any message and they&apos;ll stay organized here.</p>
-          </article>
-        ) : (
-          <div className="dash-pinned-list">
-            {notedMessages.map((msg) => (
-              <div key={msg.id} className="dash-pinned-item">
-                <button
-                  type="button"
-                  className="dash-pinned-item-body"
-                  onClick={() => onJumpToMessage(msg.id)}
-                >
-                  <span className="dash-pinned-note-text">{msg.note}</span>
-                  <span className="dash-pinned-time">
-                    {msg.text
-                      ? msg.text.slice(0, 42) + (msg.text.length > 42 ? "…" : "")
-                      : msg.attachments?.[0]?.name || msg.timestamp}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="dash-pinned-unpin"
-                  aria-label="Remove note"
-                  title="Remove note"
-                  onClick={() => onRemoveNote(msg.id)}
-                >
-                  <X size={13} strokeWidth={2} />
-                </button>
-              </div>
-            ))}
+              ))
+            )}
           </div>
-        )}
+        </div>
       </div>
 
-      <button
-        type="button"
-        className="dash-recovery-row-btn"
-        onClick={onOpenRecoveryModal}
-      >
-        <KeyRound size={13} strokeWidth={2} />
-        <span>
-          {hasRecoveryKey
-            ? `Recovery Key (${recoveryKeyId || "active"})`
-            : "Set up Recovery Key"}
-        </span>
-      </button>
-
-      <div className="dash-local-note">
-        <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
-        <span>Trusted device · Auto-unlock active</span>
+      <div className="dash-ci-footer">
+        <div className="dash-local-note">
+          <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
+          <span>Trusted device · Auto-unlock active</span>
+        </div>
       </div>
     </aside>
   );

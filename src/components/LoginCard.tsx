@@ -1067,7 +1067,7 @@ export function LoginCard({
           </div>
 
           {/* Right Column: Floating QR Login Panel */}
-          <QrLoginPanel />
+          <QrLoginPanel onAuthenticated={onAuthenticated} />
         </div>
       </section>
     </div>

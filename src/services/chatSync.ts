@@ -64,6 +64,7 @@ const AUTH_API_URL = (
 export interface ReplyRef {
   id: string;
   snippet: string;
+  authorUid?: string;
 }
 
 export interface AttachmentMeta {
