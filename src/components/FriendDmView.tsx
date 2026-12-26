@@ -268,17 +268,27 @@ export function FriendDmView({
     lastMarkedKeyRef.current = null;
     lastMarkedAtRef.current = 0;
     setActiveConversationId(conversation.id);
-    const meta = conversationMetaRef.current;
-    if (!document.hidden && (meta.unreadCount > 0 || meta.lastMessageAt > meta.myLastReadAt)) {
-      const readAt = meta.lastMessageAt > 0 ? meta.lastMessageAt : undefined;
-      if (readAt && readAt > lastMarkedAtRef.current) {
-        lastMarkedAtRef.current = readAt;
+    const tryMarkVisibleRead = () => {
+      if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) {
+        return;
       }
-      void markConversationRead(myUid, conversation.id, readAt).catch((err) => {
-        console.warn("[NexusDM] Could not mark conversation read on open:", err);
-      });
-    }
+      const meta = conversationMetaRef.current;
+      if (meta.unreadCount > 0 || meta.lastMessageAt > meta.myLastReadAt) {
+        const readAt = meta.lastMessageAt > 0 ? meta.lastMessageAt : undefined;
+        if (readAt && readAt > lastMarkedAtRef.current) {
+          lastMarkedAtRef.current = readAt;
+        }
+        void markConversationRead(myUid, conversation.id, readAt).catch((err) => {
+          console.warn("[NexusDM] Could not mark conversation read on open/focus:", err);
+        });
+      }
+    };
+    tryMarkVisibleRead();
+    window.addEventListener("focus", tryMarkVisibleRead);
+    document.addEventListener("visibilitychange", tryMarkVisibleRead);
     return () => {
+      window.removeEventListener("focus", tryMarkVisibleRead);
+      document.removeEventListener("visibilitychange", tryMarkVisibleRead);
       setActiveConversationId(null);
       setTypingState(myUid, conversation.id, false);
     };
@@ -343,8 +353,11 @@ export function FriendDmView({
 
         onMessagesSnapshotRef.current?.(msgs, meta.safetyFingerprint, meta.peerHasKey);
 
-        // Mark latest incoming message as read once when window is visible
-        if (!document.hidden && msgs.length > 0) {
+        // Mark latest incoming message as read only when window is visible AND focused
+        // so unfocused open windows stay on double grey tick (delivered) until seen.
+        const isFocused =
+          !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+        if (isFocused && msgs.length > 0) {
           const last = msgs[msgs.length - 1];
           if (last.authorUid !== myUid) {
             const markKey = `${conversation.id}:${last.id}`;

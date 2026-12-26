@@ -105,6 +105,14 @@ interface AndroidNotificationBridge {
     category: string,
     timestampMs: number
   ) => void;
+  showNotificationWithId?: (
+    title: string,
+    body: string,
+    target: string,
+    category: string,
+    timestampMs: number,
+    messageId: string
+  ) => void;
   requestNotificationPermission?: () => void;
   hasNotificationPermission?: () => boolean;
   setActiveConversation?: (conversationId: string) => void;
@@ -624,17 +632,33 @@ function dispatchOsNotification(
   sentAtMs: number,
   dedupeTag: string,
   senderName?: string,
-  groupName?: string
+  groupName?: string,
+  messageId?: string
 ): void {
   const androidBridge = getAndroidBridge();
+  const androidTitle =
+    category === "group_message" && groupName ? `${groupName}` : title;
+  const androidBody =
+    category === "group_message" && senderName
+      ? `@${senderName.replace(/^@+/, "")}: ${body}`
+      : body;
+  if (androidBridge?.showNotificationWithId) {
+    try {
+      androidBridge.showNotificationWithId(
+        androidTitle,
+        androidBody,
+        target,
+        category,
+        sentAtMs,
+        messageId || ""
+      );
+      return;
+    } catch {
+      // Fallback to 5-arg bridge
+    }
+  }
   if (androidBridge?.showNotificationEx) {
     try {
-      const androidTitle =
-        category === "group_message" && groupName ? `${groupName}` : title;
-      const androidBody =
-        category === "group_message" && senderName
-          ? `@${senderName.replace(/^@+/, "")}: ${body}`
-          : body;
       androidBridge.showNotificationEx(androidTitle, androidBody, target, category, sentAtMs);
       return;
     } catch {
@@ -776,6 +800,10 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
   );
   if (!input.skipOsAlert && (hidden || hasAndroidBridge)) {
     const tag = input.id ? `nexus-${input.category}-${input.id}` : `nexus-${input.category}-${convId || actionTarget}`;
+    const rawMsgId =
+      input.id && convId && input.id.startsWith(`${convId}:`)
+        ? input.id.slice(convId.length + 1)
+        : input.id || "";
     dispatchOsNotification(
       input.category,
       input.title,
@@ -784,7 +812,8 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
       sentAtMs,
       tag,
       cleanSender || undefined,
-      cleanGroup
+      cleanGroup,
+      rawMsgId
     );
   }
 

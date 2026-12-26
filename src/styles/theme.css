@@ -4593,6 +4593,119 @@ input {
   color: #53bdeb;
 }
 
+/* ================= Software Update Modal & Indicator ================= */
+.dash-update-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #53bdeb;
+  box-shadow: 0 0 8px rgba(83, 189, 235, 0.7);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.dash-settings-gear-btn {
+  position: relative;
+}
+
+.dash-settings-gear-btn .dash-update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  margin-left: 0;
+  width: 5.5px;
+  height: 5.5px;
+}
+
+.dash-update-version-pill {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  color: #8c8c96;
+  letter-spacing: 0.02em;
+}
+
+.dash-update-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12.5px;
+  color: #d4d4d8;
+}
+
+.dash-update-state.is-ok {
+  border-color: rgba(34, 197, 94, 0.28);
+  background: rgba(34, 197, 94, 0.08);
+  color: #d1fae5;
+}
+
+.dash-update-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.dash-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: #f7f7f8;
+}
+
+.dash-update-notes {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #a0a0a8;
+  white-space: pre-wrap;
+}
+
+.dash-update-verified {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #8c8c96;
+}
+
+.dash-update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.dash-update-progress-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.dash-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #ffffff;
+  transition: width 0.18s ease;
+}
+
+.dash-update-meta {
+  font-size: 11px;
+  color: #a0a0a8;
+}
+
 .dash-msg-status--error {
   color: #ff8e92;
 }

@@ -11,6 +11,8 @@ use tauri::{AppHandle, Manager, State};
 use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
+mod updater;
+#[cfg(target_os = "windows")]
 mod win_notifications;
 
 struct OAuthSessionState {
@@ -615,6 +617,49 @@ fn configure_desktop_webview(app: &tauri::App) {
     }
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let res = tauri::async_runtime::spawn_blocking(move || updater::check_for_update(&current))
+            .await
+            .map_err(|e| format!("Update check task failed: {e}"))??;
+        return serde_json::to_value(res).map_err(|e| e.to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Use native platform updater.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(
+    #[allow(unused_variables)] app: AppHandle,
+    #[allow(unused_variables)] url: String,
+    #[allow(unused_variables)] sha256: String,
+    #[allow(unused_variables)] size: Option<u64>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let expected_size = size.unwrap_or(0);
+        return tauri::async_runtime::spawn_blocking(move || {
+            updater::download_and_install(&app, &url, &sha256, expected_size)
+        })
+        .await
+        .map_err(|e| format!("Update install task failed: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Use native platform updater.".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -661,7 +706,10 @@ pub fn run() {
             start_oauth_browser_auth,
             cancel_oauth_browser_auth,
             create_qr_session,
-            send_desktop_notification
+            send_desktop_notification,
+            get_app_version,
+            check_app_update,
+            install_app_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nexus client");

@@ -1021,6 +1021,47 @@ export async function deriveConversationSharedKey(
   }
 }
 
+export async function deriveConversationSharedKeyBytes(
+  myPrivateKey: CryptoKey,
+  peerPublicKeyJwk: IdentityPublicKeyJwk,
+  conversationId: string
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!isValidIdentityPublicKeyJwk(peerPublicKeyJwk)) {
+    throw new Error("Peer encryption public key is invalid.");
+  }
+  const peerPublicKey = await crypto.subtle.importKey(
+    "jwk",
+    peerPublicKeyJwk,
+    ECDH_ALGO,
+    false,
+    []
+  );
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: "ECDH", public: peerPublicKey },
+    myPrivateKey,
+    256
+  );
+  const sharedBytes = new Uint8Array(sharedBits);
+  try {
+    const hkdfKey = await crypto.subtle.importKey("raw", sharedBytes, "HKDF", false, [
+      "deriveBits",
+    ]);
+    const derivedBits = await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: DM_HKDF_SALT,
+        info: new TextEncoder().encode(`nexus-dm-e2ee-v1:${conversationId}`),
+      },
+      hkdfKey,
+      256
+    );
+    return new Uint8Array(derivedBits);
+  } finally {
+    sharedBytes.fill(0);
+  }
+}
+
 export async function deriveSharedChatKey(
   myPrivateKey: CryptoKey,
   peerPublicKeyJwk: JsonWebKey

@@ -43,9 +43,11 @@ import {
   type ReplyRef,
 } from "./chatSync";
 import {
+  bytesToBase64,
   computeSafetyFingerprint,
   decryptJsonPayload,
   deriveConversationSharedKey,
+  deriveConversationSharedKeyBytes,
   encryptJsonPayload,
   getConversationId,
   isEncryptedEnvelope,
@@ -183,9 +185,74 @@ const lastDeliveredWritten = new Map<string, number>();
 const pendingDeliveredTimers = new Map<string, number>();
 const DELIVERY_ACK_DEBOUNCE_MS = 220;
 
+const syncedAndroidNotifKeys = new Set<string>();
+
+interface AndroidCryptoNotifBridge {
+  syncConversationKey?: (convId: string, rawKeyBase64: string) => void;
+  consumeDeliveredNotifIds?: () => string;
+}
+
+function getAndroidCryptoNotifBridge(): AndroidCryptoNotifBridge | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as { NexusAndroidAuth?: AndroidCryptoNotifBridge };
+  return win.NexusAndroidAuth ?? null;
+}
+
+function maybeSyncConversationKeyToAndroid(
+  conversationId: string,
+  myPrivateKey: CryptoKey,
+  peerPublicJwk: IdentityPublicKeyJwk,
+  myKeySig: string
+): void {
+  const bridge = getAndroidCryptoNotifBridge();
+  if (!bridge?.syncConversationKey) return;
+  const sig = `${conversationId}|${myKeySig}|${peerPublicJwk.x}:${peerPublicJwk.y}`;
+  if (syncedAndroidNotifKeys.has(sig)) return;
+  syncedAndroidNotifKeys.add(sig);
+  void deriveConversationSharedKeyBytes(myPrivateKey, peerPublicJwk, conversationId)
+    .then((raw) => {
+      try {
+        bridge.syncConversationKey?.(conversationId, bytesToBase64(raw));
+      } finally {
+        raw.fill(0);
+      }
+    })
+    .catch(() => {
+      syncedAndroidNotifKeys.delete(sig);
+    });
+}
+
+function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
+  const bridge = getAndroidCryptoNotifBridge();
+  if (!bridge?.consumeDeliveredNotifIds) return false;
+  try {
+    const raw = bridge.consumeDeliveredNotifIds();
+    if (!raw || raw === "[]") return false;
+    const arr = JSON.parse(raw) as Array<{ k?: string; c?: string; t?: number }>;
+    if (!Array.isArray(arr) || arr.length === 0) return false;
+    let dirty = false;
+    for (const item of arr) {
+      if (typeof item?.k === "string" && item.k) {
+        if (markNotifiedId(state, item.k)) dirty = true;
+      }
+      if (typeof item?.c === "string" && item.c && typeof item?.t === "number" && item.t > 0) {
+        const prev = state.lastNotifiedAtByConv[item.c] ?? 0;
+        if (item.t > prev) {
+          state.lastNotifiedAtByConv[item.c] = item.t;
+          dirty = true;
+        }
+      }
+    }
+    return dirty;
+  } catch {
+    return false;
+  }
+}
+
 export function clearDmRuntimeCaches(): void {
   peerProfileCache.clear();
   lastDeliveredWritten.clear();
+  syncedAndroidNotifKeys.clear();
   for (const timer of pendingDeliveredTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -440,6 +507,8 @@ async function resolveConversationCrypto(
     deriveConversationSharedKey(pair.privateKey, peerPublicJwk, conversationId, myKeySig),
     computeSafetyFingerprint(myPublicJwk, peerPublicJwk),
   ]);
+
+  maybeSyncConversationKeyToAndroid(conversationId, pair.privateKey, peerPublicJwk, myKeySig);
 
   return { sharedKey, myPublicJwk, peerPublicJwk, safetyFingerprint };
 }
@@ -1343,7 +1412,7 @@ export function subscribeConversations(
     onUpdate(summaries);
 
     if (allowNotifications) {
-      let stateDirty = false;
+      let stateDirty = mergeAndroidDeliveredNotifIds(notifState);
       for (const item of notifCandidates) {
         if (disposed) return;
         const prevMeta = notifState.knownStatusByConv[item.convId];
@@ -1466,6 +1535,11 @@ export function subscribeConversations(
           item.status !== "blocked" &&
           item.status !== "declined"
         ) {
+          // Wait for peer's public key snapshot before notifying so the in-app toast shows
+          // the decrypted message preview instead of permanently deduping "Encrypted message".
+          if (!item.peerPubKey) {
+            continue;
+          }
           const senderName = await ensurePeerName(item.lastMessageSenderUid, item.profile);
           if (disposed) return;
           let sharedKeyForCatchup = item.resolvedSharedKey;

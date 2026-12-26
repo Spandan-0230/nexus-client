@@ -34,6 +34,7 @@ import androidx.browser.customtabs.CustomTabsSession
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -47,7 +48,12 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.messaging.FirebaseMessaging
+import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +65,8 @@ class MainActivity : TauriActivity() {
   @Volatile private var cachedClientId: String? = null
   @Volatile private var cachedGoogleRequest: GetCredentialRequest? = null
   @Volatile private var pendingConversationId: String? = null
+  @Volatile private var pendingUpdateApkPath: String? = null
+  private val updateInProgress = AtomicBoolean(false)
 
   private val channelEnsured = AtomicBoolean(false)
   private val isRequestingNotificationPerm = AtomicBoolean(false)
@@ -81,6 +89,16 @@ class MainActivity : TauriActivity() {
     private const val CUSTOM_TABS_WARMUP_DELAY_MS = 1200L
     private const val MAX_TITLE_LEN = 120
     private const val MAX_BODY_LEN = 500
+    private const val UPDATE_MANIFEST_URL =
+      "https://github.com/Spandan-0230/nexus-client/releases/latest/download/latest.json"
+    private const val MAX_UPDATE_APK_BYTES = 100L * 1024L * 1024L
+    private const val MIN_UPDATE_APK_BYTES = 200L * 1024L
+    private val ALLOWED_UPDATE_HOSTS = setOf(
+      "github.com",
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com"
+    )
+    private val SHA256_HEX_RE = Regex("^[a-fA-F0-9]{64}$")
 
     @Volatile private var activeInstanceRef: WeakReference<MainActivity>? = null
     @Volatile private var isActivityForeground: Boolean = false
@@ -199,6 +217,15 @@ class MainActivity : TauriActivity() {
     // Wake JS Firestore listeners immediately when returning from background/sleep
     if (attachedWebView != null) {
       evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-resume'));")
+    }
+    // Resume staged APK install automatically once user returns from enabling "Install unknown apps"
+    val stagedPath = pendingUpdateApkPath
+    if (stagedPath != null && canInstallUnknownApps()) {
+      pendingUpdateApkPath = null
+      val apkFile = File(stagedPath)
+      if (apkFile.exists()) {
+        launchApkInstaller(apkFile)
+      }
     }
   }
 
@@ -327,6 +354,108 @@ class MainActivity : TauriActivity() {
       "window.__nexusPendingConversationId = $quoted;" +
         "window.dispatchEvent(new CustomEvent('nexus-open-conversation', { detail: { conversationId: $quoted } }));"
     evaluateJs(js)
+  }
+
+  private fun canInstallUnknownApps(): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      packageManager.canRequestPackageInstalls()
+    } else {
+      true
+    }
+  }
+
+  private fun isAllowedUpdateUrl(rawUrl: String): Boolean {
+    return try {
+      val parsed = URL(rawUrl)
+      parsed.protocol.equals("https", ignoreCase = true) &&
+        parsed.userInfo == null &&
+        ALLOWED_UPDATE_HOSTS.contains(parsed.host.lowercase())
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun openSafeUpdateConnection(initialUrl: String): HttpURLConnection {
+    var currentUrl = initialUrl.trim()
+    for (hop in 0..5) {
+      if (!isAllowedUpdateUrl(currentUrl)) {
+        throw SecurityException("Blocked untrusted update host.")
+      }
+      val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+        instanceFollowRedirects = false
+        connectTimeout = 15_000
+        readTimeout = 30_000
+        setRequestProperty("Cache-Control", "no-cache")
+        setRequestProperty("User-Agent", "Nexus-Android-Updater/1.0")
+      }
+      val code = conn.responseCode
+      if (code in listOf(301, 302, 303, 307, 308)) {
+        val loc = conn.getHeaderField("Location")?.trim() ?: ""
+        conn.disconnect()
+        if (loc.startsWith("https://", ignoreCase = true)) {
+          currentUrl = loc
+          continue
+        }
+        if (loc.startsWith("/")) {
+          val base = URL(currentUrl)
+          currentUrl = "https://${base.host}$loc"
+          continue
+        }
+        throw SecurityException("Blocked invalid update redirect.")
+      }
+      if (code == 404) {
+        conn.disconnect()
+        throw IllegalStateException("No published release found yet.")
+      }
+      if (code !in 200..299) {
+        conn.disconnect()
+        throw IllegalStateException("Update server returned HTTP $code.")
+      }
+      return conn
+    }
+    throw IllegalStateException("Too many redirects while fetching update.")
+  }
+
+  private fun emitUpdateProgress(stage: String, downloaded: Long, total: Long, percent: Int, error: String? = null) {
+    val payload = JSONObject()
+      .put("stage", stage)
+      .put("downloadedBytes", downloaded)
+      .put("totalBytes", total)
+      .put("percent", percent)
+    if (error != null) payload.put("error", error)
+    evaluateJs("window.dispatchEvent(new CustomEvent('nexus-update-progress', { detail: $payload }));")
+  }
+
+  private fun launchApkInstaller(apkFile: File) {
+    runOnUiThread {
+      try {
+        getSharedPreferences("nexus_updater", Context.MODE_PRIVATE)
+          .edit()
+          .putBoolean("relaunch_after_update", true)
+          .apply()
+        val uri = FileProvider.getUriForFile(
+          this@MainActivity,
+          "${packageName}.fileprovider",
+          apkFile
+        )
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(uri, "application/vnd.android.package-archive")
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(installIntent)
+        emitUpdateProgress("installing", apkFile.length(), apkFile.length(), 100)
+      } catch (e: Exception) {
+        emitUpdateProgress("error", 0L, 0L, 0, e.message ?: "Could not launch Android installer.")
+      }
+    }
+  }
+
+  private fun getAppVersionName(): String {
+    return try {
+      packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
+    } catch (_: Exception) {
+      "0.0.0"
+    }
   }
 
   private fun dispatchNotificationPermissionEvent(granted: Boolean) {
@@ -681,6 +810,18 @@ class MainActivity : TauriActivity() {
       category: String,
       timestampMs: Double
     ) {
+      showNotificationWithId(title, body, target, category, timestampMs, "")
+    }
+
+    @JavascriptInterface
+    fun showNotificationWithId(
+      title: String,
+      body: String,
+      target: String,
+      category: String,
+      timestampMs: Double,
+      messageId: String
+    ) {
       if (!hasNotificationPermissionInternal()) return
       ensureNotificationChannel()
 
@@ -689,6 +830,7 @@ class MainActivity : TauriActivity() {
       val rawTarget = target.trim()
       val safeTarget = if (conversationIdPattern.matches(rawTarget)) rawTarget else ""
       val normCat = category.trim().lowercase()
+      val safeMsgId = messageId.trim().take(128)
 
       val channelId = when (normCat) {
         "friend_request_received" -> CHANNEL_REQUESTS
@@ -717,8 +859,8 @@ class MainActivity : TauriActivity() {
         System.currentTimeMillis()
       }
 
-      // Share deterministic notification ID seed with NexusMessagingService so duplicate alerts collapse
-      val notificationId = NexusMessagingService.computeNotificationId(normCat, safeTarget, safeWhen)
+      // Share exact notification ID seed (with messageId) with NexusMessagingService
+      val notificationId = NexusMessagingService.computeNotificationId(normCat, safeTarget, safeWhen, safeMsgId)
       val groupKey = "nexus_${normCat}_${safeTarget.ifEmpty { "general" }}"
 
       val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
@@ -736,10 +878,13 @@ class MainActivity : TauriActivity() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       )
 
+      val avatarBmp = NexusMessagingService.renderAvatarBitmap(safeTitle, normCat)
       val builder = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(smallIcon)
+        .setLargeIcon(avatarBmp)
         .setContentTitle(safeTitle)
         .setContentText(safeBody)
+        .setSubText(NexusMessagingService.resolveSubText(normCat))
         .setColor(NOTIFICATION_ACCENT_COLOR)
         .setCategory(notifCategory)
         .setPriority(priority)
@@ -799,10 +944,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun clearFcmToken() {
       NexusMessagingService.clearToken(applicationContext)
-      getSharedPreferences(NexusMessagingService.PREFS_NOTIF, Context.MODE_PRIVATE)
-        .edit()
-        .clear()
-        .apply()
+      NexusMessagingService.clearAllNotificationState(applicationContext)
       try {
         FirebaseMessaging.getInstance().deleteToken()
       } catch (_: Exception) {
@@ -811,9 +953,149 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
+    fun syncConversationKey(convId: String, rawKeyBase64: String) {
+      NexusMessagingService.saveConversationKey(applicationContext, convId.trim(), rawKeyBase64)
+    }
+
+    @JavascriptInterface
+    fun consumeDeliveredNotifIds(): String =
+      NexusMessagingService.consumeDeliveredNotifIds(applicationContext)
+
+    @JavascriptInterface
     fun setActiveConversation(conversationId: String) {
       val raw = conversationId.trim()
       activeOpenConversationId = if (raw.isNotEmpty() && conversationIdPattern.matches(raw)) raw else null
+    }
+
+    @JavascriptInterface
+    fun getAppVersion(): String = getAppVersionName()
+
+    @JavascriptInterface
+    fun checkAppUpdate(callbackId: String) {
+      if (!callbackIdPattern.matches(callbackId)) return
+      lifecycleScope.launch(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+          conn = openSafeUpdateConnection(UPDATE_MANIFEST_URL)
+          val raw = conn.inputStream.bufferedReader().use { reader ->
+            val sb = StringBuilder()
+            val buf = CharArray(4096)
+            while (true) {
+              val n = reader.read(buf)
+              if (n <= 0) break
+              if (sb.length + n > 262_144) throw IllegalStateException("Update manifest too large.")
+              sb.append(buf, 0, n)
+            }
+            sb.toString()
+          }
+          sendAuthCallback(
+            callbackId,
+            JSONObject()
+              .put("ok", true)
+              .put("manifest", JSONObject(raw))
+              .put("currentVersion", getAppVersionName())
+          )
+        } catch (e: Exception) {
+          sendAuthCallback(
+            callbackId,
+            JSONObject()
+              .put("ok", false)
+              .put("error", e.message ?: "Could not check for updates.")
+          )
+        } finally {
+          conn?.disconnect()
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun downloadAndInstallUpdate(url: String, expectedSha256: String, expectedSize: Double) {
+      val cleanHash = expectedSha256.trim().lowercase()
+      if (!isAllowedUpdateUrl(url) || !SHA256_HEX_RE.matches(cleanHash)) {
+        emitUpdateProgress("error", 0L, 0L, 0, "Invalid update package metadata.")
+        return
+      }
+      if (!updateInProgress.compareAndSet(false, true)) return
+
+      lifecycleScope.launch(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+        val apkFile = File(updatesDir, "nexus-update.apk")
+        try {
+          if (apkFile.exists()) apkFile.delete()
+          emitUpdateProgress("downloading", 0L, expectedSize.toLong().coerceAtLeast(0L), 0)
+          conn = openSafeUpdateConnection(url)
+          val headerLen = conn.contentLengthLong
+          val total = if (headerLen > 0L) headerLen else expectedSize.toLong().coerceAtLeast(0L)
+          if (total > MAX_UPDATE_APK_BYTES) {
+            throw IllegalStateException("Update package exceeds size limit.")
+          }
+
+          val md = MessageDigest.getInstance("SHA-256")
+          var downloaded = 0L
+          var lastPct = -1
+          conn.inputStream.use { input ->
+            FileOutputStream(apkFile).use { output ->
+              val buf = ByteArray(32 * 1024)
+              while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                downloaded += read
+                if (downloaded > MAX_UPDATE_APK_BYTES) {
+                  throw IllegalStateException("Downloaded APK exceeded size limit.")
+                }
+                md.update(buf, 0, read)
+                output.write(buf, 0, read)
+                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                if (pct != lastPct) {
+                  lastPct = pct
+                  emitUpdateProgress("downloading", downloaded, total, pct)
+                }
+              }
+              output.flush()
+            }
+          }
+
+          emitUpdateProgress("verifying", downloaded, total.coerceAtLeast(downloaded), 100)
+          if (downloaded < MIN_UPDATE_APK_BYTES) {
+            throw IllegalStateException("Downloaded APK is unexpectedly small.")
+          }
+          val actualHash = md.digest().joinToString("") { "%02x".format(it) }
+          if (actualHash != cleanHash) {
+            throw SecurityException("SHA-256 verification failed — update discarded.")
+          }
+
+          if (!canInstallUnknownApps()) {
+            pendingUpdateApkPath = apkFile.absolutePath
+            emitUpdateProgress("permission_required", downloaded, downloaded, 100)
+            runOnUiThread {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                  val intent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                  )
+                  startActivity(intent)
+                } catch (_: Exception) {
+                  emitUpdateProgress("error", 0L, 0L, 0, "Enable 'Install unknown apps' for Nexus in Android Settings.")
+                }
+              }
+            }
+            return@launch
+          }
+
+          launchApkInstaller(apkFile)
+        } catch (e: Exception) {
+          try {
+            if (apkFile.exists()) apkFile.delete()
+          } catch (_: Exception) {
+          }
+          emitUpdateProgress("error", 0L, 0L, 0, e.message ?: "Update download failed.")
+        } finally {
+          conn?.disconnect()
+          updateInProgress.set(false)
+        }
+      }
     }
 
     @JavascriptInterface

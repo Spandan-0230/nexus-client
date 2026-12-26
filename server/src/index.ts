@@ -1322,6 +1322,107 @@ const ALLOWED_PUSH_CATEGORIES = new Set([
   "friend_request_declined",
 ]);
 
+function getDeliveryAckKey(): Buffer {
+  const explicit = process.env.DELIVERY_ACK_SECRET?.trim();
+  if (explicit && explicit.length >= 16) {
+    return crypto.createHash("sha256").update(`nexus-ack-v1:${explicit}`).digest();
+  }
+  const seed =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+    process.env.SMTP_PASS?.trim() ||
+    process.env.GMAIL_APP_PASSWORD?.trim() ||
+    "";
+  return crypto.createHash("sha256").update(`nexus-ack-v1:${seed || process.cwd()}`).digest();
+}
+
+function signDeliveryAckToken(
+  recipientUid: string,
+  conversationId: string,
+  messageId: string,
+  sentAtMs: number
+): string {
+  const payload = `${recipientUid}:${conversationId}:${messageId}:${sentAtMs}`;
+  return crypto.createHmac("sha256", getDeliveryAckKey()).update(payload).digest("hex");
+}
+
+app.post("/api/push/ack-delivered", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (isRateLimited("ack-ip", clientIp, PUSH_RATE_MAX_REQUESTS * 2)) {
+    res.status(429).json({ error: "Too many ack requests." });
+    return;
+  }
+
+  const recipientUid = typeof req.body?.recipientUid === "string" ? req.body.recipientUid.trim() : "";
+  const conversationId =
+    typeof req.body?.conversationId === "string" ? req.body.conversationId.trim() : "";
+  const messageId =
+    typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
+  const rawSentAtMs = Number(req.body?.sentAtMs);
+  const sentAtMs = Number.isFinite(rawSentAtMs) ? Math.floor(rawSentAtMs) : 0;
+  const token = typeof req.body?.token === "string" ? req.body.token.trim().toLowerCase() : "";
+
+  if (
+    !UID_REGEX.test(recipientUid) ||
+    !conversationId ||
+    conversationId.length > 260 ||
+    !messageId ||
+    sentAtMs < 1_600_000_000_000 ||
+    sentAtMs > Date.now() + 5 * 60_000 ||
+    !/^[0-9a-f]{64}$/.test(token)
+  ) {
+    res.status(400).json({ error: "Invalid delivery ack payload." });
+    return;
+  }
+
+  const expected = signDeliveryAckToken(recipientUid, conversationId, messageId, sentAtMs);
+  if (!safeEqualHex(token, expected)) {
+    res.status(403).json({ error: "Invalid delivery ack token." });
+    return;
+  }
+
+  const db = admin.firestore();
+  try {
+    const convRef = db.collection(CONVERSATIONS_COLLECTION).doc(conversationId);
+    const convSnap = await convRef.get();
+    if (!convSnap.exists) {
+      res.status(404).json({ error: "Conversation not found." });
+      return;
+    }
+    const convData = convSnap.data() ?? {};
+    const participants = Array.isArray(convData.participants)
+      ? convData.participants.map(String)
+      : [];
+    if (!participants.includes(recipientUid)) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    if (convData.status !== "pending" && convData.status !== "accepted") {
+      res.json({ ok: true, skipped: convData.status });
+      return;
+    }
+    const deliveredMap =
+      convData.lastDeliveredAt && typeof convData.lastDeliveredAt === "object"
+        ? (convData.lastDeliveredAt as Record<string, unknown>)
+        : {};
+    const prevDelivered =
+      typeof deliveredMap[recipientUid] === "number" && Number.isFinite(deliveredMap[recipientUid])
+        ? Math.floor(deliveredMap[recipientUid] as number)
+        : 0;
+    if (sentAtMs <= prevDelivered) {
+      res.json({ ok: true, skipped: "already_delivered" });
+      return;
+    }
+    await convRef.update({
+      [`lastDeliveredAt.${recipientUid}`]: sentAtMs,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    res.json({ ok: true, deliveredAt: sentAtMs });
+  } catch (err) {
+    logServerError("push/ack-delivered", err);
+    res.status(500).json({ error: "Could not record delivery ack." });
+  }
+});
+
 app.post("/api/push/notify", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
   if (isRateLimited("push-ip", clientIp, PUSH_RATE_MAX_REQUESTS)) {
@@ -1471,17 +1572,48 @@ app.post("/api/push/notify", async (req, res) => {
       target = "friends:pending";
     }
 
-    const response = await admin.messaging().sendEachForMulticast({
-      tokens,
-      data: {
-        category,
-        title,
-        body,
-        target,
+    const dataPayload: Record<string, string> = {
+      category,
+      title,
+      body,
+      target,
+      conversationId,
+      messageId,
+      sentAtMs: String(sentAtMs),
+      senderName,
+    };
+
+    if (category === "message" && messageId) {
+      dataPayload.recipientUid = recipientUid;
+      dataPayload.deliveryAckToken = signDeliveryAckToken(
+        recipientUid,
         conversationId,
         messageId,
-        sentAtMs: String(sentAtMs),
-      },
+        sentAtMs
+      );
+      // Forward the already-encrypted E2EE preview envelope ONLY (zero plaintext on server/FCM!)
+      // so the Android client can decrypt the real preview locally with its hardware Keystore key.
+      const prevEnv = convData.lastMessagePreview as Record<string, unknown> | null | undefined;
+      if (
+        convData.lastMessageId === messageId &&
+        prevEnv &&
+        prevEnv.v === 1 &&
+        prevEnv.alg === "AES-GCM-256" &&
+        typeof prevEnv.iv === "string" &&
+        prevEnv.iv.length >= 12 &&
+        prevEnv.iv.length <= 32 &&
+        typeof prevEnv.ct === "string" &&
+        prevEnv.ct.length >= 16 &&
+        prevEnv.ct.length <= 2048
+      ) {
+        dataPayload.encIv = prevEnv.iv;
+        dataPayload.encCt = prevEnv.ct;
+      }
+    }
+
+    const response = await admin.messaging().sendEachForMulticast({
+      tokens,
+      data: dataPayload,
       android: {
         priority: "high",
         ttl: 7 * 24 * 60 * 60 * 1000,

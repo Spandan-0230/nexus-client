@@ -9,6 +9,7 @@ import {
   Check,
   CheckCheck,
   Compass,
+  Download,
   HeadphoneOff,
   Headphones,
   HelpCircle,
@@ -39,6 +40,7 @@ import { DeleteAccountModal } from "./DeleteAccountModal";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
 import { emitUiHint } from "./NotificationToast";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
+import { UpdateModal } from "./UpdateModal";
 import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
 import type { NexusUserProfile } from "../services/authBridge";
@@ -92,6 +94,12 @@ import {
   type NotificationPreferences,
 } from "../services/notificationService";
 import { startPushTokenRegistration } from "../services/pushService";
+import {
+  APP_VERSION_FALLBACK,
+  checkForAppUpdate,
+  getCurrentAppVersion,
+  type UpdateCheckResult,
+} from "../services/updaterService";
 
 interface DashboardProps {
   profile: NexusUserProfile;
@@ -215,6 +223,9 @@ export function Dashboard({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [accountSettingsTab, setAccountSettingsTab] = useState<AccountSettingsTab | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(APP_VERSION_FALLBACK);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
 
@@ -528,6 +539,27 @@ export function Dashboard({
       unlistenNative?.();
     };
   }, [navigate]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getCurrentAppVersion().then((v) => {
+      if (!cancelled) setAppVersion(v);
+    });
+    // Non-intrusive background update check 5s after boot (never slows startup).
+    const timer = window.setTimeout(() => {
+      void checkForAppUpdate()
+        .then((res) => {
+          if (!cancelled && res.updateAvailable) {
+            setAvailableUpdate(res);
+          }
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   const handleSetupVault = useCallback(
     async (passphrase: string) => {
@@ -1597,6 +1629,25 @@ export function Dashboard({
                     </div>
                   )}
 
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setUpdateModalOpen(true);
+                    }}
+                  >
+                    <Download size={14} strokeWidth={2} />
+                    <span>{availableUpdate ? `Update to v${availableUpdate.latestVersion}` : "Check for Updates"}</span>
+                    {availableUpdate ? (
+                      <span className="dash-update-dot" aria-label="Update available" />
+                    ) : (
+                      <span className="dash-update-version-pill">v{appVersion}</span>
+                    )}
+                  </button>
+
                   <div className="dash-popover-divider" />
                   <button
                     type="button"
@@ -1667,13 +1718,14 @@ export function Dashboard({
                   </button>
                   <button
                     type="button"
-                    className={`dash-icon-btn ${settingsOpen ? "is-open" : ""}`}
+                    className={`dash-icon-btn dash-settings-gear-btn ${settingsOpen ? "is-open" : ""}`}
                     aria-label="User settings"
                     aria-expanded={settingsOpen}
-                    title="User Settings"
+                    title={availableUpdate ? `User Settings — Update v${availableUpdate.latestVersion} available` : "User Settings"}
                     onClick={() => setSettingsOpen((prev) => !prev)}
                   >
                     <Settings size={13.5} strokeWidth={1.9} />
+                    {availableUpdate && <span className="dash-update-dot" aria-hidden="true" />}
                   </button>
                 </div>
               </div>
@@ -2302,6 +2354,17 @@ export function Dashboard({
           onDeleted={async (msg) => {
             setDeleteModalOpen(false);
             await onAccountDeleted(msg);
+          }}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          currentVersion={appVersion}
+          initialInfo={availableUpdate}
+          onClose={() => setUpdateModalOpen(false)}
+          onUpdateFound={(info) => {
+            setAvailableUpdate(info.updateAvailable ? info : null);
           }}
         />
       )}

@@ -6,23 +6,44 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Receives high-priority data-only FCM messages even when Nexus is backgrounded,
- * swiped away, or the device is locked, and posts native heads-up notification bar alerts.
- *
- * Zero-knowledge privacy: server payloads NEVER contain plaintext message bodies;
- * only privacy-safe metadata (`category`, `sender`, `title`, `body`, `target`, `sentAtMs`).
+ * swiped away, or the device is locked:
+ * - Immediately acks delivery (`POST /api/push/ack-delivered`) with HMAC token so senders
+ *   get instant double grey ticks (`✓✓`) without opening the app.
+ * - Decrypts E2EE preview envelopes locally on-device using hardware-backed Android Keystore
+ *   wrapped conversation keys (zero plaintext ever touches Vercel or FCM).
+ * - Deduplicates against in-app notifications via `nexus_notif_delivered`.
+ * - Renders crisp circular monochrome avatar badges matching Desktop WinRT toasts.
  */
 class NexusMessagingService : FirebaseMessagingService() {
   companion object {
@@ -31,6 +52,12 @@ class NexusMessagingService : FirebaseMessagingService() {
     const val KEY_FCM_TOKEN = "fcm_token"
     const val PREFS_NOTIF = "nexus_notif_prefs"
     const val KEY_NOTIF_JSON = "prefs_json"
+    const val PREFS_NOTIF_KEYS = "nexus_notif_keys"
+    const val PREFS_DELIVERED = "nexus_notif_delivered"
+    private const val KEY_DELIVERED_LIST = "ids"
+    private const val MAX_DELIVERED_IDS = 200
+    private const val KEYSTORE_ALIAS = "NexusNotifKeyV1"
+    private const val ACK_ENDPOINT = "https://nexus-client-eta.vercel.app/api/push/ack-delivered"
 
     const val CHANNEL_MESSAGES = "nexus_messages"
     const val CHANNEL_REQUESTS = "nexus_friend_requests"
@@ -42,6 +69,242 @@ class NexusMessagingService : FirebaseMessagingService() {
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
     const val DEFAULT_NOTIFICATION_ID = 2000
     private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,128}$")
+
+    private val AVATAR_PALETTES = arrayOf(
+      intArrayOf(0xFF24242B.toInt(), 0xFF141418.toInt(), 0xFF52525B.toInt()),
+      intArrayOf(0xFF1F2429.toInt(), 0xFF111519.toInt(), 0xFF4A5562.toInt()),
+      intArrayOf(0xFF26232A.toInt(), 0xFF141217.toInt(), 0xFF5C5368.toInt()),
+      intArrayOf(0xFF212625.toInt(), 0xFF111514.toInt(), 0xFF4B5C58.toInt()),
+      intArrayOf(0xFF272521.toInt(), 0xFF151411.toInt(), 0xFF615B4D.toInt()),
+      intArrayOf(0xFF23232E.toInt(), 0xFF121218.toInt(), 0xFF53536B.toInt())
+    )
+
+    fun resolveSubText(category: String): String = when (category) {
+      "message" -> "Friends"
+      "group_message" -> "Groups"
+      "friend_request_received" -> "Friends · Requests"
+      "friend_request_accepted", "friend_request_sent", "friend_request_declined" -> "Friends"
+      else -> "System"
+    }
+
+    private fun hashSeed(input: String): Int {
+      var h = 2166136261L
+      for (ch in input) {
+        h = h xor ch.code.toLong()
+        h = (h * 16777619L) and 0xFFFFFFFFL
+      }
+      return (h and 0x7FFFFFFFL).toInt()
+    }
+
+    /**
+     * Renders a crisp 128×128 circular dark-monochrome initial badge matching Nexus Desktop
+     * WinRT Toast notifications (clean disc, subtle ring, bold white initial — no corner human icon).
+     */
+    fun renderAvatarBitmap(label: String, category: String): Bitmap {
+      val size = 128
+      val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+      val canvas = Canvas(bmp)
+      val half = size * 0.5f
+      val radius = size * 0.46f
+
+      val clean = label.trim().removePrefix("@")
+      val initial = (clean.firstOrNull() ?: 'N').uppercaseChar().toString()
+      val palette = AVATAR_PALETTES[hashSeed(clean.lowercase().ifEmpty { "nexus" }) % AVATAR_PALETTES.size]
+
+      val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = if (category == "system") {
+          LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), 0xFF141418.toInt(), 0xFF060608.toInt(), Shader.TileMode.CLAMP)
+        } else {
+          LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), palette[0], palette[1], Shader.TileMode.CLAMP)
+        }
+      }
+      canvas.drawCircle(half, half, radius, fillPaint)
+
+      val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = size * 0.028f
+        color = if (category == "system") 0x38FFFFFF else palette[2]
+      }
+      canvas.drawCircle(half, half, radius, ringPaint)
+
+      val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFF7F7FA.toInt()
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = size * 0.44f
+      }
+      val metrics = textPaint.fontMetrics
+      val baseline = half - (metrics.ascent + metrics.descent) * 0.5f
+      canvas.drawText(if (category == "system") "N" else initial, half, baseline, textPaint)
+      return bmp
+    }
+
+    private fun getOrCreateKeystoreKey(): SecretKey? {
+      return try {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+          KEYSTORE_ALIAS,
+          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+          .setKeySize(256)
+          .build()
+        gen.init(spec)
+        gen.generateKey()
+      } catch (e: Exception) {
+        Log.w(TAG, "Keystore key unavailable: ${e.message}")
+        null
+      }
+    }
+
+    fun saveConversationKey(context: Context, convId: String, rawKeyBase64: String) {
+      if (!TARGET_PATTERN.matches(convId)) return
+      val rawKey = try {
+        Base64.decode(rawKeyBase64.trim(), Base64.DEFAULT)
+      } catch (_: Exception) {
+        return
+      }
+      if (rawKey.size != 32) return
+      try {
+        val master = getOrCreateKeystoreKey() ?: return
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, master)
+        val wrapped = cipher.doFinal(rawKey)
+        val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val ctB64 = Base64.encodeToString(wrapped, Base64.NO_WRAP)
+        context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
+          .edit()
+          .putString(convId, "$ivB64:$ctB64")
+          .apply()
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed wrapping conv key: ${e.message}")
+      } finally {
+        rawKey.fill(0)
+      }
+    }
+
+    fun clearAllNotificationState(context: Context) {
+      context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    private fun decryptPreviewLocally(context: Context, convId: String, ivB64: String, ctB64: String): String? {
+      if (convId.isEmpty() || ivB64.isEmpty() || ctB64.isEmpty()) return null
+      val stored = context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
+        .getString(convId, null) ?: return null
+      val parts = stored.split(":")
+      if (parts.size != 2) return null
+
+      var convKeyBytes: ByteArray? = null
+      return try {
+        val master = getOrCreateKeystoreKey() ?: return null
+        val wrapIv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val wrapCt = Base64.decode(parts[1], Base64.NO_WRAP)
+        val unwrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
+        unwrapCipher.init(Cipher.DECRYPT_MODE, master, GCMParameterSpec(128, wrapIv))
+        convKeyBytes = unwrapCipher.doFinal(wrapCt)
+        if (convKeyBytes.size != 32) return null
+
+        val msgIv = Base64.decode(ivB64, Base64.DEFAULT)
+        val msgCt = Base64.decode(ctB64, Base64.DEFAULT)
+        val msgCipher = Cipher.getInstance("AES/GCM/NoPadding")
+        msgCipher.init(
+          Cipher.DECRYPT_MODE,
+          SecretKeySpec(convKeyBytes, "AES"),
+          GCMParameterSpec(128, msgIv)
+        )
+        val plain = String(msgCipher.doFinal(msgCt), Charsets.UTF_8)
+        val obj = JSONObject(plain)
+        obj.optString("text", "").replace(Regex("\\s+"), " ").trim().takeIf { it.isNotEmpty() }
+      } catch (e: Exception) {
+        Log.w(TAG, "Local preview decrypt skipped: ${e.message}")
+        null
+      } finally {
+        convKeyBytes?.fill(0)
+      }
+    }
+
+    fun recordDeliveredNotifId(context: Context, convId: String, messageId: String, sentAtMs: Long) {
+      if (convId.isEmpty() || messageId.isEmpty()) return
+      try {
+        val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
+        val arr = try {
+          JSONArray(prefs.getString(KEY_DELIVERED_LIST, "[]"))
+        } catch (_: Exception) {
+          JSONArray()
+        }
+        val entryKey = "$convId:$messageId"
+        val next = JSONArray()
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          if (obj.optString("k") == entryKey) continue
+          next.put(obj)
+        }
+        next.put(JSONObject().put("k", entryKey).put("c", convId).put("t", sentAtMs))
+        val trimmed = JSONArray()
+        val start = (next.length() - MAX_DELIVERED_IDS).coerceAtLeast(0)
+        for (i in start until next.length()) {
+          trimmed.put(next.get(i))
+        }
+        prefs.edit().putString(KEY_DELIVERED_LIST, trimmed.toString()).apply()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
+    }
+
+    fun consumeDeliveredNotifIds(context: Context): String {
+      val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
+      val raw = prefs.getString(KEY_DELIVERED_LIST, "[]") ?: "[]"
+      if (raw != "[]") {
+        prefs.edit().putString(KEY_DELIVERED_LIST, "[]").apply()
+      }
+      return raw
+    }
+
+    private fun postDeliveryAck(
+      recipientUid: String,
+      conversationId: String,
+      messageId: String,
+      sentAtMs: Long,
+      token: String
+    ) {
+      if (recipientUid.isEmpty() || conversationId.isEmpty() || messageId.isEmpty() || token.length != 64) {
+        return
+      }
+      var conn: HttpURLConnection? = null
+      try {
+        val body = JSONObject()
+          .put("recipientUid", recipientUid)
+          .put("conversationId", conversationId)
+          .put("messageId", messageId)
+          .put("sentAtMs", sentAtMs)
+          .put("token", token)
+          .toString()
+
+        conn = (URL(ACK_ENDPOINT).openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          connectTimeout = 3000
+          readTimeout = 4000
+          setRequestProperty("Content-Type", "application/json")
+        }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+          writer.write(body)
+          writer.flush()
+        }
+        val code = conn.responseCode
+        Log.i(TAG, "Background delivery ack HTTP $code (conv=$conversationId)")
+      } catch (e: Exception) {
+        Log.w(TAG, "Background delivery ack skipped: ${e.message}")
+      } finally {
+        conn?.disconnect()
+      }
+    }
 
     fun computeNotificationId(
       category: String,
@@ -180,6 +443,16 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
     }
 
+    private fun shouldShowPreview(context: Context): Boolean {
+      val raw = context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
+        .getString(KEY_NOTIF_JSON, null) ?: return true
+      return try {
+        JSONObject(raw).optBoolean("showPreview", true)
+      } catch (_: Exception) {
+        true
+      }
+    }
+
     private fun shouldDisplayNotification(context: Context, category: String, target: String): Boolean {
       val raw = context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE)
         .getString(KEY_NOTIF_JSON, null) ?: return true
@@ -187,7 +460,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         val obj = JSONObject(raw)
         if (!obj.optBoolean("enabled", true)) return false
         when (category) {
-          "message" -> {
+          "message", "group_message" -> {
             if (!obj.optBoolean("messagesEnabled", true)) return false
             val mutedArr = obj.optJSONArray("mutedConversationIds") ?: JSONArray()
             for (i in 0 until mutedArr.length()) {
@@ -223,6 +496,21 @@ class NexusMessagingService : FirebaseMessagingService() {
     val category = (data["category"] ?: "message").trim().lowercase()
     val rawTarget = (data["target"] ?: data["conversationId"] ?: "").trim()
     val safeTarget = if (TARGET_PATTERN.matches(rawTarget)) rawTarget else ""
+    val conversationId = (data["conversationId"] ?: safeTarget).trim()
+    val sentAtMs = data["sentAtMs"]?.toLongOrNull()?.takeIf { it > 1_600_000_000_000L }
+      ?: remoteMessage.sentTime.takeIf { it > 1_600_000_000_000L }
+      ?: System.currentTimeMillis()
+    val messageId = (data["messageId"] ?: remoteMessage.messageId ?: "").trim()
+
+    // Always ack delivery immediately on message arrival (even if muted or killed),
+    // matching WhatsApp's double grey tick whenever the phone has internet!
+    if (category == "message") {
+      val recipientUid = (data["recipientUid"] ?: "").trim()
+      val ackToken = (data["deliveryAckToken"] ?: "").trim().lowercase()
+      if (recipientUid.isNotEmpty() && ackToken.length == 64 && messageId.isNotEmpty()) {
+        postDeliveryAck(recipientUid, conversationId, messageId, sentAtMs, ackToken)
+      }
+    }
 
     if (!shouldDisplayNotification(applicationContext, category, safeTarget)) {
       Log.i(TAG, "Skipped push by user prefs (category=$category)")
@@ -232,6 +520,11 @@ class NexusMessagingService : FirebaseMessagingService() {
     if (!hasNotificationPermission(applicationContext)) {
       Log.w(TAG, "POST_NOTIFICATIONS not granted; dropping push alert")
       return
+    }
+
+    // Record immediately so opening the app never fires a 2nd duplicate notification.
+    if (messageId.isNotEmpty()) {
+      recordDeliveredNotifId(applicationContext, conversationId, messageId, sentAtMs)
     }
 
     // If the app is actively foregrounded & viewing that exact conversation, let the in-app UI handle it
@@ -246,11 +539,17 @@ class NexusMessagingService : FirebaseMessagingService() {
     ensureChannels(applicationContext)
 
     val title = (data["title"] ?: "Nexus").trim().take(120).ifEmpty { "Nexus" }
-    val body = (data["body"] ?: "New notification").trim().take(500)
-    val sentAtMs = data["sentAtMs"]?.toLongOrNull()?.takeIf { it > 1_600_000_000_000L }
-      ?: remoteMessage.sentTime.takeIf { it > 1_600_000_000_000L }
-      ?: System.currentTimeMillis()
-    val messageId = (data["messageId"] ?: remoteMessage.messageId ?: "").trim()
+    val senderName = (data["senderName"] ?: title).trim()
+    var body = (data["body"] ?: "New notification").trim().take(500)
+
+    if (category == "message" && shouldShowPreview(applicationContext)) {
+      val encIv = (data["encIv"] ?: "").trim()
+      val encCt = (data["encCt"] ?: "").trim()
+      val decrypted = decryptPreviewLocally(applicationContext, conversationId, encIv, encCt)
+      if (!decrypted.isNullOrEmpty()) {
+        body = decrypted.take(500)
+      }
+    }
 
     val channelId = when (category) {
       "friend_request_received" -> CHANNEL_REQUESTS
@@ -292,10 +591,13 @@ class NexusMessagingService : FirebaseMessagingService() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
+    val avatarBmp = renderAvatarBitmap(senderName, category)
     val builder = NotificationCompat.Builder(applicationContext, channelId)
       .setSmallIcon(smallIcon)
+      .setLargeIcon(avatarBmp)
       .setContentTitle(title)
       .setContentText(body)
+      .setSubText(resolveSubText(category))
       .setColor(NOTIFICATION_ACCENT_COLOR)
       .setCategory(notifCategory)
       .setPriority(priority)

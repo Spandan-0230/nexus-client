@@ -124,6 +124,10 @@ export function syncAndroidConfig() {
       join(gen, "java", "com", "spandan", "nexus", "NexusMessagingService.kt"),
     ],
     [
+      join(src, "PackageReplacedReceiver.kt"),
+      join(gen, "java", "com", "spandan", "nexus", "PackageReplacedReceiver.kt"),
+    ],
+    [
       join(src, "google-services.json"),
       join(repoRoot, "src-tauri", "gen", "android", "app", "google-services.json"),
     ],

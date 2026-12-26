@@ -7,12 +7,17 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
-# Android local build artifacts (keep android/ tracked!)
+# Release artifacts (keep local & GitHub Releases only — never commit to repo!)
+releases/
+*.exe
 *.apk
 *.aab
 *.jks
 *.keystore
+*.pem
+*.p12
 android-build/
+latest.json
 
 # Firebase & Env
 .firebase/
