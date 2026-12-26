@@ -18,11 +18,13 @@ import {
   Eye,
   EyeOff,
   File as FileIcon,
+  FileText,
   Film,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
+  MessageSquare,
   Mic,
   Music,
   PanelRightClose,
@@ -942,7 +944,12 @@ export function SelfDmView({
       {/* Matched Bento Header */}
       <div className="dash-main-header">
         <div className="dash-main-header-left">
-          <div className="dash-dm-header-identity">
+          <button
+            type="button"
+            className="dash-dm-header-identity dash-header-click"
+            onClick={onToggleSavedSpace}
+            aria-label="Toggle Saved Space info"
+          >
             <Avatar
               label={displayName}
               src={avatarDataUrl}
@@ -956,11 +963,10 @@ export function SelfDmView({
                 <span className="dash-me-badge">Me</span>
               </div>
               <span className="dash-dm-header-sub">
-                <Lock size={10} strokeWidth={2.2} aria-hidden="true" />
-                <span>Saved space · E2EE</span>
+                <span>Saved space</span>
               </span>
             </div>
-          </div>
+          </button>
         </div>
 
         <div className="dash-main-header-right">
@@ -2065,6 +2071,7 @@ export function SelfDmInfoPanel({
   const [editingNick, setEditingNick] = useState(false);
   const [nickDraft, setNickDraft] = useState(displayName);
   const [nickBusy, setNickBusy] = useState(false);
+  const [copiedKeyId, setCopiedKeyId] = useState(false);
 
   const pinnedMessages = useMemo(
     () => messages.filter((msg) => msg.pinned).slice().reverse(),
@@ -2074,6 +2081,20 @@ export function SelfDmInfoPanel({
     () => messages.filter((msg) => msg.note && msg.note.trim().length > 0).slice().reverse(),
     [messages]
   );
+
+  const handleCopyKeyId = async () => {
+    if (!hasRecoveryKey || !recoveryKeyId) {
+      onOpenRecoveryModal();
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(recoveryKeyId);
+      setCopiedKeyId(true);
+      window.setTimeout(() => setCopiedKeyId(false), 1600);
+    } catch {
+      onOpenRecoveryModal();
+    }
+  };
 
   const handleSaveNick = async () => {
     if (!onSaveNickname) return;
@@ -2108,7 +2129,7 @@ export function SelfDmInfoPanel({
           )}
         </div>
 
-        {/* Identity Section (matching Contact Info layout) */}
+        {/* Identity + Flat Inline Stats Strip (Image 5 exact layout) */}
         <section className="dash-ci-section">
           <div className="dash-ci-identity-row">
             <div className="dash-ci-identity-left">
@@ -2138,13 +2159,13 @@ export function SelfDmInfoPanel({
                       }}
                     />
                     <button type="button" className="dash-ci-edit-btn" disabled={nickBusy} onClick={() => void handleSaveNick()} aria-label="Save name">
-                      <Check size={13} strokeWidth={2.2} />
+                      <Check size={14} strokeWidth={2.2} />
                     </button>
                   </div>
                 ) : (
                   <span className="dash-ci-name">{displayName}</span>
                 )}
-                <span className="dash-ci-sub">@{username || displayName} · Private E2EE</span>
+                <span className="dash-ci-sub">@{username || displayName}</span>
               </div>
             </div>
             {onSaveNickname && !editingNick && (
@@ -2158,54 +2179,66 @@ export function SelfDmInfoPanel({
                   setEditingNick(true);
                 }}
               >
-                <Pencil size={13} strokeWidth={1.9} />
+                <Pencil size={14} strokeWidth={1.9} />
               </button>
             )}
           </div>
 
-          <div className="dash-profile-stats dash-profile-stats--3">
-            <div className="dash-stat-box">
-              <span className="dash-stat-label">MSGS</span>
-              <span className="dash-stat-value">{messages.length}</span>
-            </div>
-            <div className="dash-stat-box">
-              <span className="dash-stat-label">PINNED</span>
-              <span className="dash-stat-value">{pinnedMessages.length}</span>
-            </div>
-            <div className="dash-stat-box">
-              <span className="dash-stat-label">NOTES</span>
-              <span className="dash-stat-value">{notedMessages.length}</span>
-            </div>
+          <div className="dash-saved-stats" aria-label="Saved space counts">
+            <span className="dash-saved-stat">
+              <MessageSquare size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{messages.length}</strong>
+              <span>Msgs</span>
+            </span>
+            <span className="dash-saved-stat-sep" aria-hidden="true" />
+            <span className="dash-saved-stat">
+              <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{pinnedMessages.length}</strong>
+              <span>Pinned</span>
+            </span>
+            <span className="dash-saved-stat-sep" aria-hidden="true" />
+            <span className="dash-saved-stat">
+              <FileText size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{notedMessages.length}</strong>
+              <span>Notes</span>
+            </span>
           </div>
         </section>
 
-        {/* Recovery Key Section (matching Safety Number box + divider) */}
+        {/* Recovery Key Section (Image 5 exact: key ID + divider + copy) */}
         <section className="dash-ci-section">
           <div className="dash-ci-safety-head">
             <span className="dash-ci-safety-label">
               <KeyRound size={13} strokeWidth={2} />
               <span>RECOVERY KEY</span>
             </span>
-            <span className="dash-ci-verified">{hasRecoveryKey ? "ACTIVE" : "NOT SET"}</span>
-          </div>
-          <button
-            type="button"
-            className="dash-ci-safety-btn"
-            onClick={onOpenRecoveryModal}
-            title="Manage emergency recovery key"
-          >
-            <span className="dash-ci-safety-code">
-              {hasRecoveryKey ? `ID · ${recoveryKeyId || "active"}` : "Set up Emergency Recovery Key"}
+            <span className="dash-ci-verified">
+              {hasRecoveryKey ? "AUTO-UNLOCK" : "NOT SET"}
             </span>
+          </div>
+          <div className="dash-saved-key-box">
+            <button
+              type="button"
+              className="dash-saved-key-value"
+              onClick={onOpenRecoveryModal}
+              title="Manage Recovery Key"
+            >
+              {hasRecoveryKey ? (recoveryKeyId || "active") : "Set up Recovery Key"}
+            </button>
             <span className="dash-ci-safety-sep" aria-hidden="true" />
-            <KeyRound size={13} strokeWidth={1.9} />
-          </button>
-          <p className="dash-ci-safety-desc">
-            Unlocks your encrypted vault if you ever forget your Sync Passphrase.
-          </p>
+            <button
+              type="button"
+              className="dash-saved-key-copy"
+              onClick={() => void handleCopyKeyId()}
+              aria-label={hasRecoveryKey ? "Copy Recovery Key ID" : "Set up Recovery Key"}
+              title={hasRecoveryKey ? "Copy Key ID" : "Set up Recovery Key"}
+            >
+              {copiedKeyId ? <Check size={13.5} strokeWidth={2.2} /> : <Copy size={13.5} strokeWidth={1.9} />}
+            </button>
+          </div>
         </section>
 
-        {/* Underline Pinned / Notes Tabs (matching Contact Info) */}
+        {/* Underline Pinned / Notes Tabs (Image 5 exact) */}
         <div className="dash-ci-tabs-wrap">
           <div role="tablist" aria-label="Saved items" className="dash-ci-tabs">
             <span className="dash-ci-tabs-sep" aria-hidden="true" />
@@ -2218,7 +2251,6 @@ export function SelfDmInfoPanel({
             >
               <Pin size={13} strokeWidth={1.9} />
               <span>Pinned</span>
-              <span className="dash-ci-tab-count">{pinnedMessages.length}</span>
             </button>
             <button
               role="tab"
@@ -2227,9 +2259,8 @@ export function SelfDmInfoPanel({
               className={`dash-ci-tab ${panelTab === "notes" ? "is-active" : ""}`}
               onClick={() => setPanelTab("notes")}
             >
-              <StickyNote size={13} strokeWidth={1.9} />
+              <FileText size={13} strokeWidth={1.9} />
               <span>Notes</span>
-              <span className="dash-ci-tab-count">{notedMessages.length}</span>
             </button>
           </div>
 
@@ -2265,9 +2296,7 @@ export function SelfDmInfoPanel({
                 ))
               )
             ) : notedMessages.length === 0 ? (
-              <p className="dash-ci-empty">
-                Personal notes you add stay encrypted and organized here.
-              </p>
+              <p className="dash-ci-empty">No custom notes yet.</p>
             ) : (
               notedMessages.map((msg) => (
                 <div key={msg.id} className="dash-ci-quote">
@@ -2299,11 +2328,9 @@ export function SelfDmInfoPanel({
         </div>
       </div>
 
-      <div className="dash-ci-footer">
-        <div className="dash-local-note">
-          <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
-          <span>Trusted device · Auto-unlock active</span>
-        </div>
+      <div className="dash-ci-footer dash-saved-footer">
+        <ShieldCheck size={12.5} strokeWidth={1.9} aria-hidden="true" />
+        <span>Trusted device · Save key to restore.</span>
       </div>
     </aside>
   );

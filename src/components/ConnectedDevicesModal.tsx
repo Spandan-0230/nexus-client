@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { Globe, Loader2, LogOut, Monitor, QrCode, Smartphone, X } from "lucide-react";
+import { Check, Globe, Loader2, LogOut, Monitor, Pencil, QrCode, Smartphone, X } from "lucide-react";
 import {
   getOrCreateLocalDeviceId,
+  isAndroidClient,
   listConnectedDevices,
+  renameConnectedDevice,
   revokeConnectedDevice,
   type ConnectedDevice,
 } from "../services/deviceSessionService";
@@ -29,7 +31,10 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
   const currentId = getOrCreateLocalDeviceId();
+  const showQrScanButton = isAndroidClient();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -47,14 +52,35 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
   useEffect(() => {
     void load();
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (editingId) setEditingId(null);
+        else onClose();
+      }
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
-  }, [load, onClose]);
+  }, [load, onClose, editingId]);
+
+  const handleRename = async (deviceId: string) => {
+    setBusyId(deviceId);
+    setError(null);
+    try {
+      const savedName = await renameConnectedDevice(deviceId, editDraft);
+      setDevices((prev) =>
+        prev.map((d) => (d.deviceId === deviceId ? { ...d, name: savedName } : d))
+      );
+      setEditingId(null);
+      setEditDraft("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not rename device.");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleDisconnect = async (deviceId: string) => {
     setBusyId(deviceId);
+    setError(null);
     try {
       await revokeConnectedDevice(deviceId);
       setDevices((prev) => prev.filter((d) => d.deviceId !== deviceId));
@@ -91,10 +117,12 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
         </div>
 
         <div className="dash-devices-body">
-          <button type="button" className="dash-devices-scan-btn" onClick={onOpenQrScanner}>
-            <QrCode size={16} strokeWidth={2} />
-            <span>Scan QR code to link a device</span>
-          </button>
+          {showQrScanButton && (
+            <button type="button" className="dash-devices-scan-btn" onClick={onOpenQrScanner}>
+              <QrCode size={16} strokeWidth={2} />
+              <span>Scan QR code to link a device</span>
+            </button>
+          )}
 
           {error && (
             <div className="feedback-banner feedback-banner--error" role="alert">
@@ -113,14 +141,54 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
             <div className="dash-devices-list">
               {devices.map((dev) => {
                 const isCurrent = dev.deviceId === currentId;
+                const isEditing = editingId === dev.deviceId;
                 return (
                   <div key={dev.deviceId} className="dash-device-row">
                     <span className="dash-device-icon">{renderIcon(dev.platform)}</span>
                     <div className="dash-device-meta">
-                      <span className="dash-device-name">
-                        {dev.name}
-                        {isCurrent && <span className="dash-device-badge">This device</span>}
-                      </span>
+                      {isEditing ? (
+                        <div className="dash-nick-edit-row">
+                          <input
+                            type="text"
+                            maxLength={48}
+                            autoFocus
+                            className="dash-nick-input"
+                            value={editDraft}
+                            placeholder="Device name"
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void handleRename(dev.deviceId);
+                              else if (e.key === "Escape") setEditingId(null);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="dash-ci-edit-btn"
+                            aria-label="Save device name"
+                            disabled={busyId === dev.deviceId}
+                            onClick={() => void handleRename(dev.deviceId)}
+                          >
+                            {busyId === dev.deviceId ? (
+                              <Loader2 size={12} className="is-spinning" />
+                            ) : (
+                              <Check size={13} strokeWidth={2.2} />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="dash-ci-close-btn"
+                            aria-label="Cancel rename"
+                            onClick={() => setEditingId(null)}
+                          >
+                            <X size={13} strokeWidth={2} />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="dash-device-name">
+                          {dev.name}
+                          {isCurrent && <span className="dash-device-badge">This device</span>}
+                        </span>
+                      )}
                       <span className="dash-device-sub">
                         {dev.platform === "android"
                           ? "Android"
@@ -130,21 +198,39 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
                         · {formatActiveAgo(dev.lastActiveAtMs)}
                       </span>
                     </div>
-                    {!isCurrent && (
-                      <button
-                        type="button"
-                        className="dash-ci-close-btn dash-device-logout"
-                        title="Disconnect device"
-                        aria-label={`Disconnect ${dev.name}`}
-                        disabled={busyId === dev.deviceId}
-                        onClick={() => void handleDisconnect(dev.deviceId)}
-                      >
-                        {busyId === dev.deviceId ? (
-                          <Loader2 size={13} className="is-spinning" />
-                        ) : (
-                          <LogOut size={13.5} strokeWidth={1.9} />
+
+                    {!isEditing && (
+                      <div className="dash-device-actions">
+                        <button
+                          type="button"
+                          className="dash-ci-close-btn"
+                          title="Rename device"
+                          aria-label={`Rename ${dev.name}`}
+                          disabled={busyId === dev.deviceId}
+                          onClick={() => {
+                            setEditDraft(dev.name);
+                            setEditingId(dev.deviceId);
+                          }}
+                        >
+                          <Pencil size={13} strokeWidth={1.9} />
+                        </button>
+                        {!isCurrent && (
+                          <button
+                            type="button"
+                            className="dash-ci-close-btn dash-device-logout"
+                            title="Disconnect device"
+                            aria-label={`Disconnect ${dev.name}`}
+                            disabled={busyId === dev.deviceId}
+                            onClick={() => void handleDisconnect(dev.deviceId)}
+                          >
+                            {busyId === dev.deviceId ? (
+                              <Loader2 size={13} className="is-spinning" />
+                            ) : (
+                              <LogOut size={13.5} strokeWidth={1.9} />
+                            )}
+                          </button>
                         )}
-                      </button>
+                      </div>
                     )}
                   </div>
                 );

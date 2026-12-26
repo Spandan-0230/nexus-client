@@ -906,7 +906,7 @@ app.use(
       }
       callback(null, false);
     },
-    methods: ["GET", "POST", "OPTIONS"],
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     maxAge: 86400,
   })
@@ -2549,7 +2549,13 @@ app.get("/api/auth/devices", async (req, res) => {
       .filter((d) => d.revoked !== true)
       .map((d) => ({
         deviceId: typeof d.deviceId === "string" ? d.deviceId : "",
-        name: typeof d.name === "string" ? d.name : "Nexus Device",
+        name:
+          typeof d.customName === "string" && d.customName.trim()
+            ? d.customName.trim()
+            : typeof d.name === "string"
+              ? d.name
+              : "Nexus Device",
+        customName: typeof d.customName === "string" && d.customName.trim() ? d.customName.trim() : null,
         platform: d.platform === "android" || d.platform === "desktop" ? d.platform : "web",
         createdAtMs: typeof d.createdAtMs === "number" ? d.createdAtMs : 0,
         lastActiveAtMs: typeof d.lastActiveAtMs === "number" ? d.lastActiveAtMs : 0,
@@ -2560,6 +2566,52 @@ app.get("/api/auth/devices", async (req, res) => {
   } catch (err) {
     logServerError("devices-list", err);
     res.status(500).json({ error: "Could not load connected devices." });
+  }
+});
+
+app.patch("/api/auth/devices/:deviceId", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+
+  const targetId = typeof req.params.deviceId === "string" ? req.params.deviceId.trim() : "";
+  if (!DEVICE_ID_RE.test(targetId)) {
+    res.status(400).json({ error: "Invalid device ID." });
+    return;
+  }
+
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 48) : "";
+
+  try {
+    const db = admin.firestore();
+    const ref = db
+      .collection("users")
+      .doc(decoded.uid)
+      .collection(USER_SESSIONS_SUBCOLLECTION)
+      .doc(targetId);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data()?.revoked === true) {
+      res.status(404).json({ error: "Device session not found." });
+      return;
+    }
+    const defaultName =
+      typeof snap.data()?.name === "string" && snap.data()?.name.trim()
+        ? (snap.data()?.name as string).trim()
+        : "Nexus Device";
+    await ref.set(
+      {
+        customName: rawName ? rawName : admin.firestore.FieldValue.delete(),
+        updatedAtMs: Date.now(),
+      },
+      { merge: true }
+    );
+    res.json({ ok: true, name: rawName || defaultName });
+  } catch (err) {
+    logServerError("device-rename", err);
+    res.status(500).json({ error: "Could not rename device." });
   }
 });
 

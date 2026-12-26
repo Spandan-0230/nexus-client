@@ -22,10 +22,12 @@ import {
   Copy,
   CornerUpLeft,
   File as FileIcon,
+  FileText,
   Film,
   Image as ImageIcon,
   Loader2,
   Lock,
+  MessageSquare,
   Mic,
   Music,
   PanelRightClose,
@@ -106,7 +108,7 @@ interface FriendDmInfoPanelProps {
   safetyFingerprint: string | null;
   peerHasKey: boolean;
   onSaveNickname?: (nickname: string | null) => Promise<void>;
-  onToggleMute: () => void;
+  onMute: (muted: boolean, mutedUntilMs?: number | null) => void;
   onToggleBlock: () => void;
   onRemoveFriend: () => void;
   onJumpToMessage: (id: string) => void;
@@ -282,9 +284,6 @@ export function FriendDmView({
   const [messages, setMessages] = useState<DmMessage[]>([]);
   const [optimisticMsgs, setOptimisticMsgs] = useState<DmMessage[]>([]);
   const [peerHasKey, setPeerHasKey] = useState<boolean>(conversation.peerHasKey);
-  const [safetyFingerprint, setSafetyFingerprint] = useState<string | null>(
-    conversation.safetyFingerprint ?? null
-  );
   const [peerTyping, setPeerTyping] = useState<boolean>(conversation.peerTyping);
   const [peerLastReadAt, setPeerLastReadAt] = useState<number>(conversation.peerLastReadAt);
   const [peerLastDeliveredAt, setPeerLastDeliveredAt] = useState<number>(
@@ -432,7 +431,6 @@ export function FriendDmView({
       (msgs, meta) => {
         setMessages(msgs);
         setPeerHasKey(meta.peerHasKey);
-        setSafetyFingerprint(meta.safetyFingerprint);
         setPeerTyping(meta.peerTyping);
         setPeerLastReadAt(meta.peerLastReadAt);
         setPeerLastDeliveredAt(Math.max(meta.peerLastDeliveredAt, meta.peerLastReadAt));
@@ -1197,7 +1195,12 @@ export function FriendDmView({
               <ArrowLeft size={16} strokeWidth={2.1} />
             </button>
           )}
-          <div className="dash-dm-header-identity">
+          <button
+            type="button"
+            className="dash-dm-header-identity dash-header-click"
+            onClick={onToggleInfoPanel}
+            aria-label="Toggle contact info"
+          >
             <Avatar
               label={peerLabel}
               src={peerAvatarUrl}
@@ -1222,12 +1225,12 @@ export function FriendDmView({
                 ) : (
                   <>
                     <AlertCircle size={10} strokeWidth={2.2} aria-hidden="true" />
-                    <span>Awaiting peer encryption key</span>
+                    <span>Awaiting encryption key</span>
                   </>
                 )}
               </span>
             </div>
-          </div>
+          </button>
         </div>
 
         <div className="dash-main-header-right">
@@ -1434,23 +1437,8 @@ export function FriendDmView({
                 />
                 <div className="dash-empty-copy">
                   <h2>@{peerUsername}</h2>
-                  <p>
-                    {peerHasKey
-                      ? "End-to-end encrypted with ECDH P-256 + AES-GCM-256. Say hello!"
-                      : `Once @${peerUsername} opens Nexus and unlocks their vault, you can exchange encrypted messages here.`}
-                  </p>
+                  <p>{peerHasKey ? "Say hello." : "Waiting for encryption key."}</p>
                 </div>
-                {safetyFingerprint && (
-                  <button
-                    type="button"
-                    className="dash-safety-chip"
-                    onClick={onToggleInfoPanel}
-                    title="View full safety code"
-                  >
-                    <ShieldCheck size={12} strokeWidth={2} />
-                    <span>{safetyFingerprint}</span>
-                  </button>
-                )}
               </article>
             )}
           </div>
@@ -2195,7 +2183,7 @@ export function FriendDmInfoPanel({
   safetyFingerprint,
   peerHasKey,
   onSaveNickname,
-  onToggleMute,
+  onMute,
   onToggleBlock,
   onRemoveFriend,
   onJumpToMessage,
@@ -2208,9 +2196,37 @@ export function FriendDmInfoPanel({
   const [editingNick, setEditingNick] = useState(false);
   const [nickDraft, setNickDraft] = useState(conversation.nickname || "");
   const [nickBusy, setNickBusy] = useState(false);
+  const [muteMenuOpen, setMuteMenuOpen] = useState(false);
   const [holdPct, setHoldPct] = useState(0);
   const holdRafRef = useRef<number | null>(null);
   const holdStartRef = useRef(0);
+
+  const isMutedNow =
+    conversation.muted &&
+    (typeof conversation.mutedUntilMs !== "number" ||
+      conversation.mutedUntilMs <= 0 ||
+      Date.now() < conversation.mutedUntilMs);
+
+  const muteOptions: Array<{ label: string; ms: number | null }> = [
+    { label: "5 minutes", ms: 5 * 60_000 },
+    { label: "15 minutes", ms: 15 * 60_000 },
+    { label: "1 hour", ms: 60 * 60_000 },
+    { label: "12 hours", ms: 12 * 60 * 60_000 },
+    { label: "1 day", ms: 24 * 60 * 60_000 },
+    { label: "3 days", ms: 3 * 24 * 60 * 60_000 },
+    { label: "1 week", ms: 7 * 24 * 60 * 60_000 },
+    { label: "Until I turn it back on", ms: null },
+  ];
+
+  const formatMuteRemaining = (): string => {
+    if (!isMutedNow) return "Mute";
+    if (!conversation.mutedUntilMs || conversation.mutedUntilMs <= 0) return "Unmute";
+    const diffMin = Math.ceil((conversation.mutedUntilMs - Date.now()) / 60_000);
+    if (diffMin < 60) return `Unmute (${diffMin}m)`;
+    const diffHrs = Math.ceil(diffMin / 60);
+    if (diffHrs < 24) return `Unmute (${diffHrs}h)`;
+    return `Unmute (${Math.ceil(diffHrs / 24)}d)`;
+  };
 
   useEffect(() => {
     return () => {
@@ -2357,22 +2373,87 @@ export function FriendDmInfoPanel({
             )}
           </div>
 
-          <div className="dash-ci-keyblock">
-            <button type="button" className="dash-ci-kb-btn" onClick={onToggleMute}>
-              <span className="dash-ci-notch" aria-hidden="true" />
-              {conversation.muted ? <Bell size={14} strokeWidth={1.9} /> : <BellOff size={14} strokeWidth={1.9} />}
-              <span>{conversation.muted ? "Unmute" : "Mute"}</span>
-            </button>
-            <button
-              type="button"
-              className="dash-ci-kb-btn dash-ci-kb-btn--danger"
-              disabled={blockedByPeer}
-              onClick={onToggleBlock}
-            >
-              <span className="dash-ci-notch dash-ci-notch--danger" aria-hidden="true" />
-              <Ban size={14} strokeWidth={1.9} />
-              <span>{blockedByMe ? "Unblock" : blockedByPeer ? "Blocked" : "Block"}</span>
-            </button>
+          <div className="dash-saved-stats" aria-label="Conversation counts">
+            <span className="dash-saved-stat">
+              <MessageSquare size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{messages.length}</strong>
+              <span>Msgs</span>
+            </span>
+            <span className="dash-saved-stat-sep" aria-hidden="true" />
+            <span className="dash-saved-stat">
+              <Pin size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{pinnedMessages.length}</strong>
+              <span>Pinned</span>
+            </span>
+            <span className="dash-saved-stat-sep" aria-hidden="true" />
+            <span className="dash-saved-stat">
+              <FileText size={12.5} strokeWidth={1.9} aria-hidden="true" />
+              <strong>{notedMessages.length}</strong>
+              <span>Notes</span>
+            </span>
+          </div>
+
+          <div className="dash-ci-mute-wrap">
+            <div className="dash-ci-keyblock">
+              <button
+                type="button"
+                className="dash-ci-kb-btn"
+                onClick={() => {
+                  if (isMutedNow) {
+                    setMuteMenuOpen(false);
+                    onMute(false, null);
+                  } else {
+                    setMuteMenuOpen((v) => !v);
+                  }
+                }}
+              >
+                <span className="dash-ci-notch" aria-hidden="true" />
+                {isMutedNow ? <Bell size={14} strokeWidth={1.9} /> : <BellOff size={14} strokeWidth={1.9} />}
+                <span>{formatMuteRemaining()}</span>
+              </button>
+              <button
+                type="button"
+                className="dash-ci-kb-btn dash-ci-kb-btn--danger"
+                disabled={blockedByPeer}
+                onClick={onToggleBlock}
+              >
+                <span className="dash-ci-notch dash-ci-notch--danger" aria-hidden="true" />
+                <Ban size={14} strokeWidth={1.9} />
+                <span>{blockedByMe ? "Unblock" : blockedByPeer ? "Blocked" : "Block"}</span>
+              </button>
+            </div>
+
+            {muteMenuOpen && !isMutedNow && (
+              <div className="dash-mute-menu" role="menu" aria-label="Mute duration">
+                <div className="dash-mute-menu-head">
+                  <span>Mute notifications for</span>
+                  <button
+                    type="button"
+                    className="dash-ci-close-btn"
+                    aria-label="Close mute menu"
+                    onClick={() => setMuteMenuOpen(false)}
+                  >
+                    <X size={13} strokeWidth={2} />
+                  </button>
+                </div>
+                <div className="dash-mute-menu-list">
+                  {muteOptions.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      role="menuitem"
+                      className="dash-mute-option"
+                      onClick={() => {
+                        setMuteMenuOpen(false);
+                        onMute(true, opt.ms === null ? null : Date.now() + opt.ms);
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -2425,7 +2506,6 @@ export function FriendDmInfoPanel({
             >
               <Pin size={13} strokeWidth={1.9} />
               <span>Pinned</span>
-              <span className="dash-ci-tab-count">{pinnedMessages.length}</span>
             </button>
             <button
               role="tab"
@@ -2434,9 +2514,8 @@ export function FriendDmInfoPanel({
               className={`dash-ci-tab ${panelTab === "notes" ? "is-active" : ""}`}
               onClick={() => setPanelTab("notes")}
             >
-              <StickyNote size={13} strokeWidth={1.9} />
+              <FileText size={13} strokeWidth={1.9} />
               <span>Notes</span>
-              <span className="dash-ci-tab-count">{notedMessages.length}</span>
             </button>
           </div>
 

@@ -45,6 +45,8 @@ import { AvatarCropModal } from "./AvatarCropModal";
 import { ConnectedDevicesModal } from "./ConnectedDevicesModal";
 import { DeleteAccountModal } from "./DeleteAccountModal";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
+import { GroupDmView } from "./GroupDmView";
+import { NewGroupModal } from "./NewGroupModal";
 import { emitUiHint } from "./NotificationToast";
 import { QrScannerModal } from "./QrScannerModal";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
@@ -98,6 +100,11 @@ import {
   type DmMessage,
   type PublicProfile,
 } from "../services/dmService";
+import {
+  createEncryptedGroup,
+  subscribeGroups,
+  type GroupSummary,
+} from "../services/groupService";
 import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
 import {
   getNotificationPermissionState,
@@ -131,7 +138,8 @@ type FriendsTab = "online" | "all" | "pending" | "requests" | "add";
 type NavEntry =
   | { view: "friends"; tab: FriendsTab }
   | { view: "me"; tab: FriendsTab }
-  | { view: "dm"; tab: FriendsTab; conversationId: string };
+  | { view: "dm"; tab: FriendsTab; conversationId: string }
+  | { view: "group"; tab: FriendsTab; groupId: string };
 
 const AVATAR_PALETTE = [
   "#2563EB",
@@ -213,6 +221,7 @@ export function Dashboard({
   const activeView = currentNav.view;
   const friendsTab = currentNav.tab;
   const activeConversationId = currentNav.view === "dm" ? currentNav.conversationId : null;
+  const activeGroupId = currentNav.view === "group" ? currentNav.groupId : null;
   const currentNavRef = useRef(currentNav);
   currentNavRef.current = currentNav;
 
@@ -331,8 +340,10 @@ export function Dashboard({
     keyId: string;
   } | null>(null);
 
-  // Friend DMs state
+  // Friend DMs & E2EE Group DMs state
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [groups, setGroups] = useState<GroupSummary[]>([]);
+  const [newGroupModalOpen, setNewGroupModalOpen] = useState(false);
   const [activeDmMessages, setActiveDmMessages] = useState<DmMessage[]>([]);
   const [activeDmFingerprint, setActiveDmFingerprint] = useState<string | null>(null);
   const [activeDmPeerHasKey, setActiveDmPeerHasKey] = useState<boolean>(true);
@@ -813,6 +824,20 @@ export function Dashboard({
     [visibleConversations, profile.uid]
   );
 
+  // Live E2EE group DM list subscription
+  useEffect(() => {
+    if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) {
+      setGroups([]);
+      return;
+    }
+    return subscribeGroups(profile.uid, vaultKey, setGroups);
+  }, [authVerified, profile.uid, vaultStatus, vaultKey]);
+
+  const activeGroup = useMemo(
+    () => (activeGroupId ? groups.find((g) => g.id === activeGroupId) ?? null : null),
+    [groups, activeGroupId]
+  );
+
   const activeConversation = useMemo(
     () => (activeConversationId ? conversations.find((c) => c.id === activeConversationId) ?? null : null),
     [activeConversationId, conversations]
@@ -1275,8 +1300,8 @@ export function Dashboard({
         <div className="dash-topbar-center" data-tauri-drag-region>
           <svg
             className="dash-brand-wordmark"
-            width="92"
-            height="22"
+            width="74"
+            height="18"
             viewBox="0 0 120 28"
             fill="none"
             role="img"
@@ -1374,14 +1399,17 @@ export function Dashboard({
               </button>
             </div>
 
-            <button
-              type="button"
-              className="dash-rail-explore"
-              aria-label="Explore workspaces"
-              title="Explore workspaces"
-            >
-              <Compass size={17} strokeWidth={1.8} />
-            </button>
+            <div className="dash-rail-bottom">
+              <div className="dash-rail-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="dash-rail-explore"
+                aria-label="Explore workspaces"
+                title="Explore workspaces"
+              >
+                <Compass size={17} strokeWidth={1.8} />
+              </button>
+            </div>
           </nav>
 
           {/* 2. Direct Messages Sidebar */}
@@ -1448,9 +1476,9 @@ export function Dashboard({
                   <button
                     type="button"
                     className="dash-dm-plus-btn"
-                    aria-label="Start a new direct message"
-                    title="Message any Nexus user"
-                    onClick={() => navigate({ view: "friends", tab: "add" })}
+                    aria-label="New message or group"
+                    title="New message or group"
+                    onClick={() => setNewGroupModalOpen(true)}
                   >
                     <Plus size={14} strokeWidth={2} />
                   </button>
@@ -1515,6 +1543,38 @@ export function Dashboard({
                       </button>
                     );
                   })()}
+
+                  {groups.map((grp) => {
+                    const isActive = activeView === "group" && activeGroupId === grp.id;
+                    const gPreview = grp.lastMessagePreviewText || `${grp.memberUids.length} members`;
+                    return (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
+                        onClick={() =>
+                          navigate({ view: "group", tab: friendsTab, groupId: grp.id })
+                        }
+                      >
+                        <div className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}>
+                          <Users size={13.5} strokeWidth={2} />
+                        </div>
+                        <div className="dash-dm-item-col">
+                          <div className="dash-dm-item-top">
+                            <span className="dash-dm-item-name">{grp.name}</span>
+                            {grp.lastMessageAt > 0 && (
+                              <span className="dash-dm-item-time">
+                                {formatShortTime(grp.lastMessageAt)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="dash-dm-item-bottom">
+                            <span className="dash-dm-item-preview">{gPreview}</span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
 
                   {filteredSidebarConvos.map((conv) => {
                     const uname = conv.peerProfile?.username || "User";
@@ -2070,8 +2130,8 @@ export function Dashboard({
                             <UserSearch size={18} strokeWidth={1.8} aria-hidden="true" />
                           </div>
                           <div className="dash-empty-copy">
-                            <h2>No one is online right now.</h2>
-                            <p>Message any registered user first by username or check All Friends.</p>
+                            <h2>No one online</h2>
+                            <p>Start a DM anytime.</p>
                           </div>
                           <button
                             type="button"
@@ -2123,8 +2183,8 @@ export function Dashboard({
                             <UserPlus size={18} strokeWidth={1.8} aria-hidden="true" />
                           </div>
                           <div className="dash-empty-copy">
-                            <h2>Your friend list is empty.</h2>
-                            <p>Look up someone by their Nexus username to start an E2EE conversation.</p>
+                            <h2>No friends yet</h2>
+                            <p>Add someone by username.</p>
                           </div>
                         </article>
                       </div>
@@ -2337,6 +2397,16 @@ export function Dashboard({
                 focusMessageId={focusMessageId}
                 onFocusHandled={() => setFocusMessageId(null)}
               />
+            ) : activeView === "group" && activeGroup && vaultKey ? (
+              <GroupDmView
+                key={activeGroup.id}
+                myUid={profile.uid}
+                myDisplayName={displayName}
+                myAvatarUrl={myAvatarUrl}
+                group={activeGroup}
+                vaultKey={vaultKey}
+                onBack={() => navigate({ view: "friends", tab: friendsTab })}
+              />
             ) : activeConversation && vaultKey ? (
               <FriendDmView
                 key={activeConversation.id}
@@ -2490,19 +2560,25 @@ export function Dashboard({
                       await setConversationNickname(profile.uid, activeConversation.id, nick);
                       emitUiHint("Updated", nick ? `Private nickname set to ${nick}.` : "Nickname cleared.");
                     }}
-                    onToggleMute={() => {
+                    onMute={(mutedNext, mutedUntilMs) => {
                       const convId = activeConversation.id;
                       const prevMuted = activeConversation.muted;
-                      const next = !prevMuted;
-                      setConversationMutedLocal(convId, next);
-                      void setConversationMuted(profile.uid, convId, next).catch((err) => {
-                        setConversationMutedLocal(convId, prevMuted);
-                        emitUiHint(
-                          "Action failed",
-                          err instanceof Error ? err.message : "Could not update mute setting.",
-                          "warning"
-                        );
-                      });
+                      setConversationMutedLocal(convId, mutedNext);
+                      void setConversationMuted(profile.uid, convId, mutedNext, mutedUntilMs ?? null)
+                        .then(() => {
+                          emitUiHint(
+                            mutedNext ? "Notifications muted" : "Notifications unmuted",
+                            mutedNext ? "You won't receive alerts for this chat." : "Alerts resumed."
+                          );
+                        })
+                        .catch((err) => {
+                          setConversationMutedLocal(convId, prevMuted);
+                          emitUiHint(
+                            "Action failed",
+                            err instanceof Error ? err.message : "Could not update mute setting.",
+                            "warning"
+                          );
+                        });
                     }}
                     onToggleBlock={() => {
                       const isBlocked = activeConversation.status === "blocked";
@@ -2660,6 +2736,21 @@ export function Dashboard({
           onClose={() => setUpdateModalOpen(false)}
           onUpdateFound={(info) => {
             setAvailableUpdate(info.updateAvailable ? info : null);
+          }}
+        />
+      )}
+
+      {newGroupModalOpen && vaultKey && (
+        <NewGroupModal
+          friends={conversations}
+          onClose={() => setNewGroupModalOpen(false)}
+          onOpenDirect={(convId) => {
+            setNewGroupModalOpen(false);
+            navigate({ view: "dm", tab: friendsTab, conversationId: convId });
+          }}
+          onCreateGroup={async (memberUids, groupName) => {
+            const gid = await createEncryptedGroup(profile.uid, vaultKey, memberUids, groupName);
+            navigate({ view: "group", tab: friendsTab, groupId: gid });
           }}
         />
       )}

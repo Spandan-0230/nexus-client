@@ -142,6 +142,7 @@ export interface ConversationSummary {
   myLastDeliveredAt: number;
   peerTyping: boolean;
   muted: boolean;
+  mutedUntilMs?: number | null;
   pinned: boolean;
   hidden: boolean;
   nickname?: string | null;
@@ -153,9 +154,18 @@ export interface ConversationSummary {
 
 interface DmPrefs {
   muted: boolean;
+  mutedUntilMs?: number | null;
   pinned: boolean;
   hidden: boolean;
   nickname?: string | null;
+}
+
+export function isEffectivelyMuted(muted: boolean, mutedUntilMs?: number | null): boolean {
+  if (!muted) return false;
+  if (typeof mutedUntilMs === "number" && mutedUntilMs > 0) {
+    return Date.now() < mutedUntilMs;
+  }
+  return true;
 }
 
 interface DecryptedDmPayload {
@@ -1118,8 +1128,19 @@ async function patchDmPrefs(
       : typeof prev.nickname === "string"
         ? prev.nickname
         : null;
+  const nextMuted =
+    typeof patch.muted === "boolean" ? patch.muted : Boolean(prev.muted);
+  const nextMutedUntilMs =
+    "mutedUntilMs" in patch
+      ? typeof patch.mutedUntilMs === "number" && patch.mutedUntilMs > 0
+        ? Math.floor(patch.mutedUntilMs)
+        : null
+      : typeof prev.mutedUntilMs === "number" && prev.mutedUntilMs > 0
+        ? prev.mutedUntilMs
+        : null;
   const payload: Record<string, unknown> = {
-    muted: typeof patch.muted === "boolean" ? patch.muted : Boolean(prev.muted),
+    muted: nextMuted,
+    mutedUntilMs: nextMuted ? nextMutedUntilMs : null,
     pinned: typeof patch.pinned === "boolean" ? patch.pinned : Boolean(prev.pinned),
     hidden: typeof patch.hidden === "boolean" ? patch.hidden : Boolean(prev.hidden),
     updatedAt: serverTimestamp(),
@@ -1146,9 +1167,13 @@ export async function setConversationNickname(
 export async function setConversationMuted(
   myUid: string,
   conversationId: string,
-  muted: boolean
+  muted: boolean,
+  mutedUntilMs: number | null = null
 ): Promise<void> {
-  await patchDmPrefs(myUid, conversationId, { muted });
+  await patchDmPrefs(myUid, conversationId, {
+    muted,
+    mutedUntilMs: muted ? mutedUntilMs : null,
+  });
 }
 
 export async function setConversationPinned(
@@ -1676,7 +1701,7 @@ export function subscribeConversations(
                 lastMessageSenderUid,
                 previewText,
                 resolvedSharedKey,
-                muted: prefs.muted,
+                muted: isEffectivelyMuted(prefs.muted, prefs.mutedUntilMs),
               }
             : null,
           summary: {
@@ -1698,7 +1723,8 @@ export function subscribeConversations(
             peerLastDeliveredAt,
             myLastDeliveredAt,
             peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
-            muted: prefs.muted,
+            muted: isEffectivelyMuted(prefs.muted, prefs.mutedUntilMs),
+            mutedUntilMs: prefs.mutedUntilMs ?? null,
             pinned: prefs.pinned,
             hidden: prefs.hidden,
             nickname: prefs.nickname ?? null,
@@ -1963,6 +1989,10 @@ export function subscribeConversations(
         }
         prefsByConv.set(docSnap.id, {
           muted: Boolean(d.muted),
+          mutedUntilMs:
+            typeof d.mutedUntilMs === "number" && d.mutedUntilMs > 0
+              ? d.mutedUntilMs
+              : null,
           pinned: Boolean(d.pinned),
           hidden: Boolean(d.hidden),
           nickname: nick,

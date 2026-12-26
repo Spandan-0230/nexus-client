@@ -9,7 +9,6 @@ import {
   type QrSessionResponse,
 } from "../services/authBridge";
 
-const QR_REFRESH_MS = 30_000;
 const QR_POLL_MS = 1_200;
 
 interface QrLoginPanelProps {
@@ -43,7 +42,7 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
     } catch {
       if (!activeRef.current) return;
       setStatus("error");
-      setErrorMsg("Unable to load QR code.");
+      setErrorMsg("Click QR to retry.");
     }
   }, []);
 
@@ -85,7 +84,7 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
               onAuthRef.current?.(authRes.profile);
             } else {
               setStatus("error");
-              setErrorMsg("Account setup is incomplete on this profile.");
+              setErrorMsg("Account setup incomplete.");
             }
           }
         })
@@ -95,7 +94,6 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
         });
     }, QR_POLL_MS);
 
-    // Extra safety timer so a hidden/throttled tab always gets a fresh code on return
     const onVisible = () => {
       if (!document.hidden) {
         const cur = sessionRef.current;
@@ -105,9 +103,6 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
       }
     };
     document.addEventListener("visibilitychange", onVisible);
-
-    // Keep unused warning quiet if QR_REFRESH_MS isn't referenced directly
-    void QR_REFRESH_MS;
 
     return () => {
       activeRef.current = false;
@@ -123,7 +118,13 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
     <aside className="qr-panel" aria-label="QR code authentication">
       <h2 className="qr-heading">Login with QR Code</h2>
 
-      <div className={`qr-frame ${status === "approving" ? "is-approved" : ""}`}>
+      <button
+        type="button"
+        className={`qr-frame qr-frame-btn ${status === "approving" ? "is-approved" : ""}`}
+        aria-label="Click to refresh QR code"
+        title="Click to refresh QR code"
+        onClick={() => void refreshSession()}
+      >
         {session?.qrPayload ? (
           <QRCodeSVG
             value={session.qrPayload}
@@ -135,9 +136,7 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
         ) : (
           <div className="qr-placeholder">
             {status === "error" ? (
-              <button type="button" className="qr-retry-btn" onClick={() => void refreshSession()}>
-                <RefreshCw size={18} strokeWidth={2} />
-              </button>
+              <RefreshCw size={20} strokeWidth={2} />
             ) : (
               <Loader2 size={22} className="is-spinning" />
             )}
@@ -164,34 +163,25 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
             <span>Signing in…</span>
           </div>
         )}
-      </div>
+      </button>
 
       <p className="qr-caption">
         {errorMsg ? (
           errorMsg
         ) : (
           <>
-            Scan with <strong>Nexus Mobile</strong> to log in instantly.
+            Scan with <strong>Nexus Mobile</strong> to log in.
           </>
         )}
       </p>
 
-      <div className="qr-timer-row">
+      <div className="qr-timer-row qr-timer-row--centered" aria-hidden="true">
         <span className="qr-timer-bar">
           <span
             className="qr-timer-fill"
             style={{ width: `${Math.min(100, Math.max(0, (secondsLeft / 30) * 100))}%` }}
           />
         </span>
-        <button
-          type="button"
-          className="qr-timer-btn"
-          title="Refresh QR code"
-          onClick={() => void refreshSession()}
-        >
-          <span>{secondsLeft}s</span>
-          <RefreshCw size={11} strokeWidth={2.1} />
-        </button>
       </div>
     </aside>
   );

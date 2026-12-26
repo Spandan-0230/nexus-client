@@ -99,6 +99,30 @@ export async function listConnectedDevices(): Promise<ConnectedDevice[]> {
   return Array.isArray(data.devices) ? data.devices : [];
 }
 
+export async function renameConnectedDevice(deviceId: string, name: string): Promise<string> {
+  const user = auth.currentUser;
+  if (!user || !AUTH_API_URL) {
+    throw new Error("Sign in again to rename this device.");
+  }
+  const idToken = await user.getIdToken();
+  const resp = await fetch(
+    `${AUTH_API_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ name: name.trim().slice(0, 48) }),
+    }
+  );
+  const data = (await resp.json().catch(() => ({}))) as { name?: string; error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || "Could not rename device.");
+  }
+  return data.name || name.trim();
+}
+
 export async function revokeConnectedDevice(deviceId: string): Promise<void> {
   const user = auth.currentUser;
   if (!user || !AUTH_API_URL) return;
@@ -111,7 +135,8 @@ export async function revokeConnectedDevice(deviceId: string): Promise<void> {
     }
   );
   if (!resp.ok) {
-    throw new Error("Could not disconnect device.");
+    const data = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || "Could not disconnect device.");
   }
 }
 

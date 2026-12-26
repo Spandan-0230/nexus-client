@@ -61,6 +61,7 @@ service cloud.firestore {
     // Document ID: {convId} (3..257 chars)
     // Fields:
     //   - muted: bool (required)
+    //   - mutedUntilMs: int | null (optional, >= 0 when non-null)
     //   - pinned: bool (required)
     //   - hidden: bool (required)
     //   - nickname: string | null (optional, <= 32 chars when non-null)
@@ -187,6 +188,37 @@ service cloud.firestore {
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
     //
+    // Collection: groups (E2EE group direct messages)
+    // Document ID: {groupId} (4..64 chars, not '.' or '..', no '/')
+    // Fields:
+    //   - id: string (required, immutable, must equal {groupId}, 4..64 chars)
+    //   - name: string (required, 1..48 chars)
+    //   - creatorUid: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
+    //   - memberUids: list<string> (required, 2..20 unique UIDs 1..128 chars; creator in memberUids on create;
+    //       creator may add/remove members while staying in memberUids; non-creator may remove only self)
+    //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly; caller's entry validated
+    //       as { v: 1, alg: 'AES-GCM-256', iv: 12..32, ct: 16..512, fromUid: string 1..128 } when in memberUids)
+    //   - lastMessageAt: int (required, >= 0)
+    //   - lastMessageId: string | null (required, valid msgId when non-null)
+    //   - lastMessageSenderUid: string | null (required, in memberUids on create/meta update, 1..128 chars otherwise)
+    //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: groups/{groupId}/messages
+    // Document ID: {msgId} (1..128 chars, not '.' or '..', no '/')
+    // Fields:
+    //   - v: int (required, must equal 1, immutable on update)
+    //   - alg: string (required, must equal 'AES-GCM-256', immutable on update)
+    //   - iv: string (required, 12..32 chars)
+    //   - ct: string (required, 16..200000 chars)
+    //   - authorUid: string (required, immutable on update, must equal request.auth.uid on create)
+    //   - pinned: bool (required, false on create)
+    //   - editedAt: int | null (required, null on create, >= 0 when edited)
+    //   - clientUpdatedAt: int (required, >= 0)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
     // Server-only collections (default-denied):
     //   - email_otps
     //   - pending_deletions
@@ -302,6 +334,61 @@ service cloud.firestore {
              msgId != '.' &&
              msgId != '..' &&
              !msgId.matches('.*/.*');
+    }
+
+    // Validate a bounded UID string element
+    function isValidUidStr(uid) {
+      return uid is string &&
+             uid.size() >= 1 &&
+             uid.size() <= 128;
+    }
+
+    // Validate a single group document ID path segment (safe for path interpolation)
+    function isValidGroupId(groupId) {
+      return groupId is string &&
+             groupId.size() >= 4 &&
+             groupId.size() <= 64 &&
+             groupId != '.' &&
+             groupId != '..' &&
+             !groupId.matches('.*/.*');
+    }
+
+    // Check that authenticated user is a member of an existing group
+    function isGroupMember(groupId) {
+      let groupPath = /databases/$(database)/documents/groups/$(groupId);
+      return isAuthenticated() &&
+             isValidGroupId(groupId) &&
+             exists(groupPath) &&
+             get(groupPath).data.memberUids is list &&
+             request.auth.uid in get(groupPath).data.memberUids;
+    }
+
+    // Validate group memberUids list: 2..20 unique bounded UID strings
+    function isValidGroupMemberUids(uids) {
+      return uids is list &&
+             uids.size() >= 2 &&
+             uids.size() <= 20 &&
+             isValidUidStr(uids[0]) &&
+             isValidUidStr(uids[1]) &&
+             (uids.size() < 3 || isValidUidStr(uids[2])) &&
+             (uids.size() < 4 || isValidUidStr(uids[3])) &&
+             (uids.size() < 5 || isValidUidStr(uids[4])) &&
+             (uids.size() < 6 || isValidUidStr(uids[5])) &&
+             (uids.size() < 7 || isValidUidStr(uids[6])) &&
+             (uids.size() < 8 || isValidUidStr(uids[7])) &&
+             (uids.size() < 9 || isValidUidStr(uids[8])) &&
+             (uids.size() < 10 || isValidUidStr(uids[9])) &&
+             (uids.size() < 11 || isValidUidStr(uids[10])) &&
+             (uids.size() < 12 || isValidUidStr(uids[11])) &&
+             (uids.size() < 13 || isValidUidStr(uids[12])) &&
+             (uids.size() < 14 || isValidUidStr(uids[13])) &&
+             (uids.size() < 15 || isValidUidStr(uids[14])) &&
+             (uids.size() < 16 || isValidUidStr(uids[15])) &&
+             (uids.size() < 17 || isValidUidStr(uids[16])) &&
+             (uids.size() < 18 || isValidUidStr(uids[17])) &&
+             (uids.size() < 19 || isValidUidStr(uids[18])) &&
+             (uids.size() < 20 || isValidUidStr(uids[19])) &&
+             uids.toSet().size() == uids.size();
     }
 
     // Verify referenced latest message is newly created in this write/batch and belongs to caller.
@@ -612,11 +699,14 @@ service cloud.firestore {
     }
 
     function isValidDmPrefs(data) {
-      let allowedFields = ['muted', 'pinned', 'hidden', 'nickname', 'updatedAt'];
+      let allowedFields = ['muted', 'mutedUntilMs', 'pinned', 'hidden', 'nickname', 'updatedAt'];
       let requiredFields = ['muted', 'pinned', 'hidden', 'updatedAt'];
       return hasOnlyAllowedFields(allowedFields) &&
              hasRequiredFields(requiredFields) &&
              data.muted is bool &&
+             (!('mutedUntilMs' in data) ||
+              data.mutedUntilMs == null ||
+              (data.mutedUntilMs is int && data.mutedUntilMs >= 0)) &&
              data.pinned is bool &&
              data.hidden is bool &&
              (!('nickname' in data) ||
@@ -1055,6 +1145,103 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidGroupKeyEnvelope(env) {
+      let envFields = ['v', 'alg', 'iv', 'ct', 'fromUid'];
+      return env is map &&
+             env.size() == 5 &&
+             env.keys().hasOnly(envFields) &&
+             env.v is int &&
+             env.v == 1 &&
+             env.alg is string &&
+             env.alg == 'AES-GCM-256' &&
+             env.iv is string &&
+             env.iv.size() >= 12 &&
+             env.iv.size() <= 32 &&
+             env.ct is string &&
+             env.ct.size() >= 16 &&
+             env.ct.size() <= 512 &&
+             isValidUidStr(env.fromUid);
+    }
+
+    function isValidGroup(data, groupId) {
+      let allowedFields = [
+        'id',
+        'name',
+        'creatorUid',
+        'memberUids',
+        'memberKeys',
+        'lastMessageAt',
+        'lastMessageId',
+        'lastMessageSenderUid',
+        'lastMessagePreview',
+        'createdAt',
+        'updatedAt'
+      ];
+      return isValidGroupId(groupId) &&
+             data.keys().hasOnly(allowedFields) &&
+             data.keys().hasAll(allowedFields) &&
+             data.id is string &&
+             data.id == groupId &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 48 &&
+             isValidUidStr(data.creatorUid) &&
+             isValidGroupMemberUids(data.memberUids) &&
+             data.memberKeys is map &&
+             data.memberKeys.size() == data.memberUids.size() &&
+             data.memberKeys.keys().hasAll(data.memberUids) &&
+             (!(request.auth.uid in data.memberUids) ||
+              isValidGroupKeyEnvelope(data.memberKeys[request.auth.uid])) &&
+             data.lastMessageAt is int &&
+             data.lastMessageAt >= 0 &&
+             (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
+             (data.lastMessageSenderUid == null || isValidUidStr(data.lastMessageSenderUid)) &&
+             (data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidGroupUpdate(groupId) {
+      let data = request.resource.data;
+      let prev = resource.data;
+      let uid = request.auth.uid;
+      let affected = data.diff(prev).affectedKeys();
+      return prev.memberUids is list &&
+             uid in prev.memberUids &&
+             areImmutableFieldsUnchanged(['id', 'creatorUid', 'createdAt']) &&
+             data.id == prev.id &&
+             data.creatorUid == prev.creatorUid &&
+             data.createdAt == prev.createdAt &&
+             isValidGroup(data, groupId) &&
+             (
+               // Case A: Message metadata update (any current member, attributed to self)
+               (affected.hasOnly([
+                  'lastMessageAt',
+                  'lastMessageId',
+                  'lastMessageSenderUid',
+                  'lastMessagePreview',
+                  'updatedAt'
+                ]) &&
+                data.lastMessageSenderUid == uid) ||
+               // Case B: Rename group (any current member)
+               affected.hasOnly(['name', 'updatedAt']) ||
+               // Case C: Creator adds/removes members & memberKeys (creator remains a member)
+               (prev.creatorUid == uid &&
+                affected.hasOnly(['memberUids', 'memberKeys', 'updatedAt']) &&
+                prev.creatorUid in data.memberUids) ||
+               // Case D: Non-creator member removes only themselves (leave group; preserves >= 2 members)
+               (prev.creatorUid != uid &&
+                affected.hasOnly(['memberUids', 'memberKeys', 'updatedAt']) &&
+                data.memberUids.size() == prev.memberUids.size() - 1 &&
+                !(uid in data.memberUids) &&
+                prev.memberUids.hasAll(data.memberUids) &&
+                prev.memberKeys is map &&
+                data.memberKeys.size() == prev.memberKeys.size() - 1 &&
+                !(uid in data.memberKeys) &&
+                prev.memberKeys.diff(data.memberKeys).affectedKeys().hasOnly([uid]))
+             );
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -1327,6 +1514,64 @@ service cloud.firestore {
           allow delete: if isConvParticipant(convId) &&
                           isDmMediaUploader(convId, mediaId);
         }
+      }
+    }
+
+    // E2EE Group Direct Messages (shared group key wrapped per member in memberKeys)
+    match /groups/{groupId} {
+      allow get: if isAuthenticated() &&
+                   request.auth.uid in resource.data.memberUids;
+
+      allow list: if isAuthenticated() &&
+                    request.auth.uid in resource.data.memberUids;
+
+      allow create: if isAuthenticated() &&
+                      isValidGroupId(groupId) &&
+                      request.resource.data.creatorUid == request.auth.uid &&
+                      request.auth.uid in request.resource.data.memberUids &&
+                      (request.resource.data.lastMessageSenderUid == null ||
+                       request.resource.data.lastMessageSenderUid in request.resource.data.memberUids) &&
+                      isValidGroup(request.resource.data, groupId);
+
+      allow update: if isAuthenticated() &&
+                      isValidGroupUpdate(groupId);
+
+      allow delete: if isAuthenticated() &&
+                      resource.data.creatorUid == request.auth.uid;
+
+      // E2EE messages within a group (ciphertext only; 15-minute author edit window)
+      match /messages/{msgId} {
+        allow get, list: if isAuthenticated() &&
+                          isGroupMember(groupId);
+
+        allow create: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        isValidMsgId(msgId) &&
+                        request.resource.data.authorUid == request.auth.uid &&
+                        request.resource.data.pinned == false &&
+                        request.resource.data.editedAt == null &&
+                        isValidDmMessage(request.resource.data);
+
+        allow update: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        isValidMsgId(msgId) &&
+                        areImmutableFieldsUnchanged(['v', 'alg', 'authorUid', 'createdAt']) &&
+                        request.resource.data.authorUid == resource.data.authorUid &&
+                        request.resource.data.createdAt == resource.data.createdAt &&
+                        isValidDmMessage(request.resource.data) &&
+                        (
+                          // Case A: Pin / unpin only (any current member)
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+                          // Case B: Content edit within 15 minutes (author only)
+                          (resource.data.authorUid == request.auth.uid &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['iv', 'ct', 'editedAt', 'clientUpdatedAt', 'updatedAt']) &&
+                           request.resource.data.editedAt is int &&
+                           request.time <= resource.data.createdAt + duration.value(15, 'm'))
+                        );
+
+        allow delete: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        resource.data.authorUid == request.auth.uid;
       }
     }
 
