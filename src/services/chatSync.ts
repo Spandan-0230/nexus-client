@@ -208,6 +208,47 @@ const CODE_EXTENSIONS: Record<string, string> = {
 
 const TEXT_EXTENSIONS = new Set(["txt", "md", "markdown", "csv", "tsv", "log", "env"]);
 
+export function isVoiceNoteFileName(name: string): boolean {
+  return /^voice[-_ ]?(message|note)/i.test(name.trim());
+}
+
+/** Handles both newly classified audio files and legacy WebM voice notes saved with kind="video". */
+export function isAudioAttachment(
+  att: Pick<AttachmentMeta, "kind" | "mimeType" | "name">
+): boolean {
+  if (att.kind === "audio") return true;
+  if (att.kind !== "video") return false;
+  const mime = (att.mimeType || "").toLowerCase();
+  return mime.startsWith("audio/") || isVoiceNoteFileName(att.name);
+}
+
+/** Ensures legacy WebM voice notes deserialize with an audio MIME type across WebView2 & Android WebView. */
+export function getEffectiveAttachmentMime(
+  att: Pick<AttachmentMeta, "kind" | "mimeType" | "name">
+): string {
+  const raw = att.mimeType || "";
+  if (isAudioAttachment(att)) {
+    if (raw.toLowerCase().startsWith("audio/")) return raw;
+    if (raw.toLowerCase().startsWith("video/")) return raw.replace(/^video\//i, "audio/");
+    return "audio/webm";
+  }
+  return raw || "application/octet-stream";
+}
+
+export function describeAttachmentListPreview(attachments?: AttachmentMeta[]): string {
+  if (!attachments || attachments.length === 0) return "";
+  if (attachments.length === 1) {
+    const att = attachments[0];
+    if (isAudioAttachment(att)) {
+      return isVoiceNoteFileName(att.name) ? "Voice message" : `Audio: ${att.name}`;
+    }
+    if (att.kind === "image") return "Photo";
+    if (att.kind === "video") return "Video";
+    return att.name;
+  }
+  return `${attachments.length} attachments`;
+}
+
 export function classifyAttachment(file: File): {
   kind: AttachmentMeta["kind"];
   language?: string;
@@ -215,16 +256,24 @@ export function classifyAttachment(file: File): {
 } {
   const nameLower = file.name.toLowerCase();
   const ext = nameLower.includes(".") ? nameLower.split(".").pop() || "" : "";
-  const mime = file.type || "";
+  const mime = (file.type || "").toLowerCase();
 
+  // Check explicit audio/video MIME types before extension fallbacks so audio/webm
+  // voice notes are never misclassified as video by the .webm extension.
+  if (mime.startsWith("audio/")) {
+    return { kind: "audio", mimeType: file.type || `audio/${ext || "webm"}` };
+  }
+  if (mime.startsWith("video/")) {
+    return { kind: "video", mimeType: file.type || `video/${ext || "mp4"}` };
+  }
   if (mime.startsWith("image/") || /^(png|jpe?g|gif|webp|bmp|avif|svg)$/.test(ext)) {
-    return { kind: "image", mimeType: mime || `image/${ext === "jpg" ? "jpeg" : ext}` };
+    return { kind: "image", mimeType: file.type || `image/${ext === "jpg" ? "jpeg" : ext}` };
   }
-  if (mime.startsWith("video/") || /^(mp4|webm|mov|m4v|ogv)$/.test(ext)) {
-    return { kind: "video", mimeType: mime || `video/${ext || "mp4"}` };
+  if (isVoiceNoteFileName(nameLower) || /^(mp3|wav|ogg|m4a|flac|aac|opus|weba)$/.test(ext)) {
+    return { kind: "audio", mimeType: file.type || `audio/${ext || "mpeg"}` };
   }
-  if (mime.startsWith("audio/") || /^(mp3|wav|ogg|m4a|flac|aac)$/.test(ext)) {
-    return { kind: "audio", mimeType: mime || `audio/${ext || "mpeg"}` };
+  if (/^(mp4|webm|mov|m4v|ogv)$/.test(ext)) {
+    return { kind: "video", mimeType: file.type || `video/${ext || "mp4"}` };
   }
   if (mime === "application/pdf" || ext === "pdf") {
     return { kind: "pdf", mimeType: "application/pdf" };
@@ -1130,9 +1179,10 @@ export async function downloadEncryptedMedia(
   vaultKey: CryptoKey,
   meta: AttachmentMeta
 ): Promise<Blob> {
+  const mime = getEffectiveAttachmentMime(meta);
   const cached = await readCachedMediaBlob(uid, meta.id, vaultKey);
   if (cached) {
-    return new Blob([cached], { type: meta.mimeType });
+    return new Blob([cached], { type: mime });
   }
 
   const chunksSnap = await getDocs(
@@ -1171,7 +1221,7 @@ export async function downloadEncryptedMedia(
   }
 
   await cacheEncryptedMediaBlob(uid, meta.id, vaultKey, combined);
-  return new Blob([combined], { type: meta.mimeType });
+  return new Blob([combined], { type: mime });
 }
 
 export async function deleteEncryptedMedia(uid: string, mediaId: string): Promise<void> {

@@ -11,6 +11,7 @@ import {
 import {
   downloadEncryptedMedia,
   formatFileSize,
+  isAudioAttachment,
   type AttachmentMeta,
 } from "../services/chatSync";
 import { downloadEncryptedDmMedia } from "../services/dmService";
@@ -127,29 +128,14 @@ export function AttachmentPreview({
   if (attachment.kind === "image" && objectUrl) {
     return (
       <>
-        <div className="att-media-wrap">
-          <button
-            type="button"
-            className="att-image-btn"
-            aria-label={`Preview ${attachment.name}`}
-            onClick={() => setLightboxOpen(true)}
-          >
-            <img src={objectUrl} alt={attachment.name} className="att-image" />
-          </button>
-          <div className="att-media-footer">
-            <span className="att-name">{attachment.name}</span>
-            <span className="att-meta">{formatFileSize(attachment.size)}</span>
-            <button
-              type="button"
-              className="att-action-btn"
-              title="Download"
-              aria-label={`Download ${attachment.name}`}
-              onClick={handleDownload}
-            >
-              <Download size={12} strokeWidth={2} />
-            </button>
-          </div>
-        </div>
+        <button
+          type="button"
+          className="att-image-btn"
+          aria-label={`Preview ${attachment.name}`}
+          onClick={() => setLightboxOpen(true)}
+        >
+          <img src={objectUrl} alt={attachment.name} className="att-image" />
+        </button>
 
         {lightboxOpen && (
           <div
@@ -185,10 +171,21 @@ export function AttachmentPreview({
                 </button>
               </div>
             </div>
-            <img src={objectUrl} alt={attachment.name} className="att-lightbox-img" />
+            <img src={objectUrl} alt={attachment.name} className="att-lightbox-img nx-pfp-zoom-img" />
           </div>
         )}
       </>
+    );
+  }
+
+  if (isAudioAttachment(attachment) && objectUrl) {
+    return (
+      <VoiceNotePlayer
+        src={objectUrl}
+        name={attachment.name}
+        sizeLabel={formatFileSize(attachment.size)}
+        onDownload={handleDownload}
+      />
     );
   }
 
@@ -211,17 +208,6 @@ export function AttachmentPreview({
           </button>
         </div>
       </div>
-    );
-  }
-
-  if (attachment.kind === "audio" && objectUrl) {
-    return (
-      <VoiceNotePlayer
-        src={objectUrl}
-        name={attachment.name}
-        sizeLabel={formatFileSize(attachment.size)}
-        onDownload={handleDownload}
-      />
     );
   }
 

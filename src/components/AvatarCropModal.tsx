@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import { Check, Loader2, Trash2, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Loader2, Pencil, Upload, ZoomIn, ZoomOut } from "lucide-react";
 
 interface AvatarCropModalProps {
   currentAvatarUrl?: string | null;
@@ -8,7 +8,7 @@ interface AvatarCropModalProps {
   onClose: () => void;
 }
 
-const CROP_VIEW_SIZE = 240;
+const CROP_VIEW_SIZE = 184;
 const EXPORT_SIZE = 192;
 const MAX_DATA_URL_LEN = 75_000;
 
@@ -40,9 +40,12 @@ export function AvatarCropModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -78,6 +81,36 @@ export function AvatarCropModal({
     };
   };
 
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el || !imgSrc) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      setZoom((prev) => {
+        const next = Math.max(1, Math.min(3, prev + (e.deltaY < 0 ? 0.08 : -0.08)));
+        setOffset((o) => clampOffset(o.x, o.y, next));
+        return next;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [imgSrc, naturalSize]);
+
+  const handleZoomChange = (nextZoom: number) => {
+    const clampedZ = Math.max(1, Math.min(3, nextZoom));
+    setZoom(clampedZ);
+    setOffset((prev) => clampOffset(prev.x, prev.y, clampedZ));
+  };
+
+  const handleEditCurrent = () => {
+    if (!currentAvatarUrl) return;
+    setError(null);
+    setZoom(1);
+    setOffset({ x: 0, y: 0 });
+    setNaturalSize(null);
+    setImgSrc(currentAvatarUrl);
+  };
+
   const handleFileChange = (file: File | undefined) => {
     if (!file) return;
     if (!file.type.startsWith("image/")) {
@@ -91,6 +124,7 @@ export function AvatarCropModal({
     setError(null);
     setZoom(1);
     setOffset({ x: 0, y: 0 });
+    setNaturalSize(null);
     const nextUrl = URL.createObjectURL(file);
     setImgSrc((prev) => {
       if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
@@ -100,7 +134,19 @@ export function AvatarCropModal({
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!imgSrc) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointersRef.current.size === 2) {
+      const [a, b] = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      pinchRef.current = { startDist: dist, startZoom: zoom };
+      dragRef.current = null;
+      return;
+    }
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -110,6 +156,15 @@ export function AvatarCropModal({
   };
 
   const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (pointersRef.current.size === 2 && pinchRef.current) {
+      const [a, b] = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      handleZoomChange(pinchRef.current.startZoom * (dist / pinchRef.current.startDist));
+      return;
+    }
     if (!dragRef.current) return;
     const next = clampOffset(
       dragRef.current.origX + (e.clientX - dragRef.current.startX),
@@ -119,18 +174,22 @@ export function AvatarCropModal({
     setOffset(next);
   };
 
-  const handlePointerUp = () => {
-    dragRef.current = null;
+  const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (pointersRef.current.size === 0) {
+      dragRef.current = null;
+    }
   };
 
-  const handleZoomChange = (nextZoom: number) => {
-    const clampedZ = Math.max(1, Math.min(3, nextZoom));
-    setZoom(clampedZ);
-    setOffset((prev) => clampOffset(prev.x, prev.y, clampedZ));
-  };
-
-  const handleSave = async () => {
-    if (!imgSrc || !imgRef.current || !naturalSize) return;
+  const handleDone = async () => {
+    if (!imgSrc) {
+      onClose();
+      return;
+    }
+    if (!imgRef.current || !naturalSize) return;
     setSaving(true);
     setError(null);
     try {
@@ -158,6 +217,18 @@ export function AvatarCropModal({
   };
 
   const handleRemove = async () => {
+    if (imgSrc) {
+      setImgSrc((prev) => {
+        if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setNaturalSize(null);
+      setZoom(1);
+      setOffset({ x: 0, y: 0 });
+      setError(null);
+      return;
+    }
+    if (!currentAvatarUrl) return;
     setSaving(true);
     setError(null);
     try {
@@ -169,6 +240,11 @@ export function AvatarCropModal({
       setSaving(false);
     }
   };
+
+  const canRemove = Boolean(imgSrc || currentAvatarUrl);
+  const hintText = imgSrc
+    ? `Drag to pan · Zoom ${zoom.toFixed(2)}×`
+    : "Drag to pan · Scroll to zoom";
 
   return (
     <div
@@ -184,23 +260,23 @@ export function AvatarCropModal({
         <div className="dash-crop-head">
           <div>
             <h3>Profile Picture</h3>
-            <p>Drag &amp; zoom to frame your circle avatar — syncs across Desktop &amp; Android.</p>
+            <p>Syncs across Desktop &amp; Android</p>
           </div>
           <button
             type="button"
-            className="dash-icon-btn"
+            className="dash-crop-esc"
             aria-label="Close"
             disabled={saving}
             onClick={onClose}
           >
-            <X size={16} strokeWidth={2} />
+            ESC
           </button>
         </div>
 
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept="image/png,image/jpeg,image/webp,image/*"
           hidden
           onChange={(e) => {
             handleFileChange(e.target.files?.[0]);
@@ -208,107 +284,155 @@ export function AvatarCropModal({
           }}
         />
 
-        <div
-          className={`dash-crop-stage ${imgSrc ? "has-image" : ""}`}
-          style={{ width: CROP_VIEW_SIZE, height: CROP_VIEW_SIZE }}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onWheel={(e) => {
-            if (!imgSrc) return;
-            e.preventDefault();
-            handleZoomChange(zoom + (e.deltaY < 0 ? 0.12 : -0.12));
-          }}
-        >
+        <div className="dash-crop-body">
+          <div className={`dash-crop-stage ${imgSrc ? "is-cropping" : ""}`}>
+            {!imgSrc && (
+              <>
+                <span className="dash-crop-cross-h" aria-hidden="true" />
+                <span className="dash-crop-cross-v" aria-hidden="true" />
+              </>
+            )}
+            <div
+              ref={frameRef}
+              className={`dash-crop-frame ${imgSrc ? "is-square has-image" : ""}`}
+              style={{ width: imgSrc ? CROP_VIEW_SIZE : 168, height: imgSrc ? CROP_VIEW_SIZE : 168 }}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+            >
+              {imgSrc ? (
+                <>
+                  <img
+                    ref={imgRef}
+                    src={imgSrc}
+                    alt="Profile preview"
+                    draggable={false}
+                    onLoad={(e) => {
+                      const img = e.currentTarget;
+                      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                      setOffset({ x: 0, y: 0 });
+                      setZoom(1);
+                    }}
+                    style={{
+                      width: drawW,
+                      height: drawH,
+                      transform: `translate(${offset.x}px, ${offset.y}px)`,
+                    }}
+                  />
+                  {/* Square precision overlay: 3×3 grid, corner ticks, and inscribed circle avatar guide */}
+                  <div className="dash-crop-grid" aria-hidden="true">
+                    <span className="dash-crop-grid-v1" />
+                    <span className="dash-crop-grid-v2" />
+                    <span className="dash-crop-grid-h1" />
+                    <span className="dash-crop-grid-h2" />
+                  </div>
+                  <span className="dash-crop-circle-guide" aria-hidden="true" />
+                  <span className="dash-crop-corner dash-crop-corner--tl" aria-hidden="true" />
+                  <span className="dash-crop-corner dash-crop-corner--tr" aria-hidden="true" />
+                  <span className="dash-crop-corner dash-crop-corner--bl" aria-hidden="true" />
+                  <span className="dash-crop-corner dash-crop-corner--br" aria-hidden="true" />
+                </>
+              ) : currentAvatarUrl ? (
+                <img
+                  src={currentAvatarUrl}
+                  alt="Profile preview"
+                  className="dash-crop-current"
+                  draggable={false}
+                />
+              ) : (
+                <span className="dash-crop-initial">
+                  {(displayLabel.trim().charAt(0) || "N").toUpperCase()}
+                </span>
+              )}
+            </div>
+          </div>
+
           {imgSrc ? (
-            <img
-              ref={imgRef}
-              src={imgSrc}
-              alt="Crop preview"
-              draggable={false}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
-                setOffset({ x: 0, y: 0 });
-                setZoom(1);
-              }}
-              style={{
-                width: drawW,
-                height: drawH,
-                transform: `translate(${offset.x}px, ${offset.y}px)`,
-              }}
-            />
+            <div className="dash-crop-zoom">
+              <button
+                type="button"
+                className="dash-crop-zoom-btn"
+                aria-label="Zoom out"
+                onClick={() => handleZoomChange(zoom - 0.15)}
+              >
+                <ZoomOut size={13} strokeWidth={1.9} />
+              </button>
+              <input
+                type="range"
+                min="1"
+                max="3"
+                step="0.02"
+                aria-label="Zoom level"
+                value={zoom}
+                onChange={(e) => handleZoomChange(Number(e.target.value))}
+              />
+              <button
+                type="button"
+                className="dash-crop-zoom-btn"
+                aria-label="Zoom in"
+                onClick={() => handleZoomChange(zoom + 0.15)}
+              >
+                <ZoomIn size={13} strokeWidth={1.9} />
+              </button>
+              <span className="dash-crop-zoom-val">{zoom.toFixed(2)}×</span>
+            </div>
           ) : currentAvatarUrl ? (
-            <img src={currentAvatarUrl} alt="Current avatar" className="dash-crop-current" draggable={false} />
-          ) : (
-            <span className="dash-crop-initial">
-              {(displayLabel.trim().charAt(0) || "N").toUpperCase()}
-            </span>
+            <button
+              type="button"
+              className="dash-crop-edit-btn"
+              disabled={saving}
+              onClick={handleEditCurrent}
+            >
+              <Pencil size={11.5} strokeWidth={2} />
+              <span>Edit &amp; crop</span>
+            </button>
+          ) : null}
+
+          <span className="dash-crop-hint">{hintText}</span>
+
+          {error && (
+            <div className="dash-composer-error dash-crop-error" role="alert">
+              {error}
+            </div>
           )}
-          <div className="dash-crop-ring" aria-hidden="true" />
         </div>
 
-        {imgSrc && (
-          <div className="dash-crop-zoom">
-            <ZoomOut size={14} strokeWidth={1.9} />
-            <input
-              type="range"
-              min="1"
-              max="3"
-              step="0.02"
-              aria-label="Zoom"
-              value={zoom}
-              onChange={(e) => handleZoomChange(Number(e.target.value))}
-            />
-            <ZoomIn size={14} strokeWidth={1.9} />
-          </div>
-        )}
-
-        {error && (
-          <div className="dash-composer-error" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="dash-crop-actions">
+        <div className="dash-crop-footer">
           <button
             type="button"
-            className="dash-pill-secondary dash-pill-secondary--sm"
+            className="dash-crop-foot-btn dash-crop-foot-btn--choose"
             disabled={saving}
             onClick={() => fileInputRef.current?.click()}
           >
-            <Upload size={13} strokeWidth={2} />
-            <span>{imgSrc ? "Choose another" : "Choose image"}</span>
+            <Upload size={14} strokeWidth={2} />
+            <span>Choose</span>
           </button>
 
-          {currentAvatarUrl && !imgSrc && (
-            <button
-              type="button"
-              className="dash-pill-secondary dash-pill-secondary--sm dash-note-remove-btn"
-              disabled={saving}
-              onClick={() => void handleRemove()}
-            >
-              <Trash2 size={13} strokeWidth={2} />
-              <span>Remove</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="dash-crop-foot-btn dash-crop-foot-btn--remove"
+            disabled={saving || !canRemove}
+            onClick={() => void handleRemove()}
+          >
+            Remove
+          </button>
 
-          {imgSrc && (
-            <button
-              type="button"
-              className="dash-primary-pill dash-primary-pill--sm"
-              disabled={saving || !naturalSize}
-              onClick={() => void handleSave()}
-            >
-              {saving ? (
-                <Loader2 size={13} strokeWidth={2} className="is-spinning" />
-              ) : (
-                <Check size={13} strokeWidth={2.2} />
-              )}
-              <span>{saving ? "Saving..." : "Save & Sync"}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="dash-crop-foot-btn dash-crop-foot-btn--done"
+            disabled={saving || (Boolean(imgSrc) && !naturalSize)}
+            onClick={() => void handleDone()}
+          >
+            {saving ? (
+              <>
+                <Loader2 size={13} strokeWidth={2.2} className="is-spinning" />
+                <span>Saving</span>
+              </>
+            ) : (
+              "Done"
+            )}
+          </button>
         </div>
       </div>
     </div>

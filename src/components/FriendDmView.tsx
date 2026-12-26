@@ -49,6 +49,7 @@ import {
 import {
   canEditMessage,
   classifyAttachment,
+  describeAttachmentListPreview,
   formatFileSize,
   getEditRemainingMs,
   type AttachmentMeta,
@@ -244,16 +245,7 @@ function buildReplySnippet(msg: DmMessage): string {
   const clean = msg.text.replace(/\s+/g, " ").trim();
   if (clean) return clean.length > 90 ? `${clean.slice(0, 90)}…` : clean;
   if (msg.attachments && msg.attachments.length > 0) {
-    const first = msg.attachments[0];
-    if (msg.attachments.length === 1) {
-      if (first.kind === "audio" && /^voice[-_ ]?(message|note)/i.test(first.name)) {
-        return "Voice message";
-      }
-      if (first.kind === "image") return "Photo";
-      if (first.kind === "video") return "Video";
-      return `Attachment: ${first.name}`;
-    }
-    return `${msg.attachments.length} attachments`;
+    return describeAttachmentListPreview(msg.attachments);
   }
   return "Message";
 }
@@ -1968,11 +1960,21 @@ export function FriendDmView({
 
         {pendingFiles.length > 0 && (
           <div className="dash-pending-files">
-            {pendingFiles.map((pf) => (
-              <div key={pf.id} className="dash-pending-chip">
-                {pf.previewUrl ? (
-                  <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-thumb" />
-                ) : (
+            {pendingFiles.map((pf) =>
+              pf.previewUrl ? (
+                <div key={pf.id} className="dash-pending-img-tile" title={pf.file.name}>
+                  <img src={pf.previewUrl} alt={pf.file.name} className="dash-pending-img-preview" />
+                  <button
+                    type="button"
+                    className="dash-pending-img-x"
+                    aria-label={`Remove ${pf.file.name}`}
+                    onClick={() => removePendingFile(pf.id)}
+                  >
+                    <X size={11} strokeWidth={2.4} />
+                  </button>
+                </div>
+              ) : (
+                <div key={pf.id} className="dash-pending-chip">
                   <span className="dash-pending-icon">
                     {pf.kind === "video" ? (
                       <Film size={13} />
@@ -1984,21 +1986,21 @@ export function FriendDmView({
                       <FileIcon size={13} />
                     )}
                   </span>
-                )}
-                <div className="dash-pending-meta">
-                  <span className="dash-pending-name">{pf.file.name}</span>
-                  <span className="dash-pending-size">{formatFileSize(pf.file.size)}</span>
+                  <div className="dash-pending-meta">
+                    <span className="dash-pending-name">{pf.file.name}</span>
+                    <span className="dash-pending-size">{formatFileSize(pf.file.size)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="dash-input-clear"
+                    aria-label={`Remove ${pf.file.name}`}
+                    onClick={() => removePendingFile(pf.id)}
+                  >
+                    <X size={11} strokeWidth={2.2} />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="dash-input-clear"
-                  aria-label={`Remove ${pf.file.name}`}
-                  onClick={() => removePendingFile(pf.id)}
-                >
-                  <X size={11} strokeWidth={2.2} />
-                </button>
-              </div>
-            ))}
+              )
+            )}
           </div>
         )}
 

@@ -2191,4 +2191,51 @@
   .account-settings-tabs {
     margin: 2px 0 12px;
   }
+
+  /* Voice note player, borderless chat images, composer image tiles & PFP cropper touch targets */
+  .nx-voice-card {
+    width: 100%;
+    max-width: 100%;
+    padding: 10px;
+    gap: 10px;
+  }
+
+  .nx-voice-speed-pill {
+    min-height: 24px;
+    padding: 2px 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .att-image-btn,
+  .att-image {
+    max-width: min(260px, 100%);
+    max-height: 260px;
+  }
+
+  .dash-pending-img-tile {
+    width: 60px;
+    height: 60px;
+  }
+
+  .dash-pending-img-x {
+    width: 22px;
+    height: 22px;
+    top: -6px;
+    right: -6px;
+  }
+
+  .dash-crop-card {
+    width: min(360px, calc(100vw - 24px));
+  }
+
+  .dash-crop-zoom input[type="range"]::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+  }
+
+  .dash-crop-foot-btn {
+    height: 48px;
+  }
 }

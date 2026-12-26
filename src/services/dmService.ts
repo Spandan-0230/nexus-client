@@ -37,8 +37,10 @@ import { registerLogoutHook } from "./authBridge";
 import {
   canEditMessage,
   classifyAttachment,
+  describeAttachmentListPreview,
   EDIT_WINDOW_MS,
   ensureVaultIdentityKeyPair,
+  getEffectiveAttachmentMime,
   getMessageCreatedMs,
   type AttachmentMeta,
   type MessageDeliveryStatus,
@@ -516,18 +518,7 @@ function sanitizeReplyTo(replyTo?: ReplyRef): ReplyRef | undefined {
 }
 
 function describeAttachmentsPreview(attachments?: AttachmentMeta[]): string {
-  if (!attachments || attachments.length === 0) return "";
-  if (attachments.length === 1) {
-    const att = attachments[0];
-    if (att.kind === "audio" && /^voice[-_ ]?(message|note)/i.test(att.name)) {
-      return "Voice message";
-    }
-    if (att.kind === "image") return "Photo";
-    if (att.kind === "video") return "Video";
-    if (att.kind === "audio") return `Audio: ${att.name}`;
-    return att.name;
-  }
-  return `${attachments.length} attachments`;
+  return describeAttachmentListPreview(attachments);
 }
 
 function dmMediaCacheKey(conversationId: string, mediaId: string): string {
@@ -618,10 +609,11 @@ export async function downloadEncryptedDmMedia(
   peerUid: string,
   meta: AttachmentMeta
 ): Promise<Blob> {
+  const mime = getEffectiveAttachmentMime(meta);
   const cacheKey = dmMediaCacheKey(conversationId, meta.id);
   const cached = await readCachedMediaBlob(myUid, cacheKey, vaultKey);
   if (cached) {
-    return new Blob([cached], { type: meta.mimeType });
+    return new Blob([cached], { type: mime });
   }
 
   const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid);
@@ -661,7 +653,7 @@ export async function downloadEncryptedDmMedia(
   }
 
   await cacheEncryptedMediaBlob(myUid, cacheKey, vaultKey, combined);
-  return new Blob([combined], { type: meta.mimeType });
+  return new Blob([combined], { type: mime });
 }
 
 export async function deleteEncryptedDmMedia(

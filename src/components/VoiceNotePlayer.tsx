@@ -20,6 +20,8 @@ const BAR_COUNT = 28;
 const SPEED_OPTIONS = [1, 1.2, 1.5, 1.7, 2] as const;
 const RING_RADIUS = 17;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+// Ensures playing one voice note automatically pauses any other playing note.
+let activeVoiceAudio: HTMLAudioElement | null = null;
 
 function formatSecs(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return "0:00";
@@ -48,14 +50,12 @@ function buildDeterministicBars(seed: string): number[] {
 export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNotePlayerProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const waveRef = useRef<HTMLDivElement | null>(null);
-  const speedWrapRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
 
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [speed, setSpeed] = useState<number>(1);
-  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
 
   const bars = useMemo(() => buildDeterministicBars(name), [name]);
   const isVoiceNote = /^voice[-_ ]?(message|note)/i.test(name);
@@ -63,20 +63,49 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    let probingInfinity = false;
+    let disposed = false;
     const onTime = () => {
+      if (probingInfinity) {
+        probingInfinity = false;
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          setDuration(audio.duration);
+        }
+        audio.currentTime = 0;
+        setCurrentTime(0);
+        return;
+      }
       if (!draggingRef.current) setCurrentTime(audio.currentTime || 0);
     };
     const onMeta = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setDuration(audio.duration);
+      } else if (audio.duration === Infinity && !probingInfinity && !disposed && audio.paused) {
+        // Chromium/WebView2 MediaRecorder WebM blobs report Infinity until a seek resolves length.
+        probingInfinity = true;
+        try {
+          audio.currentTime = 1e101;
+        } catch {
+          probingInfinity = false;
+        }
       }
     };
     const onEnd = () => {
+      if (probingInfinity) return;
       setPlaying(false);
       setCurrentTime(0);
     };
-    const onPause = () => setPlaying(false);
-    const onPlay = () => setPlaying(true);
+    const onPause = () => {
+      setPlaying(false);
+      if (activeVoiceAudio === audio) activeVoiceAudio = null;
+    };
+    const onPlay = () => {
+      if (activeVoiceAudio && activeVoiceAudio !== audio) {
+        activeVoiceAudio.pause();
+      }
+      activeVoiceAudio = audio;
+      setPlaying(true);
+    };
 
     audio.addEventListener("timeupdate", onTime);
     audio.addEventListener("loadedmetadata", onMeta);
@@ -85,6 +114,8 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     audio.addEventListener("pause", onPause);
     audio.addEventListener("play", onPlay);
     return () => {
+      disposed = true;
+      if (activeVoiceAudio === audio) activeVoiceAudio = null;
       audio.removeEventListener("timeupdate", onTime);
       audio.removeEventListener("loadedmetadata", onMeta);
       audio.removeEventListener("durationchange", onMeta);
@@ -99,23 +130,12 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     if (audio) audio.playbackRate = speed;
   }, [speed]);
 
-  useEffect(() => {
-    if (!speedMenuOpen) return;
-    const handleOutside = (e: globalThis.MouseEvent) => {
-      if (speedWrapRef.current && !speedWrapRef.current.contains(e.target as Node)) {
-        setSpeedMenuOpen(false);
-      }
-    };
-    const handleEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setSpeedMenuOpen(false);
-    };
-    window.addEventListener("mousedown", handleOutside);
-    window.addEventListener("keydown", handleEsc);
-    return () => {
-      window.removeEventListener("mousedown", handleOutside);
-      window.removeEventListener("keydown", handleEsc);
-    };
-  }, [speedMenuOpen]);
+  const cycleSpeed = () => {
+    setSpeed((prev) => {
+      const idx = SPEED_OPTIONS.indexOf(prev as (typeof SPEED_OPTIONS)[number]);
+      return SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
+    });
+  };
 
   const togglePlay = () => {
     const audio = audioRef.current;
@@ -244,36 +264,15 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
           </span>
           <div className="nx-voice-controls-right">
             <span className="nx-voice-time">{displayTime}</span>
-            <div className="nx-voice-speed-wrap" ref={speedWrapRef}>
-              <button
-                type="button"
-                className="nx-voice-speed-pill"
-                aria-label={`Playback speed ${speed}x`}
-                aria-expanded={speedMenuOpen}
-                aria-haspopup="menu"
-                onClick={() => setSpeedMenuOpen((v) => !v)}
-              >
-                {speed}x
-              </button>
-              {speedMenuOpen && (
-                <div className="nx-voice-speed-menu" role="menu" aria-label="Playback speed">
-                  {SPEED_OPTIONS.map((opt) => (
-                    <button
-                      key={opt}
-                      type="button"
-                      role="menuitem"
-                      className={`nx-voice-speed-opt ${speed === opt ? "is-active" : ""}`}
-                      onClick={() => {
-                        setSpeed(opt);
-                        setSpeedMenuOpen(false);
-                      }}
-                    >
-                      {opt}x
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <button
+              type="button"
+              className="nx-voice-speed-pill"
+              aria-label={`Playback speed ${speed}x, click to change`}
+              title="Click to cycle playback speed"
+              onClick={cycleSpeed}
+            >
+              {speed}x
+            </button>
           </div>
         </div>
 

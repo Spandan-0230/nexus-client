@@ -100,7 +100,8 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
 
         recorder.onstop = () => {
           const action = actionRef.current;
-          const recordedType = chosen.mimeType || recorder.mimeType || "audio/webm";
+          const rawType = chosen.mimeType || recorder.mimeType || "audio/webm";
+          const recordedType = rawType.startsWith("video/") ? rawType.replace(/^video\//, "audio/") : rawType;
           const blob = new Blob(chunksRef.current, { type: recordedType });
           chunksRef.current = [];
           cleanupMedia();

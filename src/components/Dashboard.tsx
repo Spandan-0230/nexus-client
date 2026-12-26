@@ -58,6 +58,7 @@ import type { NexusUserProfile } from "../services/authBridge";
 import {
   createOrRotateRecoveryKey,
   deleteEncryptedSelfMessage,
+  describeAttachmentListPreview,
   editSelfMessage,
   ensureVaultIdentityKeyPair,
   getMessageCreatedMs,
@@ -1518,7 +1519,7 @@ export function Dashboard({
                         : null;
                     const selfPreview = lastSelf
                       ? lastSelf.text?.trim() ||
-                        lastSelf.attachments?.[0]?.name ||
+                        describeAttachmentListPreview(lastSelf.attachments) ||
                         "Attachment"
                       : "Saved space";
                     const selfTimeMs = lastSelf ? getMessageCreatedMs(lastSelf) : null;
