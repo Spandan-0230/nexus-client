@@ -371,6 +371,91 @@ export function Dashboard({
   const [groupPreviewOverrides, setGroupPreviewOverrides] = useState<
     Record<string, GroupPreviewOverride>
   >({});
+  const leftWidthKey = `nexus_left_sidebar_w_v1:${profile.uid}`;
+  const rightWidthKey = `nexus_right_sidebar_w_v1:${profile.uid}`;
+  const isDesktopLayout = !isAndroidClient();
+  const [leftSidebarW, setLeftSidebarW] = useState<number | null>(() => {
+    try {
+      const n = Number(localStorage.getItem(`nexus_left_sidebar_w_v1:${profile.uid}`));
+      return Number.isFinite(n) && n >= 188 && n <= 420 ? n : null;
+    } catch {
+      return null;
+    }
+  });
+  const [rightSidebarW, setRightSidebarW] = useState<number | null>(() => {
+    try {
+      const n = Number(localStorage.getItem(`nexus_right_sidebar_w_v1:${profile.uid}`));
+      return Number.isFinite(n) && n >= 220 && n <= 460 ? n : null;
+    } catch {
+      return null;
+    }
+  });
+  const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  const bentoRef = useRef<HTMLDivElement | null>(null);
+  const startSidebarResize = (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDesktopLayout || e.button !== 0 || window.innerWidth <= 1120) return;
+    e.preventDefault();
+    const gridEl = bentoRef.current;
+    if (!gridEl) return;
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    const startLeft = leftSidebarW ?? Math.round(gridEl.querySelector<HTMLElement>(".dash-sidebar")?.getBoundingClientRect().width || 256);
+    const startRight = rightSidebarW ?? Math.round(gridEl.querySelector<HTMLElement>(".dash-context-drawer")?.getBoundingClientRect().width || 296);
+    const gridWidth = gridEl.getBoundingClientRect().width;
+    const railW = Math.round(gridEl.querySelector<HTMLElement>(".dash-rail")?.getBoundingClientRect().width || 60);
+    setResizingSide(side);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+
+    let latest = side === "left" ? startLeft : startRight;
+    const onMove = (ev: PointerEvent) => {
+      if (side === "left") {
+        const rightUsed = rightPanelOpen ? startRight : 0;
+        const maxLeft = Math.max(188, Math.min(420, Math.floor(gridWidth - railW - rightUsed - 320)));
+        latest = Math.max(188, Math.min(maxLeft, Math.round(startLeft + (ev.clientX - startX))));
+        gridEl.style.setProperty("--nx-left-w", `${latest}px`);
+      } else {
+        const maxRight = Math.max(220, Math.min(460, Math.floor(gridWidth - railW - startLeft - 320)));
+        latest = Math.max(220, Math.min(maxRight, Math.round(startRight - (ev.clientX - startX))));
+        gridEl.style.setProperty("--nx-right-w", `${latest}px`);
+      }
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      setResizingSide(null);
+      try {
+        handle.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      if (side === "left") {
+        setLeftSidebarW(latest);
+        try { localStorage.setItem(leftWidthKey, String(latest)); } catch { /* ignore */ }
+      } else {
+        setRightSidebarW(latest);
+        try { localStorage.setItem(rightWidthKey, String(latest)); } catch { /* ignore */ }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+  const resetSidebarWidth = (side: "left" | "right") => {
+    if (side === "left") {
+      setLeftSidebarW(null);
+      bentoRef.current?.style.removeProperty("--nx-left-w");
+      try { localStorage.removeItem(leftWidthKey); } catch { /* ignore */ }
+    } else {
+      setRightSidebarW(null);
+      bentoRef.current?.style.removeProperty("--nx-right-w");
+      try { localStorage.removeItem(rightWidthKey); } catch { /* ignore */ }
+    }
+  };
   const [, setPresenceClockTick] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => setPresenceClockTick((n) => n + 1), 30_000);
@@ -1738,7 +1823,16 @@ export function Dashboard({
       </header>
 
       {/* Modern Modular Bento Workspace */}
-      <div className={`dash-bento-grid ${mobileSidebarOpen ? "is-mobile-nav-open" : ""}`}>
+      <div
+        ref={bentoRef}
+        className={`dash-bento-grid ${mobileSidebarOpen ? "is-mobile-nav-open" : ""} ${resizingSide ? "is-resizing" : ""}`}
+        style={
+          {
+            ...(leftSidebarW !== null ? { ["--nx-left-w"]: `${leftSidebarW}px` } : {}),
+            ...(rightSidebarW !== null ? { ["--nx-right-w"]: `${rightSidebarW}px` } : {}),
+          } as React.CSSProperties
+        }
+      >
         <div className="dash-nav-drawer">
           {/* 1. Floating Server Rail */}
           <nav aria-label="Workspaces" className="dash-rail">
@@ -2637,6 +2731,17 @@ export function Dashboard({
                 </div>
               </div>
             </div>
+          {isDesktopLayout && (
+            <div
+              className={`nx-resize-handle is-left ${resizingSide === "left" ? "is-dragging" : ""}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize conversations sidebar"
+              title="Drag to resize · Double-click to reset"
+              onPointerDown={(e) => startSidebarResize("left", e)}
+              onDoubleClick={() => resetSidebarWidth("left")}
+            />
+          )}
           </aside>
         </div>
 
@@ -3138,6 +3243,17 @@ export function Dashboard({
             aria-hidden={activeView !== "friends" && !rightPanelOpen}
           >
             <div className="dash-context-drawer-inner">
+              {isDesktopLayout && (
+                <div
+                  className={`nx-resize-handle is-right ${resizingSide === "right" ? "is-dragging" : ""}`}
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize details sidebar"
+                  title="Drag to resize · Double-click to reset"
+                  onPointerDown={(e) => startSidebarResize("right", e)}
+                  onDoubleClick={() => resetSidebarWidth("right")}
+                />
+              )}
               {activeView === "friends" ? (
                 <aside aria-label="Quick connect" className="dash-context-panel dash-qc-panel">
                   <div className="dash-context-header">

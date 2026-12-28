@@ -1221,7 +1221,7 @@ input {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 60px 256px minmax(0, 1fr);
+  grid-template-columns: 60px var(--nx-left-w, 256px) minmax(0, 1fr);
   gap: 0;
   border-radius: 16px;
   background: var(--mono-surface);
@@ -1255,7 +1255,7 @@ input {
 }
 
 .dash-context-drawer.is-open {
-  width: 296px;
+  width: var(--nx-right-w, 296px);
   margin-left: 0;
   opacity: 1;
   pointer-events: auto;
@@ -1263,12 +1263,55 @@ input {
 }
 
 .dash-context-drawer-inner {
-  width: 296px;
-  min-width: 296px;
+  position: relative;
+  width: var(--nx-right-w, 296px);
+  min-width: var(--nx-right-w, 296px);
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.dash-bento-grid.is-resizing .dash-context-drawer,
+.dash-bento-grid.is-resizing .dash-context-drawer-inner,
+.dash-bento-grid.is-resizing .dash-sidebar {
+  transition: none !important;
+}
+
+.nx-resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 45;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+.nx-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 120ms ease-out;
+}
+
+.nx-resize-handle.is-left {
+  right: -3px;
+}
+
+.nx-resize-handle.is-right {
+  left: -3px;
+}
+
+.nx-resize-handle:hover::after,
+.nx-resize-handle.is-dragging::after {
+  background: rgba(255, 255, 255, 0.42);
 }
 
 /* 1. Server Rail (Tonal Step, No Box Border) */
@@ -1384,6 +1427,7 @@ input {
 
 /* 2. Direct Messages Sidebar (Soft Tonal Surface) */
 .dash-sidebar {
+  position: relative;
   min-width: 0;
   min-height: 0;
   padding: 12px;
@@ -7378,16 +7422,16 @@ input {
 /* Responsive Bento Breakpoints (tuned for 1140px default & 920px minWidth) */
 @media (max-width: 1260px) {
   .dash-bento-grid {
-    grid-template-columns: 56px 234px minmax(0, 1fr);
+    grid-template-columns: 56px var(--nx-left-w, 234px) minmax(0, 1fr);
   }
 
   .dash-context-drawer.is-open {
-    width: 248px;
+    width: var(--nx-right-w, 248px);
   }
 
   .dash-context-drawer-inner {
-    width: 248px;
-    min-width: 248px;
+    width: var(--nx-right-w, 248px);
+    min-width: var(--nx-right-w, 248px);
   }
 
   .dash-main-header {
@@ -7402,6 +7446,10 @@ input {
 @media (max-width: 1120px) {
   .dash-bento-grid {
     grid-template-columns: 54px 228px minmax(0, 1fr);
+  }
+
+  .nx-resize-handle {
+    display: none;
   }
 
   .dash-context-drawer.is-friends-context {
