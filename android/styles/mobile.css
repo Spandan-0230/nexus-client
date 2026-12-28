@@ -1150,6 +1150,10 @@
     flex-shrink: 0;
   }
 
+  .dash-dm-gutter-status {
+    width: 26px;
+  }
+
   .dash-dm-gutter-time {
     display: none;
   }
@@ -1799,7 +1803,7 @@
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
     border-radius: 14px;
-    background: linear-gradient(180deg, #16161b 0%, #09090b 65%, #040406 100%);
+    background: #000000;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-top-color: rgba(255, 255, 255, 0.18);
     box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.88);
@@ -1810,8 +1814,8 @@
     margin: 6px 2px;
     padding: 10px 12px;
     border-radius: 11px;
-    background: #070709;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: #000000;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     gap: 10px;
   }
 
@@ -2433,5 +2437,19 @@
   .nx-link-preview-img {
     width: 58px;
     height: 58px;
+  }
+
+  .nx-receipt-style-card {
+    min-height: 44px;
+  }
+
+  .nx-grp-add-toggle,
+  .nx-grp-add-item,
+  .nx-grp-member-row {
+    min-height: 40px;
+  }
+
+  .nx-grp-side-confirm-btns {
+    flex-wrap: wrap;
   }
 }

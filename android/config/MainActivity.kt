@@ -368,6 +368,9 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     isActivityForeground = false
+    if (attachedWebView != null) {
+      evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-pause'));")
+    }
     super.onPause()
   }
 

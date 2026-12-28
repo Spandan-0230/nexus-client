@@ -1088,6 +1088,8 @@ export function startPresenceHeartbeat(uid: string): () => void {
   window.addEventListener("focus", handleFocus);
   window.addEventListener("pagehide", handleOffline);
   window.addEventListener("beforeunload", handleOffline);
+  window.addEventListener("nexus-app-pause", handleOffline);
+  window.addEventListener("nexus-app-resume", handleFocus);
 
   return () => {
     stopped = true;
@@ -1103,6 +1105,8 @@ export function startPresenceHeartbeat(uid: string): () => void {
     window.removeEventListener("focus", handleFocus);
     window.removeEventListener("pagehide", handleOffline);
     window.removeEventListener("beforeunload", handleOffline);
+    window.removeEventListener("nexus-app-pause", handleOffline);
+    window.removeEventListener("nexus-app-resume", handleFocus);
     // Avoid spurious true -> false -> true spam from StrictMode or rapid remounts.
     if (Date.now() - mountedAt < PRESENCE_MIN_MOUNT_MS) {
       return;
