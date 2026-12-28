@@ -280,24 +280,27 @@ export function GroupDmInfoPanel({
 
   return (
     <aside aria-label="Group info" className="dash-context-panel dash-ci-panel">
-      <div className="dash-context-header">
-        <h2 className="dash-headline-md">Group Info</h2>
-        <button
-          type="button"
-          className="dash-ci-close-btn"
-          aria-label="Close group info"
-          onClick={onClosePanel}
-        >
-          <X size={15} strokeWidth={2} />
-        </button>
-      </div>
+      <div className="dash-ci-top">
+        <div className="dash-ci-header">
+          <div className="dash-ci-header-title">
+            <Users size={15} strokeWidth={1.9} className="dash-muted-icon" aria-hidden="true" />
+            <h2 className="dash-headline-md">Group Info</h2>
+          </div>
+          <button
+            type="button"
+            className="dash-ci-close-btn"
+            aria-label="Close group info"
+            onClick={onClosePanel}
+          >
+            <X size={15} strokeWidth={2} />
+          </button>
+        </div>
 
-      <div className="dash-ci-scroll">
-        <section className="dash-ci-section dash-ci-identity">
-          <div className="dash-info-identity-row">
-            <div className="dash-info-identity-main">
-              <span className="dash-avatar dash-avatar--md dash-avatar--on-black nx-grp-info-avatar" aria-hidden="true">
-                <Users size={18} strokeWidth={1.9} />
+        <section className="dash-ci-section">
+          <div className="dash-ci-identity-row">
+            <div className="dash-ci-identity-left">
+              <span className="dash-ci-avatar nx-grp-info-avatar" aria-hidden="true">
+                <Users size={20} strokeWidth={1.85} />
               </span>
               <div className="dash-info-identity-copy">
                 <span className="dash-ci-kicker">GROUP CHAT</span>
@@ -561,8 +564,8 @@ export function GroupDmInfoPanel({
           )}
         </section>
 
-        <section className="dash-ci-section">
-          <div className="dash-ci-tabs" role="tablist" aria-label="Group details">
+        <section className="dash-ci-section dash-ci-tabs-sec">
+          <div className="dash-ci-tabs is-3col" role="tablist" aria-label="Group details">
             <button
               type="button"
               role="tab"
@@ -570,7 +573,7 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "members" ? "is-active" : ""}`}
               onClick={() => setTab("members")}
             >
-              Members ({group.memberUids.length})
+              Members {group.memberUids.length}
             </button>
             <button
               type="button"
@@ -579,7 +582,7 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "pinned" ? "is-active" : ""}`}
               onClick={() => setTab("pinned")}
             >
-              Pinned ({pinnedMessages.length})
+              Pinned {pinnedMessages.length}
             </button>
             <button
               type="button"
@@ -588,7 +591,7 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "notes" ? "is-active" : ""}`}
               onClick={() => setTab("notes")}
             >
-              Notes ({notedMessages.length})
+              Notes {notedMessages.length}
             </button>
           </div>
 

@@ -262,6 +262,7 @@ export function GroupDmView({
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const reactPopRef = useRef<HTMLDivElement | null>(null);
   const muteWrapRef = useRef<HTMLDivElement | null>(null);
+  const receiptPopWrapRef = useRef<HTMLSpanElement | null>(null);
   const dragDepthRef = useRef(0);
   const pendingFilesRef = useRef<PendingFile[]>([]);
   pendingFilesRef.current = pendingFiles;
@@ -384,6 +385,16 @@ export function GroupDmView({
     window.addEventListener("mousedown", onDown);
     return () => window.removeEventListener("mousedown", onDown);
   }, [muteOpen]);
+
+  useEffect(() => {
+    if (!openReceiptId) return;
+    const onDown = (e: globalThis.MouseEvent) => {
+      if (receiptPopWrapRef.current && receiptPopWrapRef.current.contains(e.target as Node)) return;
+      setOpenReceiptId(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [openReceiptId]);
 
   useEffect(() => {
     setError(null);
@@ -1134,7 +1145,8 @@ export function GroupDmView({
 
     return (
       <span
-        className={`nx-grp-receipt-wrap ${groupedBadge ? "nx-grp-status-grouped" : ""} ${openReceiptId === msg.id ? "is-open" : ""}`}
+        ref={openReceiptId === msg.id ? receiptPopWrapRef : undefined}
+        className={`nx-grp-receipt-wrap nx-grp-status-grouped ${openReceiptId === msg.id ? "is-open" : ""}`}
         role="button"
         tabIndex={0}
         aria-expanded={openReceiptId === msg.id}
@@ -1153,9 +1165,8 @@ export function GroupDmView({
             setOpenReceiptId(null);
           }
         }}
-        onBlur={() => setOpenReceiptId((cur) => (cur === msg.id ? null : cur))}
       >
-        {groupedBadge && <span className="dash-row-time">{msg.timestamp}</span>}
+        <span className="dash-row-time">{msg.timestamp}</span>
         <span
           className={`dash-msg-status ${isRead ? "is-read" : isDelivered ? "is-delivered" : "is-sent"}`}
         >
@@ -2125,17 +2136,6 @@ export function GroupDmView({
                             <div className="dash-dm-meta-line">
                               <span className="dash-dm-author">{memberName(msg.authorUid)}</span>
                               <span className="dash-dm-time">{msg.timestamp}</span>
-                              {isMine && status === "sending" && (
-                                <span className="dash-msg-status dash-msg-status--sending" title="Sending..." aria-label="Sending">
-                                  <Clock size={10.5} strokeWidth={2.1} />
-                                </span>
-                              )}
-                              {isMine && status === "error" && (
-                                <span className="dash-msg-status dash-msg-status--error" title="Failed to send" aria-label="Failed to send">
-                                  <AlertCircle size={11} strokeWidth={2.2} />
-                                </span>
-                              )}
-                              {isMine && synced && renderGroupReceipt(msg, isRead, isDelivered, false)}
                               {msg.editedAt && <span className="dash-dm-edited-meta">(edited)</span>}
                               {msg.pinned && (
                                 <span className="dash-dm-pinned-tag">
@@ -2198,9 +2198,8 @@ export function GroupDmView({
                                     <span className="dash-dm-edited">(edited)</span>
                                   )}
                                 </div>
-                                {isGrouped && isMine && synced &&
-                                  renderGroupReceipt(msg, isRead, isDelivered, true)}
-                                {isGrouped && isMine && status === "sending" && (
+                                {isMine && synced && renderGroupReceipt(msg, isRead, isDelivered, isGrouped)}
+                                {isMine && status === "sending" && (
                                   <span
                                     className="dash-msg-status dash-msg-status--sending nx-grp-status-grouped"
                                     title="Sending..."
@@ -2209,7 +2208,7 @@ export function GroupDmView({
                                     <Clock size={10.5} strokeWidth={2.1} />
                                   </span>
                                 )}
-                                {isGrouped && isMine && status === "error" && (
+                                {isMine && status === "error" && (
                                   <span
                                     className="dash-msg-status dash-msg-status--error nx-grp-status-grouped"
                                     title="Failed to send"
