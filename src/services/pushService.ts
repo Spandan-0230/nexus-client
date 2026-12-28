@@ -49,11 +49,17 @@ function getStableDeviceId(): string {
 
 let activePushUid: string | null = null;
 let lastRegisteredToken: string | null = null;
+let pendingRegistration: { uid: string; token: string } | null = null;
 
 async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
   const clean = token.trim();
   if (!uid || clean.length < 20 || clean.length > 4096) return;
-  if (lastRegisteredToken === `${uid}:${clean}`) return;
+  if (lastRegisteredToken === `${uid}:${clean}`) {
+    if (pendingRegistration?.uid === uid && pendingRegistration.token === clean) {
+      pendingRegistration = null;
+    }
+    return;
+  }
 
   const deviceId = getStableDeviceId();
   try {
@@ -63,8 +69,16 @@ async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
       updatedAt: serverTimestamp(),
     });
     lastRegisteredToken = `${uid}:${clean}`;
+    if (pendingRegistration?.uid === uid && pendingRegistration.token === clean) {
+      pendingRegistration = null;
+    }
   } catch (err) {
-    console.warn("[NexusPush] Failed to register FCM device token:", err);
+    if (activePushUid === uid) {
+      pendingRegistration = { uid, token: clean };
+    }
+    if (import.meta.env.DEV) {
+      console.warn("[NexusPush] Failed to register FCM device token:", err);
+    }
   }
 }
 
@@ -103,11 +117,29 @@ export function startPushTokenRegistration(uid: string): () => void {
       void saveTokenToFirestore(uid, token);
     }
   };
+  const onOnline = () => {
+    if (activePushUid !== uid) return;
+    if (pendingRegistration && pendingRegistration.uid === uid) {
+      void saveTokenToFirestore(uid, pendingRegistration.token);
+      return;
+    }
+    try {
+      const cached = bridge.getFcmToken?.();
+      if (cached && lastRegisteredToken !== `${uid}:${cached.trim()}`) {
+        void saveTokenToFirestore(uid, cached);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
 
   window.addEventListener("nexus-fcm-token", onToken);
+  window.addEventListener("online", onOnline);
   return () => {
     window.removeEventListener("nexus-fcm-token", onToken);
+    window.removeEventListener("online", onOnline);
     if (activePushUid === uid) activePushUid = null;
+    if (pendingRegistration?.uid === uid) pendingRegistration = null;
   };
 }
 
@@ -116,6 +148,7 @@ registerLogoutHook(async (uid) => {
   const hadRegisteredToken = Boolean(lastRegisteredToken);
   activePushUid = null;
   lastRegisteredToken = null;
+  pendingRegistration = null;
   const bridge = getAndroidFcmBridge();
   try {
     bridge?.clearFcmToken?.();
@@ -171,6 +204,39 @@ export function triggerRemotePush(payload: RemotePushPayload): void {
       });
     } catch {
       // Non-fatal: recipient still receives real-time Firestore sync + catch-up
+    }
+  })();
+}
+
+/**
+ * Fire-and-forget group DM push dispatch (metadata-only; zero plaintext or group keys).
+ */
+export function triggerRemoteGroupPush(payload: {
+  groupId: string;
+  messageId: string;
+  sentAtMs?: number;
+}): void {
+  if (!AUTH_API_URL || !payload.groupId) return;
+  const user = auth.currentUser;
+  if (!user) return;
+
+  void (async () => {
+    try {
+      const idToken = await user.getIdToken();
+      await fetch(`${AUTH_API_URL}/api/push/notify-group`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          groupId: payload.groupId,
+          messageId: payload.messageId,
+          sentAtMs: payload.sentAtMs ?? Date.now(),
+        }),
+      });
+    } catch {
+      // Non-fatal: members still receive real-time Firestore sync when open
     }
   })();
 }

@@ -94,6 +94,8 @@ export function MessageGestureItem({
 
   const expiredTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const suppressContextTimerRef = useRef<number | null>(null);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const suppressContextRef = useRef(false);
   const suppressClickRef = useRef(false);
   const dragStateRef = useRef<{
@@ -166,6 +168,12 @@ export function MessageGestureItem({
     return () => {
       clearLongPress();
       if (expiredTimerRef.current !== null) window.clearTimeout(expiredTimerRef.current);
+      if (suppressContextTimerRef.current !== null) {
+        window.clearTimeout(suppressContextTimerRef.current);
+      }
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
     };
   }, []);
 
@@ -222,7 +230,11 @@ export function MessageGestureItem({
         dragStateRef.current.active = false;
         suppressContextRef.current = true;
         suppressClickRef.current = true;
-        window.setTimeout(() => {
+        if (suppressContextTimerRef.current !== null) {
+          window.clearTimeout(suppressContextTimerRef.current);
+        }
+        suppressContextTimerRef.current = window.setTimeout(() => {
+          suppressContextTimerRef.current = null;
           suppressContextRef.current = false;
         }, 450);
 
@@ -348,7 +360,11 @@ export function MessageGestureItem({
     resetGesture(e.currentTarget, e.pointerId);
 
     if (engaged !== "none" || state.longPressFired) {
-      window.setTimeout(() => {
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickTimerRef.current = null;
         suppressClickRef.current = false;
       }, 120);
     }
@@ -366,6 +382,13 @@ export function MessageGestureItem({
   };
 
   const handlePointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    resetGesture(e.currentTarget, e.pointerId);
+    suppressClickRef.current = false;
+  };
+
+  const handleLostPointerCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const state = dragStateRef.current;
+    if (!state.active || (state.pointerId !== null && state.pointerId !== e.pointerId)) return;
     resetGesture(e.currentTarget, e.pointerId);
     suppressClickRef.current = false;
   };
@@ -411,12 +434,14 @@ export function MessageGestureItem({
     <div
       ref={rootRef}
       id={id}
+      role="article"
       aria-label={ariaLabel}
       className={`msg-gesture-wrap ${isDragging ? "is-gesturing" : ""} ${className}`}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handleLostPointerCapture}
       onDoubleClick={handleDoubleClick}
       onContextMenu={handleContextMenu}
       onClickCapture={handleClickCapture}

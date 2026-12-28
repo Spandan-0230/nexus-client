@@ -1,4 +1,8 @@
 #[cfg(target_os = "windows")]
+use std::fs::OpenOptions;
+#[cfg(target_os = "windows")]
+use std::io::Write;
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
@@ -41,6 +45,12 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "msix"
             | "pif"
             | "scf"
+            | "chm"
+            | "url"
+            | "application"
+            | "msc"
+            | "gadget"
+            | "diagcab"
     )
 }
 
@@ -61,7 +71,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
             b'/' => 63,
             b'=' => break,
             b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err("Invalid base64 data.".to_string()),
+            _ => return Err("File data could not be decoded.".to_string()),
         };
         buf = (buf << 6) | u32::from(val);
         bits += 6;
@@ -71,6 +81,41 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -87,10 +132,15 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
-    if trimmed.is_empty() {
+    let base = if trimmed.is_empty() {
         "nexus_download".to_string()
     } else {
         trimmed.chars().take(120).collect()
+    };
+    if is_windows_reserved_name(&base) {
+        format!("_{base}").chars().take(120).collect()
+    } else {
+        base
     }
 }
 
@@ -106,12 +156,12 @@ fn from_wide_buf(buf: &[u16]) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn unique_target_path(folder: &Path, raw_name: &str) -> PathBuf {
+fn create_unique_file_and_write(
+    folder: &Path,
+    raw_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
     let safe = sanitize_filename(raw_name);
-    let candidate = folder.join(&safe);
-    if !candidate.exists() {
-        return candidate;
-    }
     let stem = Path::new(&safe)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -121,19 +171,43 @@ fn unique_target_path(folder: &Path, raw_name: &str) -> PathBuf {
         .and_then(|s| s.to_str())
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
+
+    let try_create = |candidate: PathBuf| -> Result<Option<PathBuf>, String> {
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    eprintln!("[NexusDownloads] write failed: {e}");
+                    return Err(
+                        "Could not save file. Check permissions and free space.".to_string(),
+                    );
+                }
+                Ok(Some(candidate))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => {
+                eprintln!("[NexusDownloads] create_new failed: {e}");
+                Err("Could not save file. Check permissions and free space.".to_string())
+            }
+        }
+    };
+
+    if let Some(path) = try_create(folder.join(&safe))? {
+        return Ok(path);
+    }
     for n in 1..1000 {
-        let next = folder.join(format!("{stem} ({n}){ext}"));
-        if !next.exists() {
-            return next;
+        if let Some(path) = try_create(folder.join(format!("{stem} ({n}){ext}")))? {
+            return Ok(path);
         }
     }
-    folder.join(format!(
-        "{stem}-{}{ext}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    ))
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fallback = folder.join(format!("{stem}-{ts}{ext}"));
+    try_create(fallback)?
+        .ok_or_else(|| "Could not choose a unique file name.".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -308,9 +382,15 @@ pub fn save_bytes_to_path(path: &str, data_base64: &str) -> Result<String, Strin
         return Err("File size is outside allowed download limits.".to_string());
     }
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            eprintln!("[NexusDownloads] create_dir_all failed: {e}");
+            "Could not create destination folder.".to_string()
+        })?;
     }
-    std::fs::write(&dest, &bytes).map_err(|e| format!("Could not save file: {e}"))?;
+    std::fs::write(&dest, &bytes).map_err(|e| {
+        eprintln!("[NexusDownloads] write failed: {e}");
+        "Could not save file. Check permissions and free space.".to_string()
+    })?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -327,13 +407,15 @@ pub fn save_bytes_in_folder(
     if !dir.is_absolute() {
         return Err("Folder path must be absolute.".to_string());
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not access folder: {e}"))?;
-    let dest = unique_target_path(&dir, file_name);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        eprintln!("[NexusDownloads] folder access failed: {e}");
+        "Could not access selected folder.".to_string()
+    })?;
     let bytes = decode_base64(data_base64)?;
     if bytes.is_empty() || bytes.len() > MAX_SAVE_BYTES {
         return Err("File size is outside allowed download limits.".to_string());
     }
-    std::fs::write(&dest, &bytes).map_err(|e| format!("Could not save file: {e}"))?;
+    let dest = create_unique_file_and_write(&dir, file_name, &bytes)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -375,7 +457,10 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
         Command::new("explorer.exe")
             .arg(format!("/select,{}", dest.to_string_lossy()))
             .spawn()
-            .map_err(|e| format!("Could not open folder: {e}"))?;
+            .map_err(|e| {
+                eprintln!("[NexusDownloads] reveal failed: {e}");
+                "Could not open folder.".to_string()
+            })?;
         return Ok(());
     }
     if let Some(parent) = dest.parent() {
@@ -383,9 +468,63 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
             Command::new("explorer.exe")
                 .arg(parent)
                 .spawn()
-                .map_err(|e| format!("Could not open folder: {e}"))?;
+                .map_err(|e| {
+                    eprintln!("[NexusDownloads] reveal parent failed: {e}");
+                    "Could not open folder.".to_string()
+                })?;
             return Ok(());
         }
     }
     Err("Folder no longer exists.".to_string())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_separators_and_dots() {
+        assert_eq!(sanitize_filename("..my/bad:file*.png"), "my_bad_file_.png");
+        assert_eq!(sanitize_filename("   "), "nexus_download");
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("con.png"), "_con.png");
+        assert_eq!(sanitize_filename("LPT1.tar.gz"), "_LPT1.tar.gz");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+    }
+
+    #[test]
+    fn blocks_dangerous_extensions() {
+        assert!(is_blocked_open_extension(Path::new("invoice.pdf.exe")));
+        assert!(is_blocked_open_extension(Path::new("run.BAT")));
+        assert!(is_blocked_open_extension(Path::new("script.ps1")));
+        assert!(is_blocked_open_extension(Path::new("help.chm")));
+        assert!(is_blocked_open_extension(Path::new("link.url")));
+        assert!(is_blocked_open_extension(Path::new("app.application")));
+        assert!(is_blocked_open_extension(Path::new("snap.msc")));
+        assert!(is_blocked_open_extension(Path::new("widget.gadget")));
+        assert!(is_blocked_open_extension(Path::new("fix.diagcab")));
+        assert!(!is_blocked_open_extension(Path::new("photo.png")));
+        assert!(!is_blocked_open_extension(Path::new("notes.pdf")));
+    }
+
+    #[test]
+    fn create_unique_file_avoids_overwrite() {
+        let dir = std::env::temp_dir().join(format!("nexus_dl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = create_unique_file_and_write(&dir, "note.txt", b"first").unwrap();
+        let p2 = create_unique_file_and_write(&dir, "note.txt", b"second").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_base64_valid_and_caps() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert!(decode_base64("!!!").is_err());
+        let huge = "A".repeat(MAX_BASE64_LEN + 1);
+        assert!(decode_base64(&huge).is_err());
+    }
 }

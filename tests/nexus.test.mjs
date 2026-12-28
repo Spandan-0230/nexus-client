@@ -1,0 +1,522 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = path.resolve(import.meta.dirname, "..");
+
+describe("Repository hygiene & security guards", () => {
+  it("gitignores local QA docs and release binaries", () => {
+    const gi = fs.readFileSync(path.join(root, ".gitignore"), "utf8");
+    for (const pattern of [
+      "releases/",
+      "*.exe",
+      "*.apk",
+      "FEATURES_CHECKLIST.txt",
+      "NEXUS_FULL_SPEC_AND_TEST_GUIDE*.docx",
+    ]) {
+      assert.ok(gi.includes(pattern), `Missing .gitignore entry: ${pattern}`);
+    }
+  });
+
+  it("enables WebView CSP without unsafe-inline scripts", () => {
+    const conf = JSON.parse(fs.readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"));
+    const csp = String(conf?.app?.security?.csp || "");
+    assert.ok(csp.includes("default-src 'self'"), "CSP must define default-src 'self'");
+    assert.ok(csp.includes("script-src 'self';"), "CSP script-src must forbid unsafe-inline");
+    assert.ok(csp.includes("object-src 'none'"), "CSP must disable object-src");
+  });
+
+  it("disables Android auto-backup in AndroidManifest.xml", () => {
+    const xml = fs.readFileSync(path.join(root, "android/config/AndroidManifest.xml"), "utf8");
+    assert.ok(xml.includes('android:allowBackup="false"'), "allowBackup must be false");
+    assert.ok(xml.includes('android:fullBackupContent="false"'), "fullBackupContent must be false");
+  });
+
+  it("removes inline onload handler from index.html", () => {
+    const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+    assert.ok(!/onload\s*=/i.test(html), "index.html must not contain inline onload handlers");
+  });
+});
+
+describe("Firestore security rules invariants", () => {
+  const rules = fs.readFileSync(path.join(root, "firestore.rules"), "utf8");
+
+  it("restricts unblock strictly to declined and allows role swap only on declined->pending", () => {
+    assert.ok(
+      rules.includes("newStatus == 'declined'"),
+      "Unblock transition must only allow declined"
+    );
+    assert.ok(
+      rules.includes("isReopenToPending = prev.status == 'declined' && data.status == 'pending'"),
+      "Role swap must be gated by declined->pending reopen"
+    );
+    assert.ok(
+      rules.includes("(!roleChanged || isReopenToPending)"),
+      "initiatorUid/recipientUid must remain immutable outside reopen"
+    );
+  });
+
+  it("keeps group media, prefs, notes, and reactions rules defined", () => {
+    assert.ok(rules.includes("match /media/{mediaId}"), "Group/DM media rule missing");
+    assert.ok(rules.includes("match /users/{uid}/group_prefs/{groupId}"), "group_prefs rule missing");
+    assert.ok(rules.includes("match /users/{uid}/group_notes/{noteKey}"), "group_notes rule missing");
+    assert.ok(rules.includes("match /reactions/{reactUid}"), "reactions rule missing");
+  });
+
+  it("enforces allowNonFriendMessages on pending DM conversations", () => {
+    assert.ok(rules.includes("'allowNonFriendMessages'"), "public_profiles allowNonFriendMessages missing");
+    assert.ok(rules.includes("isPeerAllowingNonFriendMessages"), "pending message gate missing");
+  });
+});
+
+describe("Android duplicate notification prevention", () => {
+  it("uses stable IDs and records friend-request lifecycle events in Kotlin & JS", () => {
+    const kt = fs.readFileSync(path.join(root, "android/config/NexusMessagingService.kt"), "utf8");
+    const dm = fs.readFileSync(path.join(root, "src/services/dmService.ts"), "utf8");
+    assert.ok(kt.includes('"friend_request_received" -> "req-in:$cleanConv"'), "Kotlin req-in dedupe missing");
+    assert.ok(kt.includes('category == "message" || category == "group_message"'), "Kotlin group suppression missing");
+    assert.ok(dm.includes('k.startsWith("req-in:")'), "JS req-in merge missing");
+  });
+});
+
+describe("Server SSRF, anti-enumeration & group push guards", () => {
+  it("contains private IPv4/IPv6 blocking and redirect caps", () => {
+    const src = fs.readFileSync(path.join(root, "server/src/linkPreview.ts"), "utf8");
+    assert.ok(src.includes("isPrivateIpv4"), "Missing IPv4 SSRF guard");
+    assert.ok(src.includes("isPrivateIpv6"), "Missing IPv6 SSRF guard");
+    assert.ok(
+      src.includes("statusCode >= 300 && statusCode < 400") && /resolveSafeUrl\(nextUrl\b/.test(src),
+      "Must manually handle and re-validate redirects"
+    );
+    assert.ok(src.includes("MAX_HOPS = 3"), "Must cap redirect hops");
+    assert.ok(src.includes("MAX_BODY_BYTES"), "Must cap HTML body bytes");
+  });
+
+  it("registers single copy of link-preview, link-preview-image, email-change, and group-push routes", () => {
+    const idx = fs.readFileSync(path.join(root, "server/src/index.ts"), "utf8");
+    assert.equal(
+      (idx.match(/\/api\/link-preview(?![-\w])/g) || []).length,
+      1,
+      "Expected exactly one /api/link-preview route"
+    );
+    assert.equal(
+      (idx.match(/\/api\/link-preview-image(?![-\w])/g) || []).length,
+      1,
+      "Expected exactly one /api/link-preview-image route"
+    );
+    assert.equal(
+      (idx.match(/\/api\/auth\/email-change\/send-otp/g) || []).length,
+      1,
+      "Expected exactly one email-change send-otp route"
+    );
+    assert.equal(
+      (idx.match(/\/api\/auth\/email-change\/confirm/g) || []).length,
+      1,
+      "Expected exactly one email-change confirm route"
+    );
+    assert.equal(
+      (idx.match(/\/api\/push\/notify-group/g) || []).length,
+      1,
+      "Expected exactly one /api/push/notify-group route"
+    );
+    assert.ok(
+      idx.includes("If an account exists for that email, a password reset link has been sent."),
+      "Password reset response must be generic to prevent email enumeration"
+    );
+  });
+});
+
+describe("Server SSRF IPv6 & DNS pinning unit tests", () => {
+  const lpSrc = fs.readFileSync(path.join(root, "server/src/linkPreview.ts"), "utf8");
+  const lpDistPath = path.join(root, "server/dist/linkPreview.js");
+
+  it("blocks expanded IPv6 private/special prefixes and pins DNS + TLS SNI", () => {
+    for (const marker of [
+      "0x0064 && h1 === 0xff9b",
+      "0x0100 && h1 === 0 && h2 === 0 && h3 === 0",
+      "0x2001 && h1 === 0x0000",
+      "0x2001 && h1 === 0x0db8",
+      "0x2002",
+      "pinnedLookup",
+      "servername: target.hostname",
+      "MAX_IMAGE_BYTES = 2 * 1024 * 1024",
+      "IMAGE_TIMEOUT_MS = 8000",
+    ]) {
+      assert.ok(lpSrc.includes(marker), `Missing linkPreview hardening: ${marker}`);
+    }
+    assert.ok(!lpSrc.includes('"image/svg+xml"'), "SVG must be excluded from image proxy allowlist");
+  });
+
+  it("classifies IPv4/IPv6 SSRF addresses and unsafe URLs accurately via compiled linkPreview module", async () => {
+    assert.ok(fs.existsSync(lpDistPath), "Run npm --prefix server run build before running SSRF unit tests");
+    const mod = await import(pathToFileURL(lpDistPath).href);
+
+    const blockedIps = [
+      "127.0.0.1",
+      "10.0.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "192.168.1.1",
+      "100.64.0.1",
+      "0.0.0.0",
+      "224.0.0.1",
+      "::",
+      "::1",
+      "::127.0.0.1",
+      "::0102:0304",
+      "::ffff:127.0.0.1",
+      "::ffff:169.254.169.254",
+      "::ffff:10.0.0.5",
+      "::ffff:0:127.0.0.1",
+      "::ffff:0:93.184.216.34",
+      "64:ff9b::127.0.0.1",
+      "64:ff9b::169.254.169.254",
+      "64:ff9b:1::1",
+      "2002:7f00:0001::",
+      "2001:db8::1",
+      "2001::1",
+      "0100::1",
+      "fc00::1",
+      "fd12:3456:789a::1",
+      "fe80::1",
+      "fec0::1",
+      "feff::1",
+      "ff02::1",
+    ];
+    for (const ip of blockedIps) {
+      assert.equal(mod.isDisallowedIp(ip), true, `Expected IP to be blocked: ${ip}`);
+    }
+
+    const allowedIps = [
+      "93.184.216.34",
+      "1.1.1.1",
+      "2606:2800:220:1:248:1893:25c8:1946",
+      "::ffff:93.184.216.34",
+    ];
+    for (const ip of allowedIps) {
+      assert.equal(mod.isDisallowedIp(ip), false, `Expected public IP to be allowed: ${ip}`);
+    }
+
+    for (const badUrl of [
+      "http://localhost/secret",
+      "http://localhost./secret",
+      "http://evil.localhost/",
+      "http://a.b.localhost./",
+      "http://internal.local/x",
+      "http://metadata.internal/x",
+      "http://user:pass@93.184.216.34/",
+      "http://93.184.216.34:8080/",
+      "https://93.184.216.34:8443/",
+      "http://93.184.216.34:22/",
+      "https://93.184.216.34:80/",
+      "http://93.184.216.34:443/",
+      "file:///etc/passwd",
+      "http://[64:ff9b::127.0.0.1]/",
+      "http://[2001:db8::1]/",
+      "http://[2002:7f00:0001::]/",
+      "http://[0100::1]/",
+      "http://[::127.0.0.1]/",
+      "http://[::ffff:0:127.0.0.1]/",
+      "http://[fec0::1]/",
+    ]) {
+      await assert.rejects(
+        () => mod.resolveSafeUrl(badUrl),
+        (err) => err instanceof mod.LinkPreviewError,
+        `Expected unsafe URL to be rejected: ${badUrl}`
+      );
+    }
+
+    for (const goodUrl of [
+      "http://93.184.216.34/",
+      "http://93.184.216.34:80/page",
+      "https://93.184.216.34:443/page",
+    ]) {
+      const target = await mod.resolveSafeUrl(goodUrl);
+      assert.equal(target.pinnedAddress, "93.184.216.34");
+    }
+
+    // HTML entity decoding (hex + decimal + named + control strip)
+    assert.equal(mod.decodeHtmlEntities("Tom&#x27;s &amp; Jerry&#39;s &#x3C;tag&#x3E;"), "Tom's & Jerry's <tag>");
+    assert.equal(mod.decodeHtmlEntities("a&#x01;b&#x20;c"), "a b c");
+
+    // Raster image magic-byte validation
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const gif = Buffer.from("GIF89a\x01\x00", "ascii");
+    const webp = Buffer.from("RIFF\x00\x00\x00\x00WEBP", "ascii");
+    const bmp = Buffer.from([0x42, 0x4d, 0x00, 0x00]);
+    const ico = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+    const avif = Buffer.from("\x00\x00\x00\x1cftypavif\x00\x00\x00\x00", "ascii");
+    const svgSpoof = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>", "utf8");
+    const htmlSpoof = Buffer.from("<!doctype html><html></html>", "utf8");
+
+    assert.equal(mod.hasValidRasterImageMagic(png, "image/png"), true);
+    assert.equal(mod.hasValidRasterImageMagic(jpg, "image/jpeg"), true);
+    assert.equal(mod.hasValidRasterImageMagic(gif, "image/gif"), true);
+    assert.equal(mod.hasValidRasterImageMagic(webp, "image/webp"), true);
+    assert.equal(mod.hasValidRasterImageMagic(bmp, "image/bmp"), true);
+    assert.equal(mod.hasValidRasterImageMagic(ico, "image/x-icon"), true);
+    assert.equal(mod.hasValidRasterImageMagic(avif, "image/avif"), true);
+    assert.equal(mod.hasValidRasterImageMagic(svgSpoof, "image/png"), false);
+    assert.equal(mod.hasValidRasterImageMagic(htmlSpoof, "image/jpeg"), false);
+    assert.equal(mod.hasValidRasterImageMagic(png, "image/svg+xml"), false);
+    assert.equal(mod.hasValidRasterImageMagic(Buffer.from([0x89, 0x50]), "image/png"), false);
+  });
+});
+
+describe("Server push, purge, device revoke & TTL hardening", () => {
+  const idx = fs.readFileSync(path.join(root, "server/src/index.ts"), "utf8");
+  const rl = fs.readFileSync(path.join(root, "server/src/rateLimit.ts"), "utf8");
+  const envEx = fs.readFileSync(path.join(root, "server/.env.example"), "utf8");
+
+  it("enforces checkRevoked, sentAtMs cap, message ownership, pending opt-in, pending_deletion skip & unprefixed group push", () => {
+    const grpStart = idx.indexOf('app.post("/api/push/notify-group"');
+    const grpEnd = idx.indexOf("/* ================= Account Status", grpStart);
+    assert.ok(grpStart !== -1 && grpEnd > grpStart, "Missing /api/push/notify-group route");
+    const grpSlice = idx.slice(grpStart, grpEnd);
+    assert.ok(grpSlice.includes("verifyBearerIdToken(req, true)"), "notify-group must checkRevoked=true");
+    assert.ok(grpSlice.includes("nowMs + 5 * 60_000"), "notify-group must bound future sentAtMs");
+    assert.match(grpSlice, /\.collection\("messages"\)\s*\.doc\(messageId\)/, "notify-group must verify message doc");
+    assert.ok(grpSlice.includes("authorUid !== decoded.uid"), "notify-group must verify message author");
+    assert.ok(grpSlice.includes("PENDING_DELETIONS_COLLECTION"), "notify-group must skip pending_deletions");
+    assert.ok(grpSlice.includes('body: "New encrypted message"'), "notify-group body must be message-only");
+    assert.ok(!grpSlice.includes("senderName: `@${senderName}`"), "notify-group senderName must not have leading @");
+    assert.ok(grpSlice.includes("senderName,"), "notify-group must send unprefixed senderName");
+
+    const dmStart = idx.indexOf('app.post("/api/push/notify"');
+    const dmEnd = idx.indexOf('app.post("/api/push/notify-group"', dmStart);
+    assert.ok(dmStart !== -1 && dmEnd > dmStart, "Missing /api/push/notify route");
+    const dmSlice = idx.slice(dmStart, dmEnd);
+    assert.ok(dmSlice.includes("nowMs + 5 * 60_000"), "notify must bound future sentAtMs");
+    assert.match(dmSlice, /\.collection\("messages"\)\s*\.doc\(messageId\)/, "notify must verify message doc");
+    assert.ok(dmSlice.includes("allowNonFriendMessages !== true"), "notify must enforce allowNonFriendMessages on pending DMs");
+    assert.ok(dmSlice.includes("PENDING_DELETIONS_COLLECTION"), "notify must skip pending_deletions");
+    assert.ok(dmSlice.includes('skipped: "silent"'), "notify must skip FCM push on friend_request_declined");
+  });
+
+  it("revokes FCM device docs, completes purge cleanup, removes weak ack fallbacks, and adds TTL fields", () => {
+    assert.ok(
+      idx.includes('userDocRef.collection("devices").doc(targetId)'),
+      "DELETE /api/auth/devices/:deviceId must delete FCM device doc"
+    );
+    assert.ok(
+      idx.includes("`lastReadAt.${uid}`]: FieldValue.delete()"),
+      "purgeAccountPermanently must remove lastReadAt.${uid} from conversations"
+    );
+    assert.ok(idx.includes("scrubGroups"), "purgeAccountPermanently must scrub groups");
+    assert.ok(idx.includes("scrubQrSessions"), "purgeAccountPermanently must delete qr_login_sessions");
+    assert.ok(idx.includes("DELIVERY_ACK_SECRET is not configured."), "getDeliveryAckKey must fail closed when unconfigured");
+    assert.ok(
+      !idx.includes("SMTP_PASS?.trim() ||\n    process.env.GMAIL_APP_PASSWORD") &&
+        !idx.includes("process.cwd()"),
+      "getDeliveryAckKey must not fall back to SMTP_PASS, GMAIL_APP_PASSWORD, or process.cwd()"
+    );
+    assert.ok(!idx.includes("const rateBuckets ="), "Dead rateBuckets must be removed");
+    assert.ok(!idx.includes("function isRateLimited("), "Dead isRateLimited must be removed");
+    assert.ok(!idx.includes("QR signature mismatch."), "Internal QR error jargon must be sanitized");
+    assert.ok(idx.includes('X-Content-Type-Options", "nosniff"'), "link-preview-image must set nosniff");
+    assert.ok(idx.includes("Content-Security-Policy\", \"default-src 'none'\""), "link-preview-image must set default-src 'none'");
+    assert.ok(idx.includes("Cache-Control\", \"private, max-age=3600\""), "link-preview-image must cache privately");
+    assert.ok(
+      !idx.includes("getUserByEmail(newEmail).catch(() => null)"),
+      "email-change must check auth/user-not-found explicitly"
+    );
+    assert.ok(
+      idx.includes("expireAt: admin.firestore.Timestamp.fromMillis(expiresAt)") &&
+        idx.includes("expireAt: admin.firestore.Timestamp.fromMillis(expiresAtMs)"),
+      "email_otps and qr_login_sessions must write expireAt Timestamp"
+    );
+    assert.ok(
+      rl.includes("expireAt: admin.firestore.Timestamp.fromMillis("),
+      "_rate_limits must write expireAt Timestamp"
+    );
+    assert.ok(
+      rl.includes('import crypto from "node:crypto";'),
+      "rateLimit.ts must import node:crypto"
+    );
+    assert.ok(
+      idx.includes("connectionTimeout:") && idx.includes("greetingTimeout:") && idx.includes("socketTimeout:"),
+      "createMailer must configure SMTP timeouts"
+    );
+    assert.ok(
+      idx.includes("isSafeFirestoreDocId(groupId, 4, 64)"),
+      "notify-group must validate groupId length 4..64 and disallow . / .. / /"
+    );
+    assert.ok(
+      idx.includes("dev-hb-ip") &&
+        idx.includes("dev-list-ip") &&
+        idx.includes("dev-mod-ip") &&
+        idx.includes("dev-del-ip") &&
+        idx.includes("link-preview-ip") &&
+        idx.includes("email-chg-send-ip") &&
+        idx.includes("email-chg-send-uid") &&
+        idx.includes("email-chg-confirm-ip") &&
+        idx.includes("email-chg-confirm-uid") &&
+        idx.includes("qr-approve-uid") &&
+        idx.includes("rec-send-email") &&
+        idx.includes("rec-confirm-email"),
+      "Missing Round 2 distributed rate limit buckets"
+    );
+    assert.ok(
+      !idx.includes("`${decoded.uid}:${clientIp}`"),
+      "email-change rate limits must use separate IP and UID buckets"
+    );
+    assert.ok(
+      idx.includes("if (!sessionSnap.exists)"),
+      "DELETE /api/auth/devices/:deviceId must check session existence before tombstone write"
+    );
+    const ackStart = idx.indexOf('app.post("/api/push/ack-delivered"');
+    const ackEnd = idx.indexOf('app.post("/api/push/notify"', ackStart);
+    assert.ok(
+      ackStart !== -1 && idx.slice(ackStart, ackEnd).includes("PENDING_DELETIONS_COLLECTION"),
+      "ack-delivered must skip recipients in pending_deletions"
+    );
+    const claimStart = idx.indexOf('app.post("/api/auth/qr/claim"');
+    const claimEnd = idx.indexOf('app.post("/api/auth/devices/heartbeat"', claimStart);
+    assert.ok(
+      claimStart !== -1 && idx.slice(claimStart, claimEnd).includes("PENDING_DELETIONS_COLLECTION"),
+      "qr/claim must re-check pending_deletions before returning customToken"
+    );
+    const purgeStart = idx.indexOf("async function purgeAccountPermanently(");
+    const purgeEnd = idx.indexOf("async function getActivePendingDeletion(", purgeStart);
+    const purgeSlice = idx.slice(purgeStart, purgeEnd);
+    assert.ok(
+      purgeSlice.indexOf("await pendingRef.delete();") > purgeSlice.indexOf("admin.auth().deleteUser(uid)"),
+      "purgeAccountPermanently must delete pendingRef only after cleanup and Auth deletion succeed"
+    );
+    assert.ok(
+      !purgeSlice.includes(".catch(() => undefined)"),
+      "purgeAccountPermanently must not swallow cleanup failures"
+    );
+    for (const key of [
+      "UPSTASH_REDIS_REST_URL=",
+      "UPSTASH_REDIS_REST_TOKEN=",
+      "DELIVERY_ACK_SECRET=",
+      "CRON_SECRET=",
+      "CORS_ALLOWED_ORIGINS=",
+      "FIREBASE_WEB_API_KEY=",
+      "/api/auth/account/purge-expired",
+    ]) {
+      assert.ok(envEx.includes(key), `Missing .env.example entry: ${key}`);
+    }
+  });
+});
+
+describe("Hosting pages sanitization & pinning", () => {
+  it("sanitizes branding, error messages, and pins auth-action apiKey", () => {
+    const idxHtml = fs.readFileSync(path.join(root, "hosting/index.html"), "utf8");
+    const googleHtml = fs.readFileSync(path.join(root, "hosting/google-auth.html"), "utf8");
+    const actionHtml = fs.readFileSync(path.join(root, "hosting/auth-action.html"), "utf8");
+
+    assert.ok(!idxHtml.includes("Nexus Auth Bridge"), "hosting/index.html must drop Nexus Auth Bridge");
+    assert.ok(idxHtml.includes("Nexus — Private encrypted messaging"), "hosting/index.html missing expected title copy");
+
+    assert.ok(!googleHtml.includes("err?.message"), "google-auth.html must map Firebase errors instead of exposing err.message");
+    assert.ok(!googleHtml.includes("callback port"), "google-auth.html must not mention callback port");
+    assert.ok(!googleHtml.includes("Returning to Nexus Desktop..."), "google-auth.html must say Returning to Nexus...");
+
+    assert.ok(!actionHtml.includes("Nexus station account."), "auth-action.html must say Nexus account.");
+    assert.ok(!actionHtml.includes('params.get("apiKey")'), "auth-action.html must not allow arbitrary apiKey overrides");
+    assert.ok(!actionHtml.includes("payload.error"), "auth-action.html must not echo raw payload.error");
+    assert.ok(!actionHtml.includes("err?.message"), "auth-action.html must not echo raw err.message");
+  });
+});
+
+describe("Client notification dedupe & outbox ID guards", () => {
+  it("derives lifecycle eventTs from updatedAt instead of stale lastMessageAt", () => {
+    const dm = fs.readFileSync(path.join(root, "src/services/dmService.ts"), "utf8");
+    assert.ok(
+      !/const eventTs =\s*lastMessageAt > 0\s*\?\s*lastMessageAt/m.test(dm),
+      "eventTs must not prefer stale lastMessageAt > 0 over updatedAt"
+    );
+  });
+
+  it("guards reactions against non-synced / optimistic outbox messages", () => {
+    const friendView = fs.readFileSync(path.join(root, "src/components/FriendDmView.tsx"), "utf8");
+    const groupView = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    assert.ok(
+      friendView.includes('deliveryStatus ?? "synced"') && friendView.includes('!msg.id.startsWith("opt-")'),
+      "FriendDmView must guard reactions/actions on synced non-opt- messages"
+    );
+    assert.ok(
+      groupView.includes('deliveryStatus ?? "synced"') && groupView.includes('!msg.id.startsWith("opt-")'),
+      "GroupDmView must guard reactions/actions on synced non-opt- messages"
+    );
+  });
+
+  it("uses unprefixed group actionTarget in notificationService.ts", () => {
+    const notif = fs.readFileSync(path.join(root, "src/services/notificationService.ts"), "utf8");
+    const grpNotifStart = notif.indexOf("export function notifyIncomingGroupMessage(");
+    assert.ok(grpNotifStart !== -1, "Missing notifyIncomingGroupMessage");
+    const grpNotifSlice = notif.slice(grpNotifStart);
+    assert.ok(
+      !grpNotifSlice.includes("actionTarget: `group:${input.groupId}`"),
+      "notifyIncomingGroupMessage must not prepend 'group:' prefix to actionTarget"
+    );
+  });
+
+  it("wraps completeQrSignIn in QrLoginPanel.tsx with try/catch error handling", () => {
+    const qrPanel = fs.readFileSync(path.join(root, "src/components/QrLoginPanel.tsx"), "utf8");
+    const callIdx = qrPanel.indexOf("await completeQrSignIn(");
+    assert.ok(callIdx !== -1, "Missing completeQrSignIn call in QrLoginPanel.tsx");
+    const around = qrPanel.slice(Math.max(0, callIdx - 120), callIdx + 420);
+    assert.ok(
+      around.includes("try {") && around.includes("} catch"),
+      "completeQrSignIn must be wrapped in try/catch in QrLoginPanel.tsx"
+    );
+  });
+
+  it("scopes EmojiPicker recent emojis by uid in Friend, Group, and Self DM views", () => {
+    for (const [file, prop] of [
+      ["src/components/FriendDmView.tsx", "uid={myUid}"],
+      ["src/components/GroupDmView.tsx", "uid={myUid}"],
+      ["src/components/SelfDmView.tsx", "uid={uid}"],
+    ]) {
+      const src = fs.readFileSync(path.join(root, file), "utf8");
+      const m = src.match(/<EmojiPicker[\s\S]*?\/>/);
+      assert.ok(m, `Missing <EmojiPicker /> in ${file}`);
+      assert.ok(m[0].includes(prop), `${file} must pass ${prop} to <EmojiPicker />`);
+    }
+  });
+
+  it("enforces responsive presence, DM toolbar react lock, receipt styles, YouTube oEmbed & creator group delete", () => {
+    const dm = fs.readFileSync(path.join(root, "src/services/dmService.ts"), "utf8");
+    const priv = fs.readFileSync(path.join(root, "src/services/privacyService.ts"), "utf8");
+    const fdv = fs.readFileSync(path.join(root, "src/components/FriendDmView.tsx"), "utf8");
+    const gdv = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    const lp = fs.readFileSync(path.join(root, "server/src/linkPreview.ts"), "utf8");
+
+    assert.ok(dm.includes("PRESENCE_HEARTBEAT_MS = 45_000"), "Presence heartbeat must be <= 60s");
+    assert.ok(dm.includes("PRESENCE_STALE_MS = 75_000"), "Presence stale window must be <= 90s");
+    assert.ok(dm.includes("nexus-window-hidden"), "Desktop tray hide must flip presence offline immediately");
+    assert.ok(priv.includes('type ReadReceiptStyle = "ticks" | "dots" | "line"'), "Missing ReadReceiptStyle union");
+    assert.ok(fdv.includes("dash-kb-toolbar ${reactPopId === msg.id ? \"is-react-open\" : \"\"}"), "FriendDmView must lock hover toolbar open while reaction popover is open");
+    assert.ok(gdv.includes("m.authorUid === myUid || (isCreator && isSyncedMsg(m))"), "GroupDmView multi-select must allow creator delete");
+    assert.ok(gdv.includes("onLatestMessageSyncRef.current?.("), "GroupDmView must report live latest message to heal stale sidebar preview");
+    assert.ok(lp.includes("tryFetchYoutubeOembed"), "linkPreview must support YouTube oEmbed fast-path");
+    assert.ok(lp.includes("MAX_BODY_BYTES = 512 * 1024"), "linkPreview HTML cap must allow >= 512 KB for modern heads");
+  });
+
+  it("enforces no-op edit guard, Group DM note badge parity, and Group Info sidebar presence categorization", () => {
+    const fdv = fs.readFileSync(path.join(root, "src/components/FriendDmView.tsx"), "utf8");
+    const gdv = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    const sdv = fs.readFileSync(path.join(root, "src/components/SelfDmView.tsx"), "utf8");
+    const gip = fs.readFileSync(path.join(root, "src/components/GroupDmInfoPanel.tsx"), "utf8");
+
+    assert.ok(fdv.includes("trimmed === msg.text.trim()"), "FriendDmView must skip no-op edits");
+    assert.ok(gdv.includes("trimmed === msg.text.trim()"), "GroupDmView must skip no-op edits");
+    assert.ok(sdv.includes("trimmed === msg.text.trim()"), "SelfDmView must skip no-op edits");
+    assert.ok(!gdv.includes("dash-note-close-btn"), "GroupDmView must not show X remove button on note badges");
+    assert.ok(gip.includes("subscribeUsersPresence") && gip.includes("ONLINE —") && gip.includes("OFFLINE —"), "GroupDmInfoPanel must categorize members online/offline with live presence");
+
+    const ngm = fs.readFileSync(path.join(root, "src/components/NewGroupModal.tsx"), "utf8");
+    const gs = fs.readFileSync(path.join(root, "src/services/groupService.ts"), "utf8");
+    const rules = fs.readFileSync(path.join(root, "firestore.rules"), "utf8");
+    assert.ok(ngm.includes("MAX_GROUP_MEMBERS = 5"), "NewGroupModal must cap groups at 5");
+    assert.ok(gip.includes("MAX_GROUP_MEMBERS = 5"), "GroupDmInfoPanel must cap groups at 5");
+    assert.ok(gs.includes("uniqueMembers.length > 5") && gs.includes("group.memberUids.length >= 5"), "groupService must cap groups at 5");
+    assert.ok(rules.includes("n <= 5 &&"), "firestore.rules must cap group memberUids at 5");
+  });
+});

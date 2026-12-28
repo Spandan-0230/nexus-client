@@ -284,7 +284,11 @@ class MainActivity : TauriActivity() {
 
     extractConversationId(intent)?.let { convId ->
       pendingConversationId = convId
-      Log.i(TAG, "Cold-start notification deep-link captured for conversationId=$convId")
+      if (NexusMessagingService.isDebugBuild(applicationContext)) {
+        Log.i(TAG, "Cold-start notification deep-link captured for conversationId=$convId")
+      } else {
+        Log.i(TAG, "Cold-start notification deep-link captured")
+      }
     }
 
     NexusUpdateJobService.ensureChannel(applicationContext)
@@ -298,7 +302,11 @@ class MainActivity : TauriActivity() {
 
     val convId = extractConversationId(intent)
     if (convId != null) {
-      Log.i(TAG, "onNewIntent notification deep-link conversationId=$convId")
+      if (NexusMessagingService.isDebugBuild(applicationContext)) {
+        Log.i(TAG, "onNewIntent notification deep-link conversationId=$convId")
+      } else {
+        Log.i(TAG, "onNewIntent notification deep-link captured")
+      }
       pendingConversationId = convId
       dispatchOpenConversation(convId)
     } else if (intent.data?.scheme == "nexus") {
@@ -504,11 +512,14 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private class UserFacingUpdateException(message: String) : Exception(message)
+
   private fun openSafeUpdateConnection(initialUrl: String): HttpURLConnection {
     var currentUrl = initialUrl.trim()
     for (hop in 0..5) {
       if (!isAllowedUpdateUrl(currentUrl)) {
-        throw SecurityException("Blocked untrusted update host.")
+        Log.w(TAG, "Blocked untrusted update host")
+        throw UserFacingUpdateException("Update source could not be verified.")
       }
       val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
         instanceFollowRedirects = false
@@ -530,19 +541,21 @@ class MainActivity : TauriActivity() {
           currentUrl = "https://${base.host}$loc"
           continue
         }
-        throw SecurityException("Blocked invalid update redirect.")
+        Log.w(TAG, "Blocked invalid update redirect")
+        throw UserFacingUpdateException("Update source could not be verified.")
       }
       if (code == 404) {
         conn.disconnect()
-        throw IllegalStateException("No published release found yet.")
+        throw UserFacingUpdateException("No published release found yet.")
       }
       if (code !in 200..299) {
         conn.disconnect()
-        throw IllegalStateException("Update server returned HTTP $code.")
+        Log.w(TAG, "Update server returned HTTP $code")
+        throw UserFacingUpdateException("Update server is temporarily unavailable. Please try again later.")
       }
       return conn
     }
-    throw IllegalStateException("Too many redirects while fetching update.")
+    throw UserFacingUpdateException("Too many redirects while fetching update.")
   }
 
   private fun emitUpdateProgress(stage: String, downloaded: Long, total: Long, percent: Int, error: String? = null) {
@@ -574,7 +587,8 @@ class MainActivity : TauriActivity() {
         startActivity(installIntent)
         emitUpdateProgress("installing", apkFile.length(), apkFile.length(), 100)
       } catch (e: Exception) {
-        emitUpdateProgress("error", 0L, 0L, 0, e.message ?: "Could not launch Android installer.")
+        Log.w(TAG, "launchApkInstaller failed: ${e.message}")
+        emitUpdateProgress("error", 0L, 0L, 0, "Could not open the update installer. Please try again.")
       }
     }
   }
@@ -820,7 +834,7 @@ class MainActivity : TauriActivity() {
             JSONObject()
               .put("ok", false)
               .put("fallback", true)
-              .put("error", "No Google account available via Credential Manager."),
+              .put("error", "No Google account found on this device."),
             tapMs
           )
         } catch (e: GetCredentialException) {
@@ -833,7 +847,7 @@ class MainActivity : TauriActivity() {
             JSONObject()
               .put("ok", false)
               .put("fallback", true)
-              .put("error", e.message ?: "Credential Manager unavailable."),
+              .put("error", "Google sign-in is unavailable on this device."),
             tapMs
           )
         } catch (e: Exception) {
@@ -847,7 +861,7 @@ class MainActivity : TauriActivity() {
             JSONObject()
               .put("ok", false)
               .put("fallback", true)
-              .put("error", e.message ?: "Native Google sign-in failed."),
+              .put("error", "Google sign-in could not be completed. Please try again."),
             tapMs
           )
         }
@@ -952,6 +966,31 @@ class MainActivity : TauriActivity() {
       timestampMs: Double,
       messageId: String
     ) {
+      showNotificationWithIdInternal(title, body, target, category, timestampMs, messageId, "")
+    }
+
+    @JavascriptInterface
+    fun showNotificationWithSender(
+      title: String,
+      body: String,
+      target: String,
+      category: String,
+      timestampMs: Double,
+      messageId: String,
+      senderName: String
+    ) {
+      showNotificationWithIdInternal(title, body, target, category, timestampMs, messageId, senderName)
+    }
+
+    private fun showNotificationWithIdInternal(
+      title: String,
+      body: String,
+      target: String,
+      category: String,
+      timestampMs: Double,
+      messageId: String,
+      senderName: String
+    ) {
       if (!hasNotificationPermissionInternal()) return
       ensureNotificationChannel()
 
@@ -961,6 +1000,12 @@ class MainActivity : TauriActivity() {
       val safeTarget = if (conversationIdPattern.matches(rawTarget)) rawTarget else ""
       val normCat = category.trim().lowercase()
       val safeMsgId = messageId.trim().take(128)
+      val safeSenderArg = senderName.trim().take(MAX_TITLE_LEN)
+      val (resolvedSender, resolvedBody) = if (normCat == "group_message") {
+        NexusMessagingService.normalizeGroupNotificationText(safeBody, safeSenderArg, safeTitle)
+      } else {
+        Pair(safeSenderArg.ifEmpty { safeTitle }, safeBody)
+      }
 
       val channelId = when (normCat) {
         "friend_request_received" -> CHANNEL_REQUESTS
@@ -1010,14 +1055,14 @@ class MainActivity : TauriActivity() {
       )
 
       val avatarBmp = NexusMessagingService.renderAvatarBitmap(
-        safeTitle,
+        if (normCat == "group_message") resolvedSender else safeTitle,
         normCat,
         NexusMessagingService.loadConversationAvatar(this@MainActivity, safeTarget)
       )
       val builder = NotificationCompat.Builder(this@MainActivity, channelId)
         .setSmallIcon(smallIcon)
         .setContentTitle(safeTitle)
-        .setContentText(safeBody)
+        .setContentText(resolvedBody)
         .setColor(NOTIFICATION_ACCENT_COLOR)
         .setCategory(notifCategory)
         .setPriority(priority)
@@ -1036,8 +1081,8 @@ class MainActivity : TauriActivity() {
         builder = builder,
         category = normCat,
         title = safeTitle,
-        body = safeBody,
-        senderName = safeTitle,
+        body = resolvedBody,
+        senderName = resolvedSender,
         target = safeTarget,
         sentAtMs = safeWhen,
         avatarBmp = avatarBmp,
@@ -1047,7 +1092,7 @@ class MainActivity : TauriActivity() {
       try {
         val manager = NotificationManagerCompat.from(this@MainActivity)
         manager.notify(notificationId, builder.build())
-        if (normCat != "message" && normCat != "group_message") {
+        if (NexusMessagingService.shouldPostGroupSummary(this@MainActivity, normCat, groupKey)) {
           NexusMessagingService.postGroupSummary(
             context = this@MainActivity,
             manager = manager,
@@ -1092,6 +1137,11 @@ class MainActivity : TauriActivity() {
     fun clearFcmToken() {
       NexusMessagingService.clearToken(applicationContext)
       NexusMessagingService.clearAllNotificationState(applicationContext)
+      try {
+        NotificationManagerCompat.from(applicationContext).cancelAll()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
       try {
         FirebaseMessaging.getInstance().deleteToken()
       } catch (_: Exception) {
@@ -1144,7 +1194,7 @@ class MainActivity : TauriActivity() {
             while (true) {
               val n = reader.read(buf)
               if (n <= 0) break
-              if (sb.length + n > 262_144) throw IllegalStateException("Update manifest too large.")
+              if (sb.length + n > 262_144) throw UserFacingUpdateException("Update details were too large. Please try again later.")
               sb.append(buf, 0, n)
             }
             sb.toString()
@@ -1157,11 +1207,17 @@ class MainActivity : TauriActivity() {
               .put("currentVersion", getAppVersionName())
           )
         } catch (e: Exception) {
+          Log.w(TAG, "checkAppUpdate failed: ${e.message}")
+          val safeMsg = if (e is UserFacingUpdateException) {
+            e.message ?: "Could not check for updates."
+          } else {
+            "Could not check for updates. Please try again."
+          }
           sendAuthCallback(
             callbackId,
             JSONObject()
               .put("ok", false)
-              .put("error", e.message ?: "Could not check for updates.")
+              .put("error", safeMsg)
           )
         } finally {
           conn?.disconnect()
@@ -1173,7 +1229,7 @@ class MainActivity : TauriActivity() {
     fun downloadAndInstallUpdate(url: String, expectedSha256: String, expectedSize: Double) {
       val cleanHash = expectedSha256.trim().lowercase()
       if (!isAllowedUpdateUrl(url) || !SHA256_HEX_RE.matches(cleanHash)) {
-        emitUpdateProgress("error", 0L, 0L, 0, "Invalid update package metadata.")
+        emitUpdateProgress("error", 0L, 0L, 0, "Update details were invalid. Please try again.")
         return
       }
       if (!updateInProgress.compareAndSet(false, true)) return
@@ -1189,7 +1245,7 @@ class MainActivity : TauriActivity() {
           val headerLen = conn.contentLengthLong
           val total = if (headerLen > 0L) headerLen else expectedSize.toLong().coerceAtLeast(0L)
           if (total > MAX_UPDATE_APK_BYTES) {
-            throw IllegalStateException("Update package exceeds size limit.")
+            throw UserFacingUpdateException("Update package exceeds size limit.")
           }
 
           val md = MessageDigest.getInstance("SHA-256")
@@ -1203,7 +1259,7 @@ class MainActivity : TauriActivity() {
                 if (read <= 0) break
                 downloaded += read
                 if (downloaded > MAX_UPDATE_APK_BYTES) {
-                  throw IllegalStateException("Downloaded APK exceeded size limit.")
+                  throw UserFacingUpdateException("Downloaded update exceeded size limit.")
                 }
                 md.update(buf, 0, read)
                 output.write(buf, 0, read)
@@ -1219,11 +1275,11 @@ class MainActivity : TauriActivity() {
 
           emitUpdateProgress("verifying", downloaded, total.coerceAtLeast(downloaded), 100)
           if (downloaded < MIN_UPDATE_APK_BYTES) {
-            throw IllegalStateException("Downloaded APK is unexpectedly small.")
+            throw UserFacingUpdateException("Downloaded update is incomplete. Please try again.")
           }
           val actualHash = md.digest().joinToString("") { "%02x".format(it) }
           if (actualHash != cleanHash) {
-            throw SecurityException("SHA-256 verification failed — update discarded.")
+            throw UserFacingUpdateException("Security check failed — update discarded.")
           }
 
           if (!canInstallUnknownApps()) {
@@ -1247,11 +1303,17 @@ class MainActivity : TauriActivity() {
 
           launchApkInstaller(apkFile)
         } catch (e: Exception) {
+          Log.w(TAG, "downloadAndInstallUpdate failed: ${e.message}")
           try {
             if (apkFile.exists()) apkFile.delete()
           } catch (_: Exception) {
           }
-          emitUpdateProgress("error", 0L, 0L, 0, e.message ?: "Update download failed.")
+          val safeMsg = if (e is UserFacingUpdateException) {
+            e.message ?: "Update download failed."
+          } else {
+            "Update download failed. Please try again."
+          }
+          emitUpdateProgress("error", 0L, 0L, 0, safeMsg)
         } finally {
           conn?.disconnect()
           updateInProgress.set(false)
@@ -1502,7 +1564,7 @@ class MainActivity : TauriActivity() {
     fun openSavedFile(uriString: String, mimeType: String): Boolean {
       val trimmed = uriString.trim()
       if (!trimmed.startsWith("content://")) return false
-      val safeMime = mimeType.trim().lowercase().ifEmpty { "*/*" }
+      val safeMime = mimeType.substringBefore(';').trim().lowercase().ifEmpty { "*/*" }
       if (safeMime == "application/vnd.android.package-archive") return false
       return try {
         val uri = Uri.parse(trimmed)

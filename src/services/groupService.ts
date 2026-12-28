@@ -3,34 +3,52 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type DocumentReference,
   type Unsubscribe,
 } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { db, isFirestoreAssertionError } from "../lib/firebase";
+import { registerLogoutHook } from "./authBridge";
 import {
   canEditMessage,
+  classifyAttachment,
+  describeAttachmentListPreview,
   ensureVaultIdentityKeyPair,
+  getEffectiveAttachmentMime,
   getMessageCreatedMs,
+  type AttachmentMeta,
   type ReplyRef,
 } from "./chatSync";
 import { getPublicProfile, type PublicProfile } from "./dmService";
+import { triggerRemoteGroupPush } from "./pushService";
 import {
   base64ToBytes,
   bytesToBase64,
+  cacheEncryptedMediaBlob,
+  decryptBytes,
   decryptJsonPayload,
+  deleteCachedMediaBlob,
   deriveConversationSharedKey,
+  encryptBytes,
   encryptJsonPayload,
   getConversationId,
   isEncryptedEnvelope,
+  MAX_MEDIA_FILE_BYTES,
+  MEDIA_CHUNK_BYTES,
+  readCachedMediaBlob,
   type EncryptedEnvelope,
 } from "./e2ee";
+import { getPrivacyPrefs } from "./privacyService";
 
 export interface WrappedGroupMemberKey {
   v: 1;
@@ -51,6 +69,9 @@ export interface GroupSummary {
   lastMessageSenderUid: string | null;
   lastMessagePreviewText: string | null;
   myWrappedKey: WrappedGroupMemberKey | null;
+  typing?: Record<string, number>;
+  lastReadAt?: Record<string, number>;
+  lastDeliveredAt?: Record<string, number>;
 }
 
 export interface GroupMessage {
@@ -62,13 +83,181 @@ export interface GroupMessage {
   createdAtMs: number;
   editedAt?: number;
   pinned?: boolean;
+  note?: string;
   replyTo?: ReplyRef;
+  attachments?: AttachmentMeta[];
   deliveryStatus?: "sending" | "synced" | "error";
+}
+
+export interface GroupPrefs {
+  muted: boolean;
+  mutedUntilMs: number | null;
+}
+
+interface CachedGroupMessagePayload {
+  iv: string;
+  ct: string;
+  keySig: string;
+  text: string;
+  timestamp?: string;
+  createdAtMs?: number;
+  editedAt?: number;
+  replyTo?: ReplyRef;
+  attachments?: AttachmentMeta[];
 }
 
 const groupKeyCache = new Map<string, CryptoKey>();
 const groupProfileCache = new Map<string, { profile: PublicProfile; fetchedAt: number }>();
+const groupPreviewDecryptCache = new Map<
+  string,
+  { sig: string; keySig: string; text: string | null }
+>();
+const groupMessageDecryptCache = new Map<string, Map<string, CachedGroupMessagePayload>>();
+const healedGroupPreviewKeys = new Map<string, { status: "healed" | "denied"; at: number }>();
+const lastGroupTypingWrite = new Map<string, number>();
+const pendingGroupTypingTimers = new Map<string, number>();
+const idleGroupTypingTimers = new Map<string, number>();
+
 const GROUP_PROFILE_TTL_MS = 5 * 60 * 1000;
+const MAX_GROUP_PROFILE_CACHE = 200;
+const HEAL_DENIED_BACKOFF_MS = 60 * 1000;
+const GROUP_TYPING_THROTTLE_MS = 1800;
+const GROUP_TYPING_IDLE_CLEAR_MS = 4500;
+const MAX_GROUP_CLOCK_SKEW_MS = 5 * 60 * 1000;
+const MAX_DELETE_BATCH_SIZE = 400;
+const QUOTA_EXCEEDED_MSG =
+  "Service is temporarily busy due to daily usage limits. Please try again later.";
+
+function getErrorCode(err: unknown): string {
+  return typeof err === "object" && err !== null && "code" in err
+    ? String((err as { code?: unknown }).code || "")
+    : "";
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  return getErrorCode(err) === "permission-denied";
+}
+
+function formatGroupError(err: unknown, fallback: string): string {
+  const code = getErrorCode(err);
+  if (code === "resource-exhausted") return QUOTA_EXCEEDED_MSG;
+  if (code === "permission-denied") {
+    return "You don't have permission to do that right now.";
+  }
+  if (code === "unavailable" || code === "deadline-exceeded") {
+    return "Connection issue. Please check your network and try again.";
+  }
+  if (code === "not-found") {
+    return "This group or message is no longer available.";
+  }
+  if (isFirestoreAssertionError(err)) {
+    return "Sync connection was interrupted. Reconnect to resume messaging.";
+  }
+  return fallback;
+}
+
+function clearTypingTimersForKey(key: string): void {
+  const pending = pendingGroupTypingTimers.get(key);
+  if (pending !== undefined) {
+    window.clearTimeout(pending);
+    pendingGroupTypingTimers.delete(key);
+  }
+  const idle = idleGroupTypingTimers.get(key);
+  if (idle !== undefined) {
+    window.clearTimeout(idle);
+    idleGroupTypingTimers.delete(key);
+  }
+}
+
+function clearGroupLocalState(groupId: string): void {
+  groupKeyCache.delete(groupId);
+  groupPreviewDecryptCache.delete(groupId);
+  groupMessageDecryptCache.delete(groupId);
+  const healPrefix = `${groupId}:`;
+  for (const k of Array.from(healedGroupPreviewKeys.keys())) {
+    if (k.startsWith(healPrefix)) healedGroupPreviewKeys.delete(k);
+  }
+  const typingSuffix = `:${groupId}`;
+  for (const k of Array.from(pendingGroupTypingTimers.keys())) {
+    if (k.endsWith(typingSuffix)) clearTypingTimersForKey(k);
+  }
+  for (const k of Array.from(idleGroupTypingTimers.keys())) {
+    if (k.endsWith(typingSuffix)) clearTypingTimersForKey(k);
+  }
+  for (const k of Array.from(lastGroupTypingWrite.keys())) {
+    if (k.endsWith(typingSuffix)) lastGroupTypingWrite.delete(k);
+  }
+}
+
+export function clearGroupRuntimeCaches(): void {
+  groupKeyCache.clear();
+  groupProfileCache.clear();
+  groupPreviewDecryptCache.clear();
+  groupMessageDecryptCache.clear();
+  healedGroupPreviewKeys.clear();
+  for (const timer of pendingGroupTypingTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pendingGroupTypingTimers.clear();
+  for (const timer of idleGroupTypingTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  idleGroupTypingTimers.clear();
+  lastGroupTypingWrite.clear();
+}
+
+registerLogoutHook(() => {
+  clearGroupRuntimeCaches();
+});
+
+async function commitDeleteBatches(
+  refs: DocumentReference[],
+  opts?: { toleratePermissionDenied?: boolean }
+): Promise<void> {
+  if (refs.length === 0) return;
+  const toleratePerm = Boolean(opts?.toleratePermissionDenied);
+  for (let i = 0; i < refs.length; i += MAX_DELETE_BATCH_SIZE) {
+    const chunk = refs.slice(i, i + MAX_DELETE_BATCH_SIZE);
+    try {
+      const batch = writeBatch(db);
+      for (const ref of chunk) batch.delete(ref);
+      await batch.commit();
+    } catch (err) {
+      if (!toleratePerm || !isPermissionDeniedError(err)) {
+        throw err;
+      }
+      const results = await Promise.all(
+        chunk.map(async (ref) => {
+          try {
+            await deleteDoc(ref);
+            return null;
+          } catch (docErr) {
+            if (isPermissionDeniedError(docErr) && toleratePerm) {
+              return null;
+            }
+            return docErr;
+          }
+        })
+      );
+      const firstFatal = results.find((r) => r !== null);
+      if (firstFatal !== undefined) {
+        throw firstFatal;
+      }
+    }
+  }
+}
+
+function setCachedGroupProfile(uid: string, profile: PublicProfile): void {
+  if (groupProfileCache.has(uid)) {
+    groupProfileCache.delete(uid);
+  }
+  groupProfileCache.set(uid, { profile, fetchedAt: Date.now() });
+  while (groupProfileCache.size > MAX_GROUP_PROFILE_CACHE) {
+    const oldestKey = groupProfileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    groupProfileCache.delete(oldestKey);
+  }
+}
 
 async function getCachedGroupProfile(
   uid: string,
@@ -76,7 +265,7 @@ async function getCachedGroupProfile(
 ): Promise<PublicProfile | null> {
   const known = knownProfiles?.[uid];
   if (known?.identityPubKey) {
-    groupProfileCache.set(uid, { profile: known, fetchedAt: Date.now() });
+    setCachedGroupProfile(uid, known);
     return known;
   }
   const cached = groupProfileCache.get(uid);
@@ -85,7 +274,7 @@ async function getCachedGroupProfile(
   }
   const fetched = await getPublicProfile(uid).catch(() => null);
   if (fetched) {
-    groupProfileCache.set(uid, { profile: fetched, fetchedAt: Date.now() });
+    setCachedGroupProfile(uid, fetched);
     return fetched;
   }
   return cached?.profile ?? null;
@@ -124,7 +313,6 @@ async function resolveMyGroupKey(
   if (cached) return cached;
   if (!wrapped) return null;
 
-  const { pair, publicJwk } = await ensureVaultIdentityKeyPair(myUid, vaultKey);
   if (wrapped.fromUid === myUid) {
     // Self-wrapped using vaultKey
     const payload = await decryptJsonPayload<{ k: string }>(vaultKey, {
@@ -143,7 +331,10 @@ async function resolveMyGroupKey(
     }
   }
 
-  const fromProfile = await getPublicProfile(wrapped.fromUid);
+  const [{ pair, publicJwk }, fromProfile] = await Promise.all([
+    ensureVaultIdentityKeyPair(myUid, vaultKey),
+    getCachedGroupProfile(wrapped.fromUid),
+  ]);
   if (!fromProfile?.identityPubKey) return null;
   const pairConvId = getConversationId(myUid, wrapped.fromUid);
   const pairKey = await deriveConversationSharedKey(
@@ -179,8 +370,8 @@ export async function createEncryptedGroup(
   if (uniqueMembers.length < 2) {
     throw new Error("Select at least one friend to start a group.");
   }
-  if (uniqueMembers.length > 20) {
-    throw new Error("Groups support up to 20 members.");
+  if (uniqueMembers.length > 5) {
+    throw new Error("Groups support up to 5 members.");
   }
 
   const { pair, publicJwk } = await ensureVaultIdentityKeyPair(myUid, vaultKey);
@@ -227,7 +418,7 @@ export async function createEncryptedGroup(
       .map((r) => `@${"missingName" in r ? r.missingName : "user"}`);
     if (missingUsers.length > 0) {
       throw new Error(
-        `${missingUsers.join(", ")} ${missingUsers.length === 1 ? "hasn't" : "haven't"} unlocked E2EE yet.`
+        `${missingUsers.join(", ")} ${missingUsers.length === 1 ? "hasn't" : "haven't"} set up encrypted chat yet.`
       );
     }
 
@@ -287,7 +478,8 @@ export async function createEncryptedGroup(
 export function subscribeGroups(
   myUid: string,
   vaultKey: CryptoKey,
-  onUpdate: (groups: GroupSummary[]) => void
+  onUpdate: (groups: GroupSummary[]) => void,
+  onError?: (msg: string) => void
 ): Unsubscribe {
   const q = query(
     collection(db, "groups"),
@@ -296,13 +488,15 @@ export function subscribeGroups(
   let disposed = false;
   let seq = 0;
 
-  return onSnapshot(
+  const unsub = onSnapshot(
     q,
     { includeMetadataChanges: true },
     async (snap) => {
       const mySeq = (seq += 1);
+      const liveIds = new Set<string>();
       const list = await Promise.all(
         snap.docs.map(async (dSnap): Promise<GroupSummary> => {
+          liveIds.add(dSnap.id);
           const d = dSnap.data();
           const memberUids = Array.isArray(d.memberUids)
             ? (d.memberUids as string[])
@@ -311,6 +505,8 @@ export function subscribeGroups(
             ? d.memberKeys
             : {}) as Record<string, WrappedGroupMemberKey>;
           const myWrappedKey = rawKeys[myUid] ?? null;
+          const lastMessageId =
+            typeof d.lastMessageId === "string" ? d.lastMessageId : null;
 
           const memberProfiles: Record<string, PublicProfile> = {};
           const [_, previewText] = await Promise.all([
@@ -322,13 +518,41 @@ export function subscribeGroups(
               })
             ),
             (async (): Promise<string | null> => {
-              if (!isEncryptedEnvelope(d.lastMessagePreview) || !myWrappedKey) return null;
+              const previewEnv = d.lastMessagePreview;
+              if (!isEncryptedEnvelope(previewEnv) || !myWrappedKey) {
+                groupPreviewDecryptCache.delete(dSnap.id);
+                return null;
+              }
+              const cacheSig = `${lastMessageId ?? ""}:${previewEnv.iv}:${previewEnv.ct}`;
+              const keySig = `${myWrappedKey.fromUid}:${myWrappedKey.iv}:${myWrappedKey.ct}`;
+              const cached = groupPreviewDecryptCache.get(dSnap.id);
+              if (cached && cached.sig === cacheSig && cached.keySig === keySig) {
+                return cached.text;
+              }
+              let gKey: CryptoKey | null = null;
               try {
-                const gKey = await resolveMyGroupKey(myUid, vaultKey, dSnap.id, myWrappedKey);
-                if (!gKey) return null;
-                const p = await decryptJsonPayload<{ text?: string }>(gKey, d.lastMessagePreview);
-                return typeof p.text === "string" ? p.text : null;
+                gKey = await resolveMyGroupKey(myUid, vaultKey, dSnap.id, myWrappedKey);
               } catch {
+                return cached && cached.sig === cacheSig && cached.keySig === keySig
+                  ? cached.text
+                  : null;
+              }
+              if (!gKey) {
+                return cached && cached.sig === cacheSig && cached.keySig === keySig
+                  ? cached.text
+                  : null;
+              }
+              try {
+                const p = await decryptJsonPayload<{ text?: string }>(gKey, previewEnv);
+                const text = typeof p.text === "string" ? p.text : null;
+                groupPreviewDecryptCache.set(dSnap.id, { sig: cacheSig, keySig, text });
+                return text;
+              } catch {
+                groupPreviewDecryptCache.set(dSnap.id, {
+                  sig: cacheSig,
+                  keySig,
+                  text: "Encrypted message",
+                });
                 return "Encrypted message";
               }
             })(),
@@ -341,21 +565,52 @@ export function subscribeGroups(
             memberUids,
             memberProfiles,
             lastMessageAt: typeof d.lastMessageAt === "number" ? d.lastMessageAt : 0,
-            lastMessageId: typeof d.lastMessageId === "string" ? d.lastMessageId : null,
+            lastMessageId,
             lastMessageSenderUid:
               typeof d.lastMessageSenderUid === "string" ? d.lastMessageSenderUid : null,
             lastMessagePreviewText: previewText,
             myWrappedKey,
+            typing:
+              d.typing && typeof d.typing === "object"
+                ? (d.typing as Record<string, number>)
+                : {},
+            lastReadAt:
+              d.lastReadAt && typeof d.lastReadAt === "object"
+                ? (d.lastReadAt as Record<string, number>)
+                : {},
+            lastDeliveredAt:
+              d.lastDeliveredAt && typeof d.lastDeliveredAt === "object"
+                ? (d.lastDeliveredAt as Record<string, number>)
+                : {},
           };
         })
       );
 
       if (disposed || mySeq !== seq) return;
+      if (!snap.metadata.fromCache) {
+        for (const cachedGroupId of Array.from(groupPreviewDecryptCache.keys())) {
+          if (!liveIds.has(cachedGroupId)) {
+            groupPreviewDecryptCache.delete(cachedGroupId);
+          }
+        }
+      }
       list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
       onUpdate(list);
     },
-    () => undefined
+    (err) => {
+      if (import.meta.env.DEV) {
+        console.warn("[NexusGroup] subscribeGroups failed:", err);
+      }
+      if (!disposed) {
+        onError?.(formatGroupError(err, "Could not load your groups right now."));
+      }
+    }
   );
+
+  return () => {
+    disposed = true;
+    unsub();
+  };
 }
 
 export function subscribeGroupMessages(
@@ -372,7 +627,7 @@ export function subscribeGroupMessages(
   let disposed = false;
   let seq = 0;
 
-  return onSnapshot(
+  const unsub = onSnapshot(
     q,
     { includeMetadataChanges: true },
     async (snap) => {
@@ -382,52 +637,103 @@ export function subscribeGroupMessages(
       );
       if (!gKey) {
         if (!disposed && mySeq === seq) {
-          onError("Could not unlock group encryption key.");
+          onError("Could not unlock this encrypted group.");
         }
         return;
       }
 
+      const keySig = group.myWrappedKey
+        ? `${group.myWrappedKey.fromUid}:${group.myWrappedKey.iv}:${group.myWrappedKey.ct}`
+        : "cached";
+      let perGroupCache = groupMessageDecryptCache.get(group.id);
+      if (!perGroupCache) {
+        perGroupCache = new Map();
+        groupMessageDecryptCache.set(group.id, perGroupCache);
+      }
+
+      const liveIds = new Set<string>();
       const items: GroupMessage[] = [];
       for (const mDoc of snap.docs) {
+        liveIds.add(mDoc.id);
         const d = mDoc.data();
         const env = { v: d.v, alg: d.alg, iv: d.iv, ct: d.ct };
         if (!isEncryptedEnvelope(env)) continue;
-        try {
-          const payload = await decryptJsonPayload<{
-            text: string;
-            timestamp?: string;
-            createdAtMs?: number;
-            editedAt?: number;
-            replyTo?: ReplyRef;
-          }>(gKey, env);
-          const createdAtMs =
-            getMessageCreatedMs({ createdAtMs: payload.createdAtMs, id: mDoc.id }) ??
-            toEpochMs(d.createdAt) ??
-            Date.now();
-          items.push({
-            id: mDoc.id,
-            groupId: group.id,
-            authorUid: typeof d.authorUid === "string" ? d.authorUid : "",
-            text: typeof payload.text === "string" ? payload.text : "",
-            timestamp: payload.timestamp || formatShortTime(createdAtMs),
-            createdAtMs,
-            editedAt: typeof d.editedAt === "number" ? d.editedAt : payload.editedAt,
-            pinned: Boolean(d.pinned),
-            replyTo: payload.replyTo,
-            deliveryStatus: mDoc.metadata.hasPendingWrites ? "sending" : "synced",
-          });
-        } catch {
-          // skip unreadable message
+
+        let payload: CachedGroupMessagePayload | null = null;
+        const cached = perGroupCache.get(mDoc.id);
+        if (cached && cached.iv === env.iv && cached.ct === env.ct && cached.keySig === keySig) {
+          payload = cached;
+        } else {
+          try {
+            const decrypted = await decryptJsonPayload<{
+              text: string;
+              timestamp?: string;
+              createdAtMs?: number;
+              editedAt?: number;
+              replyTo?: ReplyRef;
+              attachments?: AttachmentMeta[];
+            }>(gKey, env);
+            payload = {
+              iv: env.iv,
+              ct: env.ct,
+              keySig,
+              text: typeof decrypted.text === "string" ? decrypted.text : "",
+              timestamp: decrypted.timestamp,
+              createdAtMs: decrypted.createdAtMs,
+              editedAt: decrypted.editedAt,
+              replyTo: decrypted.replyTo,
+              attachments: Array.isArray(decrypted.attachments) ? decrypted.attachments : undefined,
+            };
+            perGroupCache.set(mDoc.id, payload);
+          } catch {
+            // skip unreadable message
+          }
         }
+
+        if (!payload) continue;
+        const createdAtMs =
+          getMessageCreatedMs({ createdAtMs: payload.createdAtMs, id: mDoc.id }) ??
+          toEpochMs(d.createdAt) ??
+          Date.now();
+        items.push({
+          id: mDoc.id,
+          groupId: group.id,
+          authorUid: typeof d.authorUid === "string" ? d.authorUid : "",
+          text: payload.text,
+          timestamp: payload.timestamp || formatShortTime(createdAtMs),
+          createdAtMs,
+          editedAt: typeof d.editedAt === "number" ? d.editedAt : payload.editedAt,
+          pinned: Boolean(d.pinned),
+          replyTo: payload.replyTo,
+          attachments: payload.attachments,
+          deliveryStatus: mDoc.metadata.hasPendingWrites ? "sending" : "synced",
+        });
       }
 
       if (disposed || mySeq !== seq) return;
+      if (!snap.metadata.fromCache) {
+        for (const cachedId of Array.from(perGroupCache.keys())) {
+          if (!liveIds.has(cachedId)) {
+            perGroupCache.delete(cachedId);
+          }
+        }
+      }
       onUpdate(items);
     },
     (err) => {
-      if (!disposed) onError(err instanceof Error ? err.message : "Could not load group messages.");
+      if (import.meta.env.DEV) {
+        console.warn("[NexusGroup] subscribeGroupMessages failed:", err);
+      }
+      if (!disposed) {
+        onError(formatGroupError(err, "Could not load group messages."));
+      }
     }
   );
+
+  return () => {
+    disposed = true;
+    unsub();
+  };
 }
 
 export async function sendGroupMessage(
@@ -436,16 +742,19 @@ export async function sendGroupMessage(
   group: GroupSummary,
   text: string,
   replyTo?: ReplyRef,
-  onOptimistic?: (msg: GroupMessage) => void
-): Promise<void> {
+  onOptimistic?: (msg: GroupMessage) => void,
+  attachments?: AttachmentMeta[],
+  opts?: { clientMessageId?: string; isRetry?: boolean; createdAtMs?: number; timestamp?: string }
+): Promise<string> {
   const trimmed = text.trim();
-  if (!trimmed) return;
+  const hasAtt = Boolean(attachments && attachments.length > 0);
+  if (!trimmed && !hasAtt) return "";
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
-  if (!gKey) throw new Error("Group encryption key is unavailable.");
+  if (!gKey) throw new Error("Could not unlock this encrypted group.");
 
-  const now = Math.floor(Date.now());
-  const msgId = `${now}-${crypto.randomUUID().slice(0, 8)}`;
-  const timestamp = formatShortTime(now);
+  const now = opts?.createdAtMs ?? Math.floor(Date.now());
+  const msgId = opts?.clientMessageId || `${now}-${crypto.randomUUID().slice(0, 8)}`;
+  const timestamp = opts?.timestamp || formatShortTime(now);
   onOptimistic?.({
     id: msgId,
     groupId: group.id,
@@ -454,8 +763,18 @@ export async function sendGroupMessage(
     timestamp,
     createdAtMs: now,
     replyTo,
+    attachments,
     deliveryStatus: "sending",
   });
+  if (opts?.isRetry && opts?.clientMessageId) {
+    const existing = await getDoc(doc(db, "groups", group.id, "messages", msgId));
+    if (existing.exists()) return msgId;
+  }
+  const previewText = trimmed
+    ? trimmed.slice(0, 96)
+    : attachments
+      ? describeAttachmentListPreview(attachments)
+      : "Attachment";
   const [msgEnv, prevEnv]: [EncryptedEnvelope, EncryptedEnvelope] = await Promise.all([
     encryptJsonPayload(gKey, {
       id: msgId,
@@ -463,13 +782,16 @@ export async function sendGroupMessage(
       timestamp,
       createdAtMs: now,
       ...(replyTo ? { replyTo } : {}),
+      ...(hasAtt ? { attachments } : {}),
     }),
     encryptJsonPayload(gKey, {
-      text: trimmed.slice(0, 96),
+      text: previewText,
       senderUid: myUid,
     }),
   ]);
 
+  // Cancel queued typing timers before committing (Case A rules forbid `typing` inside message meta updates).
+  clearGroupTypingState(myUid, group.id);
   const batch = writeBatch(db);
   batch.set(doc(db, "groups", group.id, "messages", msgId), {
     ...msgEnv,
@@ -488,6 +810,8 @@ export async function sendGroupMessage(
     updatedAt: serverTimestamp(),
   });
   await batch.commit();
+  triggerRemoteGroupPush({ groupId: group.id, messageId: msgId, sentAtMs: now });
+  return msgId;
 }
 
 export async function editGroupMessage(
@@ -498,9 +822,11 @@ export async function editGroupMessage(
   newText: string
 ): Promise<void> {
   if (existing.authorUid !== myUid) throw new Error("You can only edit your own messages.");
-  if (!canEditMessage(existing)) throw new Error("Edit window expired (15m).");
+  if (!canEditMessage(existing)) {
+    throw new Error("Messages can only be edited within 15 minutes of sending.");
+  }
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
-  if (!gKey) throw new Error("Group encryption key is unavailable.");
+  if (!gKey) throw new Error("Could not unlock this encrypted group.");
   const now = Math.floor(Date.now());
   const env = await encryptJsonPayload(gKey, {
     id: existing.id,
@@ -509,6 +835,7 @@ export async function editGroupMessage(
     createdAtMs: existing.createdAtMs,
     editedAt: now,
     ...(existing.replyTo ? { replyTo: existing.replyTo } : {}),
+    ...(existing.attachments?.length ? { attachments: existing.attachments } : {}),
   });
   await updateDoc(doc(db, "groups", group.id, "messages", existing.id), {
     iv: env.iv,
@@ -519,13 +846,337 @@ export async function editGroupMessage(
   });
 }
 
+/**
+ * Repairs `groups/{groupId}` sidebar metadata when `lastMessageId` points to a
+ * deleted message. Never touches live messages (`oldMsgSnap.exists()`).
+ *
+ * `firestore.rules` Case A (`isValidGroupMissingLastMessageUpdate`) permits clearing
+ * to `null` or rolling back to another member's surviving message when `prev.lastMessageId`
+ * is missing. If an older deployed ruleset still returns `permission-denied`, the error
+ * is backed off for 60s instead of permanently suppressed for the session so newly
+ * deployed rules recover automatically.
+ */
+export async function healStaleGroupPreview(
+  myUid: string,
+  groupId: string,
+  expectedLastMessageId: string,
+  vaultKey?: CryptoKey,
+  myWrappedKey?: WrappedGroupMemberKey | null
+): Promise<boolean> {
+  if (!myUid || !groupId || !expectedLastMessageId) return false;
+  const dedupeKey = `${groupId}:${expectedLastMessageId}`;
+  const prevState = healedGroupPreviewKeys.get(dedupeKey);
+  if (prevState?.status === "healed") return false;
+  if (prevState?.status === "denied" && Date.now() - prevState.at < HEAL_DENIED_BACKOFF_MS) {
+    return false;
+  }
+  healedGroupPreviewKeys.set(dedupeKey, { status: "healed", at: Date.now() });
+
+  try {
+    const groupRef = doc(db, "groups", groupId);
+    const [groupSnap, oldMsgSnap] = await Promise.all([
+      getDoc(groupRef),
+      getDoc(doc(db, "groups", groupId, "messages", expectedLastMessageId)),
+    ]);
+    if (!groupSnap.exists()) return false;
+    if (groupSnap.data()?.lastMessageId !== expectedLastMessageId) return false;
+    if (oldMsgSnap.exists()) return false;
+
+    const latestSnap = await getDocs(
+      query(
+        collection(db, "groups", groupId, "messages"),
+        orderBy("createdAt", "desc"),
+        limit(1)
+      )
+    );
+
+    if (latestSnap.empty) {
+      await updateDoc(groupRef, {
+        lastMessageId: null,
+        lastMessageSenderUid: null,
+        lastMessagePreview: null,
+        lastMessageAt: 0,
+        updatedAt: serverTimestamp(),
+      });
+      groupPreviewDecryptCache.delete(groupId);
+      return true;
+    }
+
+    const latestDoc = latestSnap.docs[0];
+    const latestData = latestDoc.data();
+    const authorUid = typeof latestData.authorUid === "string" ? latestData.authorUid : "";
+    if (!authorUid) {
+      await updateDoc(groupRef, {
+        lastMessageId: null,
+        lastMessageSenderUid: null,
+        lastMessagePreview: null,
+        lastMessageAt: 0,
+        updatedAt: serverTimestamp(),
+      });
+      groupPreviewDecryptCache.delete(groupId);
+      return true;
+    }
+
+    let lastMessageAt = toEpochMs(latestData.createdAt) ?? Math.floor(Date.now());
+    let lastMessagePreview: EncryptedEnvelope | null = null;
+
+    const gKey =
+      groupKeyCache.get(groupId) ??
+      (vaultKey
+        ? await resolveMyGroupKey(myUid, vaultKey, groupId, myWrappedKey ?? null).catch(() => null)
+        : null);
+
+    if (gKey) {
+      try {
+        const env = { v: latestData.v, alg: latestData.alg, iv: latestData.iv, ct: latestData.ct };
+        if (isEncryptedEnvelope(env)) {
+          const payload = await decryptJsonPayload<{
+            text?: string;
+            createdAtMs?: number;
+            attachments?: AttachmentMeta[];
+          }>(gKey, env);
+          const resolvedMs = getMessageCreatedMs({
+            createdAtMs: payload.createdAtMs,
+            id: latestDoc.id,
+          });
+          if (resolvedMs !== null && resolvedMs > 0) {
+            lastMessageAt = Math.floor(resolvedMs);
+          }
+          const trimmed = typeof payload.text === "string" ? payload.text.trim() : "";
+          const pText = trimmed
+            ? trimmed.slice(0, 96)
+            : payload.attachments?.length
+              ? describeAttachmentListPreview(payload.attachments)
+              : "Attachment";
+          lastMessagePreview = await encryptJsonPayload(gKey, {
+            text: pText,
+            senderUid: authorUid,
+          });
+        }
+      } catch {
+        // Fallback: roll back ID/timestamp with null preview rather than stale deleted text.
+      }
+    }
+
+    await updateDoc(groupRef, {
+      lastMessageId: latestDoc.id,
+      lastMessageSenderUid: authorUid,
+      lastMessagePreview,
+      lastMessageAt: Math.max(0, Math.floor(lastMessageAt)),
+      updatedAt: serverTimestamp(),
+    });
+    groupPreviewDecryptCache.delete(groupId);
+    return true;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      healedGroupPreviewKeys.set(dedupeKey, { status: "denied", at: Date.now() });
+    } else {
+      healedGroupPreviewKeys.delete(dedupeKey);
+    }
+    if (import.meta.env.DEV) {
+      console.warn("[NexusGroup] Could not reconcile stale group preview:", err);
+    }
+    return false;
+  }
+}
+
 export async function deleteGroupMessage(
   myUid: string,
   groupId: string,
-  msg: GroupMessage
+  msg: GroupMessage,
+  vaultKey?: CryptoKey,
+  myWrappedKey?: WrappedGroupMemberKey | null,
+  opts?: { isCreator?: boolean }
 ): Promise<void> {
-  if (msg.authorUid !== myUid) throw new Error("You can only delete your own messages.");
-  await deleteDoc(doc(db, "groups", groupId, "messages", msg.id));
+  const isOwn = msg.authorUid === myUid;
+  if (!isOwn) {
+    if (!opts?.isCreator) {
+      throw new Error("You can only delete your own messages.");
+    }
+    const groupSnap = await getDoc(doc(db, "groups", groupId));
+    if (!groupSnap.exists() || groupSnap.data()?.creatorUid !== myUid) {
+      throw new Error("Only the group creator can delete another member's message.");
+    }
+  }
+  if (msg.attachments && msg.attachments.length > 0) {
+    for (const att of msg.attachments) {
+      if (!att.id) continue;
+      try {
+        await deleteCachedMediaBlob(myUid, groupMediaCacheKey(groupId, att.id)).catch(
+          () => undefined
+        );
+        const mediaRef = doc(db, "groups", groupId, "media", att.id);
+        const chunksSnap = await getDocs(
+          collection(db, "groups", groupId, "media", att.id, "chunks")
+        );
+        await commitDeleteBatches(chunksSnap.docs.map((d) => d.ref), {
+          toleratePermissionDenied: true,
+        });
+        await deleteDoc(mediaRef).catch(() => undefined);
+      } catch {
+        // Best-effort ciphertext cleanup; proceed to delete message doc.
+      }
+    }
+  }
+
+  // Best-effort cleanup of caller-owned private note sub-doc.
+  const myNoteRef = doc(db, "users", myUid, "group_notes", `${groupId}__${msg.id}`);
+  await getDoc(myNoteRef)
+    .then((noteSnap) => (noteSnap.exists() ? deleteDoc(myNoteRef).catch(() => undefined) : undefined))
+    .catch(() => undefined);
+
+  // Atomically batch-delete all reactions alongside the parent message (authorized by
+  // `isDeletingOwnGroupMessage(groupId, msgId)` in firestore.rules). Falls back to deleting
+  // only the caller's own reaction + message if an older deployed ruleset denies it.
+  const msgRef = doc(db, "groups", groupId, "messages", msg.id);
+  const myReactRef = doc(db, "groups", groupId, "messages", msg.id, "reactions", myUid);
+  const reactionsSnap = await getDocs(
+    collection(db, "groups", groupId, "messages", msg.id, "reactions")
+  ).catch(() => null);
+
+  let reactionRefs: DocumentReference[] = [];
+  if (reactionsSnap && !reactionsSnap.empty) {
+    reactionRefs = reactionsSnap.docs.map((d) => d.ref);
+  } else if (!reactionsSnap) {
+    const rSnap = await getDoc(myReactRef).catch(() => null);
+    if (rSnap?.exists()) reactionRefs = [myReactRef];
+  }
+
+  const atomicReactionRefs = reactionRefs.slice(0, MAX_DELETE_BATCH_SIZE);
+  const overflowReactionRefs = reactionRefs.slice(MAX_DELETE_BATCH_SIZE);
+  if (overflowReactionRefs.length > 0) {
+    await commitDeleteBatches(overflowReactionRefs, {
+      toleratePermissionDenied: true,
+    }).catch(() => undefined);
+  }
+
+  try {
+    const batch = writeBatch(db);
+    for (const rRef of atomicReactionRefs) batch.delete(rRef);
+    batch.delete(msgRef);
+    await batch.commit();
+  } catch (err) {
+    if (reactionRefs.length > 0 && isPermissionDeniedError(err)) {
+      const rSnap = await getDoc(myReactRef).catch(() => null);
+      if (rSnap?.exists()) {
+        await deleteDoc(myReactRef).catch(() => undefined);
+      }
+      await deleteDoc(msgRef);
+    } else {
+      throw err;
+    }
+  }
+
+  healedGroupPreviewKeys.delete(`${groupId}:${msg.id}`);
+  groupPreviewDecryptCache.delete(groupId);
+  await healStaleGroupPreview(myUid, groupId, msg.id, vaultKey, myWrappedKey).catch(
+    () => undefined
+  );
+}
+
+/**
+ * Deletes a group owned by `myUid`, removing all subcollection docs (`chunks` before
+ * `media`, all `reactions`, all `messages`, plus caller `group_notes` and `group_prefs`)
+ * before deleting `groups/{groupId}`.
+ *
+ * `firestore.rules` permits `isGroupCreator(groupId)` to delete all group `messages`,
+ * `reactions`, `media`, and `chunks`. Per-batch `permission-denied` fallback keeps
+ * compatibility with older deployed rulesets, while unexpected non-`permission-denied`
+ * cleanup errors abort before deleting `groups/{groupId}` so docs are never permanently
+ * orphaned.
+ */
+export async function deleteGroup(myUid: string, groupId: string): Promise<void> {
+  if (!myUid || !groupId) {
+    throw new Error("Could not delete this group.");
+  }
+  const groupRef = doc(db, "groups", groupId);
+  const groupSnap = await getDoc(groupRef);
+  if (!groupSnap.exists()) {
+    clearGroupLocalState(groupId);
+    return;
+  }
+  if (groupSnap.data()?.creatorUid !== myUid) {
+    throw new Error("Only the group creator can delete this group.");
+  }
+
+  try {
+    // 1. Delete ALL media chunks BEFORE parent media docs (preserves creator/uploader rules).
+    const allMediaSnap = await getDocs(collection(db, "groups", groupId, "media"));
+    if (!allMediaSnap.empty) {
+      const chunkRefs: DocumentReference[] = [];
+      for (const mediaDoc of allMediaSnap.docs) {
+        await deleteCachedMediaBlob(myUid, groupMediaCacheKey(groupId, mediaDoc.id)).catch(
+          () => undefined
+        );
+        const chunksSnap = await getDocs(
+          collection(db, "groups", groupId, "media", mediaDoc.id, "chunks")
+        );
+        for (const cDoc of chunksSnap.docs) chunkRefs.push(cDoc.ref);
+      }
+      await commitDeleteBatches(chunkRefs, { toleratePermissionDenied: true });
+      await commitDeleteBatches(
+        allMediaSnap.docs.map((d) => d.ref),
+        { toleratePermissionDenied: true }
+      );
+    }
+
+    // 2. Delete ALL reactions across messages, then ALL messages in safe batches.
+    const msgsSnap = await getDocs(collection(db, "groups", groupId, "messages"));
+    if (!msgsSnap.empty) {
+      const reactionRefs: DocumentReference[] = [];
+      const CONCURRENCY = 20;
+      for (let i = 0; i < msgsSnap.docs.length; i += CONCURRENCY) {
+        const slice = msgsSnap.docs.slice(i, i + CONCURRENCY);
+        const batchRefs = await Promise.all(
+          slice.map(async (mDoc) => {
+            const rSnap = await getDocs(
+              collection(db, "groups", groupId, "messages", mDoc.id, "reactions")
+            );
+            return rSnap.docs.map((d) => d.ref);
+          })
+        );
+        for (const refs of batchRefs) {
+          for (const rRef of refs) reactionRefs.push(rRef);
+        }
+      }
+      await commitDeleteBatches(reactionRefs, { toleratePermissionDenied: true });
+      await commitDeleteBatches(
+        msgsSnap.docs.map((d) => d.ref),
+        { toleratePermissionDenied: true }
+      );
+    }
+
+    // 3. Delete caller-owned private group notes and group prefs.
+    const notesSnap = await getDocs(
+      query(collection(db, "users", myUid, "group_notes"), where("convId", "==", groupId))
+    );
+    if (!notesSnap.empty) {
+      await commitDeleteBatches(
+        notesSnap.docs.map((d) => d.ref),
+        { toleratePermissionDenied: true }
+      );
+    }
+    await deleteDoc(doc(db, "users", myUid, "group_prefs", groupId)).catch((err) => {
+      const code = getErrorCode(err);
+      if (code !== "not-found" && code !== "permission-denied") {
+        throw err;
+      }
+    });
+  } catch (err) {
+    if (import.meta.env.DEV) {
+      console.warn("[NexusGroup] Aborting group delete due to cleanup failure:", err);
+    }
+    throw new Error(
+      formatGroupError(err, "Could not finish removing group data. Please try again.")
+    );
+  }
+
+  try {
+    await deleteDoc(groupRef);
+  } catch (err) {
+    throw new Error(formatGroupError(err, "Could not delete this group right now."));
+  }
+  clearGroupLocalState(groupId);
 }
 
 export async function togglePinGroupMessage(
@@ -546,4 +1197,622 @@ export async function renameGroup(groupId: string, name: string): Promise<void> 
   const snap = await getDoc(ref);
   if (!snap.exists()) return;
   await updateDoc(ref, { name: clean, updatedAt: serverTimestamp() });
+}
+
+function groupMediaCacheKey(groupId: string, mediaId: string): string {
+  return `grp:${groupId}:${mediaId}`;
+}
+
+export async function uploadEncryptedGroupMedia(
+  myUid: string,
+  vaultKey: CryptoKey,
+  group: GroupSummary,
+  file: File,
+  onProgress?: (pct: number) => void,
+  extras?: { spoiler?: boolean; alt?: string }
+): Promise<AttachmentMeta> {
+  if (file.size <= 0) throw new Error(`"${file.name}" is empty.`);
+  if (file.size > MAX_MEDIA_FILE_BYTES) {
+    throw new Error(`"${file.name}" exceeds the 10 MB synced file limit.`);
+  }
+  const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
+  if (!gKey) throw new Error("Could not unlock this encrypted group.");
+
+  const { kind, language } = classifyAttachment(file);
+  const mediaId = `gmed_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  const chunkCount = Math.max(1, Math.ceil(rawBytes.byteLength / MEDIA_CHUNK_BYTES));
+  const mediaRef = doc(db, "groups", group.id, "media", mediaId);
+
+  await setDoc(mediaRef, {
+    uploaderUid: myUid,
+    chunkCount,
+    byteSize: rawBytes.byteLength,
+    complete: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const uploadedChunkRefs: DocumentReference[] = [];
+  try {
+    for (let i = 0; i < chunkCount; i += 1) {
+      const start = i * MEDIA_CHUNK_BYTES;
+      const slice = rawBytes.subarray(start, Math.min(rawBytes.byteLength, start + MEDIA_CHUNK_BYTES));
+      const { iv, ct } = await encryptBytes(gKey, slice);
+      const chunkRef = doc(db, "groups", group.id, "media", mediaId, "chunks", String(i));
+      uploadedChunkRefs.push(chunkRef);
+      await setDoc(chunkRef, {
+        index: i,
+        iv,
+        ct,
+        createdAt: serverTimestamp(),
+      });
+      onProgress?.(Math.round(((i + 1) / chunkCount) * 100));
+    }
+    await updateDoc(mediaRef, {
+      complete: true,
+      updatedAt: serverTimestamp(),
+    });
+    await cacheEncryptedMediaBlob(myUid, groupMediaCacheKey(group.id, mediaId), vaultKey, rawBytes).catch(
+      () => undefined
+    );
+  } catch (err) {
+    // Delete chunk docs BEFORE mediaRef so isGroupMediaUploader() stays valid during cleanup.
+    await commitDeleteBatches(uploadedChunkRefs, { toleratePermissionDenied: true }).catch(
+      () => undefined
+    );
+    await deleteDoc(mediaRef).catch(() => undefined);
+    throw new Error(formatGroupError(err, `Could not upload "${file.name}". Please try again.`));
+  }
+
+  return {
+    id: mediaId,
+    name: file.name,
+    mimeType: file.type || "application/octet-stream",
+    size: file.size,
+    kind,
+    chunkCount,
+    ...(language ? { language } : {}),
+    ...(extras?.spoiler ? { spoiler: true } : {}),
+    ...(extras?.alt?.trim() ? { alt: extras.alt.trim().slice(0, 300) } : {}),
+  };
+}
+
+export async function downloadEncryptedGroupMedia(
+  myUid: string,
+  vaultKey: CryptoKey,
+  group: { id: string; myWrappedKey: WrappedGroupMemberKey | null },
+  meta: AttachmentMeta,
+  onProgress?: (bytesDone: number, totalBytes: number) => void
+): Promise<Blob> {
+  const mime = getEffectiveAttachmentMime(meta);
+  const cacheKey = groupMediaCacheKey(group.id, meta.id);
+  const cached = await readCachedMediaBlob(myUid, cacheKey, vaultKey);
+  if (cached) {
+    onProgress?.(cached.byteLength, cached.byteLength || meta.size);
+    return new Blob([cached], { type: mime });
+  }
+  const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
+  if (!gKey) throw new Error("Could not unlock this encrypted group.");
+
+  const chunksSnap = await getDocs(
+    query(
+      collection(db, "groups", group.id, "media", meta.id, "chunks"),
+      orderBy("index", "asc")
+    )
+  );
+  if (chunksSnap.empty || (meta.chunkCount > 0 && chunksSnap.size < meta.chunkCount)) {
+    throw new Error(`"${meta.name}" could not be downloaded completely. Please try again.`);
+  }
+  const decryptedParts: Uint8Array[] = [];
+  let totalLength = 0;
+  for (const chunkDoc of chunksSnap.docs) {
+    const d = chunkDoc.data();
+    const iv = String(d.iv ?? "");
+    const ct = String(d.ct ?? "");
+    if (!iv || !ct) {
+      throw new Error(`"${meta.name}" appears corrupted and could not be opened.`);
+    }
+    const plain = new Uint8Array(await decryptBytes(gKey, iv, ct));
+    decryptedParts.push(plain);
+    totalLength += plain.byteLength;
+    onProgress?.(totalLength, Math.max(meta.size, totalLength));
+  }
+  const combined = new Uint8Array(new ArrayBuffer(totalLength));
+  let offset = 0;
+  for (const part of decryptedParts) {
+    combined.set(part, offset);
+    offset += part.byteLength;
+  }
+  await cacheEncryptedMediaBlob(myUid, cacheKey, vaultKey, combined).catch(() => undefined);
+  return new Blob([combined], { type: mime });
+}
+
+export function subscribeGroupPrefs(
+  myUid: string,
+  groupId: string,
+  onUpdate: (prefs: GroupPrefs) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, "users", myUid, "group_prefs", groupId),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate({ muted: false, mutedUntilMs: null });
+        return;
+      }
+      const d = snap.data();
+      onUpdate({
+        muted: Boolean(d.muted),
+        mutedUntilMs: typeof d.mutedUntilMs === "number" ? d.mutedUntilMs : null,
+      });
+    },
+    () => undefined
+  );
+}
+
+export async function setGroupMuted(
+  myUid: string,
+  groupId: string,
+  muted: boolean,
+  mutedUntilMs: number | null = null
+): Promise<void> {
+  const ref = doc(db, "users", myUid, "group_prefs", groupId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists()) {
+      tx.update(ref, {
+        muted,
+        mutedUntilMs: muted ? mutedUntilMs : null,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(ref, {
+        muted,
+        mutedUntilMs: muted ? mutedUntilMs : null,
+        pinned: false,
+        hidden: false,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+}
+
+export function subscribeGroupNotes(
+  myUid: string,
+  vaultKey: CryptoKey,
+  groupId: string,
+  onUpdate: (notes: Record<string, string>) => void
+): Unsubscribe {
+  const q = query(collection(db, "users", myUid, "group_notes"), where("convId", "==", groupId));
+  let disposed = false;
+  let seq = 0;
+
+  const unsub = onSnapshot(
+    q,
+    async (snap) => {
+      const mySeq = (seq += 1);
+      const out: Record<string, string> = {};
+      for (const nDoc of snap.docs) {
+        const d = nDoc.data();
+        const env = { v: d.v, alg: d.alg, iv: d.iv, ct: d.ct };
+        if (!isEncryptedEnvelope(env)) continue;
+        try {
+          const p = await decryptJsonPayload<{ note: string }>(vaultKey, env);
+          if (typeof p.note === "string" && p.note.trim() && typeof d.msgId === "string") {
+            out[d.msgId] = p.note.trim();
+          }
+        } catch {
+          // ignore unreadable note
+        }
+      }
+      if (disposed || mySeq !== seq) return;
+      onUpdate(out);
+    },
+    (err) => {
+      if (import.meta.env.DEV) {
+        console.warn("[NexusGroup] subscribeGroupNotes failed:", err);
+      }
+    }
+  );
+
+  return () => {
+    disposed = true;
+    unsub();
+  };
+}
+
+export async function setGroupMessageNote(
+  myUid: string,
+  vaultKey: CryptoKey,
+  groupId: string,
+  msgId: string,
+  note: string | undefined
+): Promise<void> {
+  const ref = doc(db, "users", myUid, "group_notes", `${groupId}__${msgId}`);
+  const clean = note?.trim() ?? "";
+  if (!clean) {
+    await deleteDoc(ref).catch(() => undefined);
+    return;
+  }
+  const env = await encryptJsonPayload(vaultKey, { note: clean.slice(0, 600) });
+  await setDoc(ref, {
+    ...env,
+    convId: groupId,
+    msgId,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+function writeGroupTypingDoc(myUid: string, groupId: string, active: boolean): void {
+  const key = `${myUid}:${groupId}`;
+  const now = Date.now();
+  lastGroupTypingWrite.set(key, active ? now : 0);
+  void updateDoc(doc(db, "groups", groupId), {
+    [`typing.${myUid}`]: active ? now : 0,
+    updatedAt: serverTimestamp(),
+  }).catch(() => undefined);
+}
+
+export function clearGroupTypingState(myUid: string, groupId: string): void {
+  if (!myUid || !groupId) return;
+  const key = `${myUid}:${groupId}`;
+  clearTypingTimersForKey(key);
+  if ((lastGroupTypingWrite.get(key) ?? 0) > 0) {
+    writeGroupTypingDoc(myUid, groupId, false);
+  }
+}
+
+export function setGroupTypingState(
+  myUid: string,
+  groupId: string,
+  isTyping: boolean
+): void {
+  if (!myUid || !groupId) return;
+  const key = `${myUid}:${groupId}`;
+
+  if (!isTyping || !getPrivacyPrefs().typingIndicatorsEnabled) {
+    clearGroupTypingState(myUid, groupId);
+    return;
+  }
+
+  const existingThrottle = pendingGroupTypingTimers.get(key);
+  if (existingThrottle !== undefined) {
+    window.clearTimeout(existingThrottle);
+    pendingGroupTypingTimers.delete(key);
+  }
+  const existingIdle = idleGroupTypingTimers.get(key);
+  if (existingIdle !== undefined) {
+    window.clearTimeout(existingIdle);
+    idleGroupTypingTimers.delete(key);
+  }
+
+  const scheduleIdleClear = () => {
+    const idleTimer = window.setTimeout(() => {
+      idleGroupTypingTimers.delete(key);
+      const pending = pendingGroupTypingTimers.get(key);
+      if (pending !== undefined) {
+        window.clearTimeout(pending);
+        pendingGroupTypingTimers.delete(key);
+      }
+      if ((lastGroupTypingWrite.get(key) ?? 0) > 0) {
+        writeGroupTypingDoc(myUid, groupId, false);
+      }
+    }, GROUP_TYPING_IDLE_CLEAR_MS);
+    idleGroupTypingTimers.set(key, idleTimer);
+  };
+
+  const now = Date.now();
+  const prev = lastGroupTypingWrite.get(key) ?? 0;
+  if (now - prev >= GROUP_TYPING_THROTTLE_MS) {
+    writeGroupTypingDoc(myUid, groupId, true);
+  } else {
+    const wait = GROUP_TYPING_THROTTLE_MS - (now - prev);
+    const timer = window.setTimeout(() => {
+      pendingGroupTypingTimers.delete(key);
+      writeGroupTypingDoc(myUid, groupId, true);
+    }, wait);
+    pendingGroupTypingTimers.set(key, timer);
+  }
+  scheduleIdleClear();
+}
+
+export function markGroupRead(myUid: string, groupId: string, msgMs: number): void {
+  if (!myUid || !groupId) return;
+  const wallNow = Math.floor(Date.now());
+  const safeMsgMs =
+    Number.isFinite(msgMs) && msgMs > 0 && msgMs <= wallNow + MAX_GROUP_CLOCK_SKEW_MS
+      ? Math.floor(msgMs)
+      : wallNow;
+  const readTs = Math.max(wallNow, safeMsgMs);
+  const patch: Record<string, unknown> = {
+    [`lastDeliveredAt.${myUid}`]: readTs,
+    updatedAt: serverTimestamp(),
+  };
+  if (getPrivacyPrefs().readReceiptsEnabled) {
+    patch[`lastReadAt.${myUid}`] = readTs;
+  }
+  void updateDoc(doc(db, "groups", groupId), patch).catch(() => undefined);
+}
+
+function buildPrunedStateMaps(
+  data: Record<string, unknown>,
+  departingUid: string,
+  keepUids?: ReadonlySet<string>
+): Record<string, Record<string, number>> {
+  const patch: Record<string, Record<string, number>> = {};
+  for (const field of ["typing", "lastReadAt", "lastDeliveredAt"] as const) {
+    const raw = data[field];
+    if (!raw || typeof raw !== "object") continue;
+    const record = raw as Record<string, number>;
+    let nextMap: Record<string, number> | null = null;
+    for (const key of Object.keys(record)) {
+      const shouldRemove = keepUids ? !keepUids.has(key) : key === departingUid;
+      if (shouldRemove) {
+        if (!nextMap) nextMap = { ...record };
+        delete nextMap[key];
+      }
+    }
+    if (nextMap) patch[field] = nextMap;
+  }
+  return patch;
+}
+
+export async function addGroupMember(
+  myUid: string,
+  vaultKey: CryptoKey,
+  group: GroupSummary,
+  newMemberUid: string,
+  knownProfile?: PublicProfile
+): Promise<void> {
+  if (group.creatorUid !== myUid) {
+    throw new Error("Only the group creator can add members.");
+  }
+  if (group.memberUids.includes(newMemberUid)) return;
+  if (group.memberUids.length >= 5) {
+    throw new Error("Groups support up to 5 members.");
+  }
+  const [{ pair, publicJwk }, target] = await Promise.all([
+    ensureVaultIdentityKeyPair(myUid, vaultKey),
+    knownProfile?.identityPubKey
+      ? Promise.resolve(knownProfile)
+      : getCachedGroupProfile(newMemberUid),
+  ]);
+  if (!target?.identityPubKey) {
+    throw new Error("This user hasn't set up encrypted chat yet.");
+  }
+
+  let senderProf =
+    group.myWrappedKey && group.myWrappedKey.fromUid !== myUid
+      ? await getCachedGroupProfile(group.myWrappedKey.fromUid)
+      : null;
+
+  const ref = doc(db, "groups", group.id);
+  const pairKey = await deriveConversationSharedKey(
+    pair.privateKey,
+    target.identityPubKey,
+    getConversationId(myUid, newMemberUid),
+    `${publicJwk.x}:${publicJwk.y}`
+  );
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const pruneState = { attempted: false };
+    const runAddTx = async (includePrune: boolean): Promise<string | null> => {
+      pruneState.attempted = false;
+      return runTransaction(db, async (tx): Promise<string | null> => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error("This group is no longer available.");
+        const data = snap.data();
+        if (data.creatorUid !== myUid) {
+          throw new Error("Only the group creator can add members.");
+        }
+        const prevUids = Array.isArray(data.memberUids) ? (data.memberUids as string[]) : [];
+        if (prevUids.includes(newMemberUid)) return null;
+        if (prevUids.length >= 5) {
+          throw new Error("Groups support up to 5 members.");
+        }
+        const prevKeys = (data.memberKeys && typeof data.memberKeys === "object"
+          ? { ...(data.memberKeys as Record<string, WrappedGroupMemberKey>) }
+          : {}) as Record<string, WrappedGroupMemberKey>;
+
+        // Re-read our own wrapped key envelope to unwrap raw bytes safely (CryptoKey is non-extractable).
+        const myWrapped = prevKeys[myUid];
+        if (!myWrapped) throw new Error("Could not unlock this encrypted group.");
+
+        let rawGroupB64: string;
+        if (myWrapped.fromUid === myUid) {
+          const p = await decryptJsonPayload<{ k: string }>(vaultKey, {
+            v: 1,
+            alg: "AES-GCM-256",
+            iv: myWrapped.iv,
+            ct: myWrapped.ct,
+          });
+          rawGroupB64 = p.k;
+        } else {
+          if (!senderProf || senderProf.uid !== myWrapped.fromUid) {
+            return myWrapped.fromUid;
+          }
+          if (!senderProf.identityPubKey) {
+            throw new Error("Could not unlock this encrypted group.");
+          }
+          const spKey = await deriveConversationSharedKey(
+            pair.privateKey,
+            senderProf.identityPubKey,
+            getConversationId(myUid, myWrapped.fromUid),
+            `${publicJwk.x}:${publicJwk.y}`
+          );
+          const p = await decryptJsonPayload<{ k: string }>(spKey, {
+            v: 1,
+            alg: "AES-GCM-256",
+            iv: myWrapped.iv,
+            ct: myWrapped.ct,
+          });
+          rawGroupB64 = p.k;
+        }
+
+        const env = await encryptJsonPayload(pairKey, { k: rawGroupB64 });
+        prevKeys[newMemberUid] = { ...env, fromUid: myUid };
+        const nextUids = Array.from(new Set([...prevUids, newMemberUid]));
+        const payload: Record<string, unknown> = {
+          memberUids: nextUids,
+          memberKeys: prevKeys,
+          updatedAt: serverTimestamp(),
+        };
+        if (includePrune) {
+          const prunePatch = buildPrunedStateMaps(data, "", new Set(nextUids));
+          if (Object.keys(prunePatch).length > 0) {
+            pruneState.attempted = true;
+            Object.assign(payload, prunePatch);
+          }
+        }
+        tx.update(ref, payload);
+        return null;
+      });
+    };
+
+    let neededFromUid: string | null = null;
+    try {
+      neededFromUid = await runAddTx(true);
+    } catch (err) {
+      if (pruneState.attempted && isPermissionDeniedError(err)) {
+        if (import.meta.env.DEV) {
+          console.warn(
+            "[NexusGroup] Rules forbade pruning ghost state maps during add in Case C; retrying membership-only add."
+          );
+        }
+        neededFromUid = await runAddTx(false);
+      } else {
+        throw err;
+      }
+    }
+
+    if (!neededFromUid) return;
+    if (attempt === 0) {
+      senderProf = await getCachedGroupProfile(neededFromUid);
+      if (!senderProf?.identityPubKey) {
+        throw new Error("Could not unlock this encrypted group.");
+      }
+    } else {
+      throw new Error("Could not unlock this encrypted group.");
+    }
+  }
+}
+
+export async function removeGroupMember(
+  myUid: string,
+  group: GroupSummary,
+  targetUid: string
+): Promise<void> {
+  if (group.creatorUid !== myUid) {
+    throw new Error("Only the group creator can remove members.");
+  }
+  if (targetUid === myUid) {
+    throw new Error("The group creator cannot remove themselves.");
+  }
+  const ref = doc(db, "groups", group.id);
+  const pruneState = { attempted: false };
+
+  const runRemoveTx = async (includePrune: boolean): Promise<void> => {
+    pruneState.attempted = false;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data.creatorUid !== myUid) {
+        throw new Error("Only the group creator can remove members.");
+      }
+      const prevUids = Array.isArray(data.memberUids) ? (data.memberUids as string[]) : [];
+      if (!prevUids.includes(targetUid)) return;
+      const nextUids = prevUids.filter((u) => u !== targetUid);
+      if (nextUids.length < 2) {
+        throw new Error("A group must keep at least 2 members. Delete the group instead.");
+      }
+      const nextKeys = { ...((data.memberKeys || {}) as Record<string, WrappedGroupMemberKey>) };
+      delete nextKeys[targetUid];
+      const payload: Record<string, unknown> = {
+        memberUids: nextUids,
+        memberKeys: nextKeys,
+        updatedAt: serverTimestamp(),
+      };
+      if (includePrune) {
+        const prunePatch = buildPrunedStateMaps(data, targetUid, new Set(nextUids));
+        if (Object.keys(prunePatch).length > 0) {
+          pruneState.attempted = true;
+          Object.assign(payload, prunePatch);
+        }
+      }
+      tx.update(ref, payload);
+    });
+  };
+
+  try {
+    await runRemoveTx(true);
+  } catch (err) {
+    if (pruneState.attempted && isPermissionDeniedError(err)) {
+      if (import.meta.env.DEV) {
+        console.warn(
+          "[NexusGroup] Rules forbade pruning departing member maps in Case C; retrying membership-only update."
+        );
+      }
+      await runRemoveTx(false);
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function leaveGroup(myUid: string, group: GroupSummary): Promise<void> {
+  if (group.creatorUid === myUid) {
+    throw new Error("Group creator cannot leave without deleting the group.");
+  }
+  const ref = doc(db, "groups", group.id);
+  const pruneState = { attempted: false };
+
+  const runLeaveTx = async (includePrune: boolean): Promise<void> => {
+    pruneState.attempted = false;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data.creatorUid === myUid) {
+        throw new Error("Group creator cannot leave without deleting the group.");
+      }
+      const prevUids = Array.isArray(data.memberUids) ? (data.memberUids as string[]) : [];
+      if (!prevUids.includes(myUid)) return;
+      const nextUids = prevUids.filter((u) => u !== myUid);
+      if (nextUids.length < 2) {
+        throw new Error("Cannot leave: group requires at least 2 members.");
+      }
+      const nextKeys = { ...((data.memberKeys || {}) as Record<string, WrappedGroupMemberKey>) };
+      delete nextKeys[myUid];
+      const payload: Record<string, unknown> = {
+        memberUids: nextUids,
+        memberKeys: nextKeys,
+        updatedAt: serverTimestamp(),
+      };
+      if (includePrune) {
+        const prunePatch = buildPrunedStateMaps(data, myUid);
+        if (Object.keys(prunePatch).length > 0) {
+          pruneState.attempted = true;
+          Object.assign(payload, prunePatch);
+        }
+      }
+      tx.update(ref, payload);
+    });
+  };
+
+  try {
+    await runLeaveTx(true);
+  } catch (err) {
+    if (pruneState.attempted && isPermissionDeniedError(err)) {
+      if (import.meta.env.DEV) {
+        console.warn(
+          "[NexusGroup] Rules forbade pruning self from state maps in Case D; retrying membership-only leave."
+        );
+      }
+      await runLeaveTx(false);
+    } else {
+      throw err;
+    }
+  }
+  clearGroupLocalState(group.id);
 }

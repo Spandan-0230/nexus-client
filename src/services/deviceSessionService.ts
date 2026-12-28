@@ -1,10 +1,14 @@
 import { auth } from "../lib/firebase";
+import { toUserErrorMessage } from "./authBridge";
 
 const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
 ).replace(/\/+$/, "");
 
 const DEVICE_ID_KEY = "nexus_device_id_v1";
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+const HEARTBEAT_INTERVAL_MS = 2 * 60_000;
+const FOCUS_HEARTBEAT_MIN_INTERVAL_MS = 15_000;
 
 export interface ConnectedDevice {
   deviceId: string;
@@ -61,6 +65,8 @@ export function detectLocalDeviceInfo(): { name: string; platform: "android" | "
 export async function sendDeviceHeartbeat(): Promise<{ revoked: boolean }> {
   const user = auth.currentUser;
   if (!user || !AUTH_API_URL) return { revoked: false };
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
   try {
     const idToken = await user.getIdToken();
     const deviceId = getOrCreateLocalDeviceId();
@@ -76,12 +82,15 @@ export async function sendDeviceHeartbeat(): Promise<{ revoked: boolean }> {
         name: info.name,
         platform: info.platform,
       }),
+      signal: controller.signal,
     });
     if (!resp.ok) return { revoked: false };
     const data = (await resp.json().catch(() => ({}))) as { revoked?: boolean };
     return { revoked: Boolean(data.revoked) };
   } catch {
     return { revoked: false };
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -118,7 +127,12 @@ export async function renameConnectedDevice(deviceId: string, name: string): Pro
   );
   const data = (await resp.json().catch(() => ({}))) as { name?: string; error?: string };
   if (!resp.ok) {
-    throw new Error(data.error || "Could not rename device.");
+    throw new Error(
+      toUserErrorMessage(
+        data.error ? new Error(data.error) : null,
+        "Could not rename device."
+      )
+    );
   }
   return data.name || name.trim();
 }
@@ -136,27 +150,49 @@ export async function revokeConnectedDevice(deviceId: string): Promise<void> {
   );
   if (!resp.ok) {
     const data = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || "Could not disconnect device.");
+    throw new Error(
+      toUserErrorMessage(
+        data.error ? new Error(data.error) : null,
+        "Could not disconnect device."
+      )
+    );
   }
 }
 
 export function startDeviceSessionHeartbeat(onRevoked: () => void): () => void {
   let disposed = false;
-  const check = () => {
-    if (disposed) return;
-    void sendDeviceHeartbeat().then((res) => {
-      if (!disposed && res.revoked) {
-        onRevoked();
-      }
-    });
+  let inFlight = false;
+  let lastCheckAt = 0;
+  const check = (minIntervalMs = 0) => {
+    if (disposed || inFlight) return;
+    const now = Date.now();
+    if (minIntervalMs > 0 && now - lastCheckAt < minIntervalMs) return;
+    inFlight = true;
+    lastCheckAt = now;
+    void sendDeviceHeartbeat()
+      .then((res) => {
+        if (!disposed && res.revoked) {
+          onRevoked();
+        }
+      })
+      .finally(() => {
+        inFlight = false;
+      });
   };
   check();
-  const timer = window.setInterval(check, 2 * 60_000);
-  const onFocus = () => check();
+  const timer = window.setInterval(() => check(), HEARTBEAT_INTERVAL_MS);
+  const onFocus = () => check(FOCUS_HEARTBEAT_MIN_INTERVAL_MS);
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") {
+      check(FOCUS_HEARTBEAT_MIN_INTERVAL_MS);
+    }
+  };
   window.addEventListener("focus", onFocus);
+  document.addEventListener("visibilitychange", onVisibility);
   return () => {
     disposed = true;
     window.clearInterval(timer);
     window.removeEventListener("focus", onFocus);
+    document.removeEventListener("visibilitychange", onVisibility);
   };
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, Globe, Loader2, LogOut, Monitor, Pencil, QrCode, Smartphone, X } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import {
   getOrCreateLocalDeviceId,
   isAndroidClient,
@@ -31,6 +32,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const currentId = getOrCreateLocalDeviceId();
@@ -43,7 +45,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
       const list = await listConnectedDevices();
       setDevices(list);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load devices.");
+      setError(toUserErrorMessage(err, "Could not load devices."));
     } finally {
       setLoading(false);
     }
@@ -53,13 +55,16 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     void load();
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
+        if (busyId !== null) return;
         if (editingId) setEditingId(null);
+        else if (confirmDisconnectId) setConfirmDisconnectId(null);
         else onClose();
       }
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
-  }, [load, onClose, editingId]);
+  }, [load, onClose, editingId, confirmDisconnectId, busyId]);
 
   const handleRename = async (deviceId: string) => {
     setBusyId(deviceId);
@@ -72,7 +77,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
       setEditingId(null);
       setEditDraft("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not rename device.");
+      setError(toUserErrorMessage(err, "Could not rename device."));
     } finally {
       setBusyId(null);
     }
@@ -83,9 +88,10 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     setError(null);
     try {
       await revokeConnectedDevice(deviceId);
+      setConfirmDisconnectId(null);
       setDevices((prev) => prev.filter((d) => d.deviceId !== deviceId));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not disconnect device.");
+      setError(toUserErrorMessage(err, "Could not disconnect device."));
     } finally {
       setBusyId(null);
     }
@@ -102,7 +108,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
       className="modal-backdrop"
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && busyId === null) onClose();
       }}
     >
       <div className="dash-devices-card" role="dialog" aria-modal="true" aria-labelledby="devices-title">
@@ -111,7 +117,13 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
             <Smartphone size={15} strokeWidth={1.9} />
             <h2 id="devices-title" className="dash-headline-md">Connected Devices</h2>
           </div>
-          <button type="button" className="dash-ci-close-btn" aria-label="Close" onClick={onClose}>
+          <button
+            type="button"
+            className="dash-ci-close-btn"
+            aria-label="Close"
+            disabled={busyId !== null}
+            onClick={onClose}
+          >
             <X size={15} strokeWidth={2} />
           </button>
         </div>
@@ -201,34 +213,65 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
 
                     {!isEditing && (
                       <div className="dash-device-actions">
-                        <button
-                          type="button"
-                          className="dash-ci-close-btn"
-                          title="Rename device"
-                          aria-label={`Rename ${dev.name}`}
-                          disabled={busyId === dev.deviceId}
-                          onClick={() => {
-                            setEditDraft(dev.name);
-                            setEditingId(dev.deviceId);
-                          }}
-                        >
-                          <Pencil size={13} strokeWidth={1.9} />
-                        </button>
-                        {!isCurrent && (
-                          <button
-                            type="button"
-                            className="dash-ci-close-btn dash-device-logout"
-                            title="Disconnect device"
-                            aria-label={`Disconnect ${dev.name}`}
-                            disabled={busyId === dev.deviceId}
-                            onClick={() => void handleDisconnect(dev.deviceId)}
-                          >
-                            {busyId === dev.deviceId ? (
-                              <Loader2 size={13} className="is-spinning" />
-                            ) : (
-                              <LogOut size={13.5} strokeWidth={1.9} />
+                        {confirmDisconnectId === dev.deviceId ? (
+                          <>
+                            <button
+                              type="button"
+                              className="dash-ci-close-btn"
+                              style={{ width: "auto", padding: "0 8px", fontSize: 11 }}
+                              disabled={busyId === dev.deviceId}
+                              onClick={() => setConfirmDisconnectId(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-ci-close-btn dash-device-logout"
+                              style={{ width: "auto", padding: "0 10px", fontSize: 11, fontWeight: 600 }}
+                              aria-label={`Confirm disconnect ${dev.name}`}
+                              disabled={busyId === dev.deviceId}
+                              onClick={() => void handleDisconnect(dev.deviceId)}
+                            >
+                              {busyId === dev.deviceId ? (
+                                <Loader2 size={12} className="is-spinning" />
+                              ) : (
+                                "Disconnect"
+                              )}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="dash-ci-close-btn"
+                              title="Rename device"
+                              aria-label={`Rename ${dev.name}`}
+                              disabled={busyId === dev.deviceId}
+                              onClick={() => {
+                                setConfirmDisconnectId(null);
+                                setEditDraft(dev.name);
+                                setEditingId(dev.deviceId);
+                              }}
+                            >
+                              <Pencil size={13} strokeWidth={1.9} />
+                            </button>
+                            {!isCurrent && (
+                              <button
+                                type="button"
+                                className="dash-ci-close-btn dash-device-logout"
+                                title="Disconnect device"
+                                aria-label={`Disconnect ${dev.name}`}
+                                disabled={busyId === dev.deviceId}
+                                onClick={() => setConfirmDisconnectId(dev.deviceId)}
+                              >
+                                {busyId === dev.deviceId ? (
+                                  <Loader2 size={13} className="is-spinning" />
+                                ) : (
+                                  <LogOut size={13.5} strokeWidth={1.9} />
+                                )}
+                              </button>
                             )}
-                          </button>
+                          </>
                         )}
                       </div>
                     )}

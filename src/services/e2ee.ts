@@ -787,7 +787,7 @@ function normalizeIdentityPublicJwk(jwk: JsonWebKey): IdentityPublicKeyJwk {
     y: jwk.y,
   };
   if (!isValidIdentityPublicKeyJwk(normalized)) {
-    throw new Error("Invalid ECDH P-256 public key JWK.");
+    throw new Error("Could not verify encryption key.");
   }
   return normalized;
 }
@@ -1200,6 +1200,92 @@ export async function readCachedMediaBlob(
 
 export async function deleteCachedMediaBlob(uid: string, mediaId: string): Promise<void> {
   await idbDelete(MEDIA_CACHE_DB_NAME, MEDIA_CACHE_DB_VERSION, MEDIA_CACHE_STORE, `${uid}:${mediaId}`);
+}
+
+export async function getMediaCacheStats(uid: string): Promise<{ count: number; bytes: number }> {
+  const db = await openDb(MEDIA_CACHE_DB_NAME, MEDIA_CACHE_DB_VERSION, MEDIA_CACHE_STORE);
+  if (!db) return { count: 0, bytes: 0 };
+  const prefix = `${uid}:`;
+  try {
+    return await new Promise<{ count: number; bytes: number }>((resolve) => {
+      let settled = false;
+      const finish = (val: { count: number; bytes: number }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => finish({ count: 0, bytes: 0 }), IDB_TIMEOUT_MS);
+      try {
+        const tx = db.transaction(MEDIA_CACHE_STORE, "readonly");
+        const store = tx.objectStore(MEDIA_CACHE_STORE);
+        let count = 0;
+        let bytes = 0;
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            finish({ count, bytes });
+            return;
+          }
+          const key = String(cursor.key ?? "");
+          if (key.startsWith(prefix)) {
+            count += 1;
+            const val = cursor.value as { ct?: string } | undefined;
+            if (val?.ct) bytes += Math.floor((val.ct.length * 3) / 4);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => finish({ count: 0, bytes: 0 });
+        tx.onabort = () => finish({ count: 0, bytes: 0 });
+      } catch {
+        finish({ count: 0, bytes: 0 });
+      }
+    });
+  } finally {
+    safeCloseDb(db);
+  }
+}
+
+export async function clearMediaCache(uid: string): Promise<number> {
+  const db = await openDb(MEDIA_CACHE_DB_NAME, MEDIA_CACHE_DB_VERSION, MEDIA_CACHE_STORE);
+  if (!db) return 0;
+  const prefix = `${uid}:`;
+  try {
+    return await new Promise<number>((resolve) => {
+      let settled = false;
+      const finish = (deleted: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(deleted);
+      };
+      const timer = setTimeout(() => finish(0), IDB_TIMEOUT_MS);
+      try {
+        const tx = db.transaction(MEDIA_CACHE_STORE, "readwrite");
+        const store = tx.objectStore(MEDIA_CACHE_STORE);
+        let deleted = 0;
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const key = String(cursor.key ?? "");
+          if (key.startsWith(prefix)) {
+            cursor.delete();
+            deleted += 1;
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => finish(deleted);
+        tx.onerror = () => finish(0);
+        tx.onabort = () => finish(0);
+      } catch {
+        finish(0);
+      }
+    });
+  } finally {
+    safeCloseDb(db);
+  }
 }
 
 /* ================= Legacy Local List Loader (for migration) ================= */

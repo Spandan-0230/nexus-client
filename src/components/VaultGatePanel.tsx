@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { AlertCircle, Eye, EyeOff, KeyRound, Loader2, Lock, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import type { VaultStatus } from "../services/chatSync";
 
 interface VaultGatePanelProps {
@@ -32,6 +33,15 @@ export function VaultGatePanel({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const switchUnlockMode = (next: "unlock" | "recover" | "reset") => {
+    setUnlockMode(next);
+    setPassInput("");
+    setPassConfirm("");
+    setRecoveryInput("");
+    setResetConfirmText("");
+    setFormError(null);
+  };
+
   if (vaultStatus === "checking") {
     return (
       <div className="dash-vault-gate">
@@ -51,7 +61,7 @@ export function VaultGatePanel({
             <AlertCircle size={18} strokeWidth={1.9} />
           </div>
           <h2>Could not connect to encrypted sync</h2>
-          <p>{vaultError || "Check your connection or Firestore rules and try again."}</p>
+          <p>{vaultError || "Check your internet connection and try again."}</p>
           <button type="button" className="dash-primary-pill" onClick={onRetryVault}>
             <RefreshCw size={13} strokeWidth={2} />
             <span>Retry</span>
@@ -80,7 +90,7 @@ export function VaultGatePanel({
         setPassInput("");
         setPassConfirm("");
       } catch (err) {
-        setFormError(err instanceof Error ? err.message : "Could not initialize encrypted vault.");
+        setFormError(toUserErrorMessage(err, "Could not initialize encrypted vault."));
       } finally {
         setSubmitting(false);
       }
@@ -103,12 +113,9 @@ export function VaultGatePanel({
       setSubmitting(true);
       try {
         await onRecoverVault(recoveryInput.trim(), passInput);
-        setRecoveryInput("");
-        setPassInput("");
-        setPassConfirm("");
-        setUnlockMode("unlock");
+        switchUnlockMode("unlock");
       } catch (err) {
-        setFormError(err instanceof Error ? err.message : "Could not recover vault.");
+        setFormError(toUserErrorMessage(err, "Could not recover vault."));
       } finally {
         setSubmitting(false);
       }
@@ -123,10 +130,9 @@ export function VaultGatePanel({
       setSubmitting(true);
       try {
         await onResetVault();
-        setResetConfirmText("");
-        setUnlockMode("unlock");
+        switchUnlockMode("unlock");
       } catch (err) {
-        setFormError(err instanceof Error ? err.message : "Could not reset vault.");
+        setFormError(toUserErrorMessage(err, "Could not reset vault."));
       } finally {
         setSubmitting(false);
       }
@@ -142,7 +148,7 @@ export function VaultGatePanel({
       await onUnlockVault(passInput);
       setPassInput("");
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Incorrect sync passphrase.");
+      setFormError(toUserErrorMessage(err, "Incorrect sync passphrase."));
     } finally {
       setSubmitting(false);
     }
@@ -177,7 +183,7 @@ export function VaultGatePanel({
                 ? "Paste your Emergency Recovery Key (NX-XXXX-...) to unlock this device and set a new Sync Passphrase."
                 : "No Recovery Key was saved yet. Unlock with your original passphrase or reset the vault below."
               : unlockMode === "reset"
-                ? "Permanently deletes all encrypted messages, notes, and media chunks and starts fresh."
+                ? "Permanently deletes all your encrypted messages, notes, and files and starts fresh."
                 : "Enter your Sync Passphrase once on this device. Nexus remembers this device automatically so you won't be asked again."}
         </p>
 
@@ -316,10 +322,7 @@ export function VaultGatePanel({
           <button
             type="button"
             className="dash-rec-email-btn dash-vault-alt-btn"
-            onClick={() => {
-              setUnlockMode("recover");
-              setFormError(null);
-            }}
+            onClick={() => switchUnlockMode("recover")}
           >
             <KeyRound size={13} strokeWidth={2} />
             <span>Unlock with Recovery Key</span>
@@ -338,10 +341,7 @@ export function VaultGatePanel({
                 <button
                   type="button"
                   className="dash-vault-link"
-                  onClick={() => {
-                    setUnlockMode("recover");
-                    setFormError(null);
-                  }}
+                  onClick={() => switchUnlockMode("recover")}
                 >
                   Forgot passphrase?
                 </button>
@@ -352,10 +352,7 @@ export function VaultGatePanel({
               <button
                 type="button"
                 className="dash-vault-link"
-                onClick={() => {
-                  setUnlockMode("unlock");
-                  setFormError(null);
-                }}
+                onClick={() => switchUnlockMode("unlock")}
               >
                 Back to passphrase unlock
               </button>
@@ -365,10 +362,7 @@ export function VaultGatePanel({
               <button
                 type="button"
                 className="dash-vault-link dash-vault-link--danger"
-                onClick={() => {
-                  setUnlockMode("reset");
-                  setFormError(null);
-                }}
+                onClick={() => switchUnlockMode("reset")}
               >
                 Reset vault
               </button>

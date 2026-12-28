@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import {
   checkForAppUpdate,
   downloadAndInstallAppUpdate,
@@ -47,7 +48,7 @@ export function UpdateModal({
       setProgress(p);
       if (p.stage === "error") {
         setBusyInstall(false);
-        setError(p.error || "Update failed.");
+        setError(toUserErrorMessage(p.error ? new Error(p.error) : null, "Update failed."));
       } else if (p.stage === "permission_required" || p.stage === "installing") {
         setBusyInstall(false);
       }
@@ -64,7 +65,7 @@ export function UpdateModal({
       setInfo(res);
       onUpdateFound(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not check for updates.");
+      setError(toUserErrorMessage(err, "Could not check for updates."));
     } finally {
       setChecking(false);
     }
@@ -78,7 +79,10 @@ export function UpdateModal({
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busyInstall) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!busyInstall) onClose();
+      }
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
@@ -94,7 +98,7 @@ export function UpdateModal({
     } catch (err) {
       setBusyInstall(false);
       setProgress(null);
-      setError(err instanceof Error ? err.message : "Could not install update.");
+      setError(toUserErrorMessage(err, "Could not install update."));
     }
   };
 
@@ -106,7 +110,7 @@ export function UpdateModal({
           progress.totalBytes > 0 ? ` / ${formatUpdateBytes(progress.totalBytes)}` : ""
         })`;
       case "verifying":
-        return "Verifying SHA-256 checksum...";
+        return "Verifying update integrity...";
       case "restarting":
         return "Installing update & restarting Nexus...";
       case "installing":
@@ -173,7 +177,7 @@ export function UpdateModal({
             {info.notes && <p className="dash-update-notes">{info.notes}</p>}
             <div className="dash-update-verified">
               <ShieldCheck size={12.5} strokeWidth={2.1} />
-              <span>HTTPS + SHA-256 integrity verification</span>
+              <span>Verified encrypted download</span>
             </div>
             {statusLabel && (
               <div className="dash-update-progress-wrap">
@@ -221,7 +225,7 @@ export function UpdateModal({
                 ) : (
                   <>
                     <Download size={14} strokeWidth={2.1} />
-                    <span>Update &amp; Restart</span>
+                    <span>{isAndroidUpdater() ? "Update App" : "Update & Restart"}</span>
                   </>
                 )}
               </button>

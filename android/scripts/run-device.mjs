@@ -8,6 +8,7 @@ const args = process.argv.slice(2);
 const isInit = args.includes("--init");
 const isBuild = args.includes("--build");
 const isRelease = args.includes("--release");
+const isUniversal = args.includes("--universal");
 const isInstall = args.includes("--install");
 const explicitTargetIdx = args.indexOf("--target");
 const explicitTarget = explicitTargetIdx >= 0 ? args[explicitTargetIdx + 1] : undefined;
@@ -209,8 +210,9 @@ if (device?.unauthorized) {
   process.exit(1);
 }
 
+const shouldPinTarget = Boolean(explicitTarget) || (!isUniversal && (!isRelease || isInstall));
 let tauriTarget = explicitTarget || "aarch64";
-if (device?.serial && !explicitTarget) {
+if (shouldPinTarget && device?.serial && !explicitTarget) {
   const abiRes = run(adbPath, ["-s", device.serial, "shell", "getprop", "ro.product.cpu.abi"], env, true);
   if (abiRes.status === 0 && abiRes.stdout?.trim()) {
     tauriTarget = abiToTauriTarget(abiRes.stdout.trim());
@@ -219,7 +221,12 @@ if (device?.serial && !explicitTarget) {
 }
 
 if (isBuild) {
-  const buildArgs = ["android", "build", "--apk", "--target", tauriTarget];
+  const buildArgs = ["android", "build", "--apk"];
+  if (shouldPinTarget) {
+    buildArgs.push("--target", tauriTarget);
+  } else {
+    console.log("Building universal APK (all ABIs)...");
+  }
   if (!isRelease) buildArgs.push("--debug");
   const buildRes = runTauri(buildArgs, env);
   if (buildRes.status !== 0) process.exit(buildRes.status || 1);

@@ -28,7 +28,7 @@ import {
   serverTimestamp,
   setDoc,
 } from "firebase/firestore";
-import { auth, db, firebaseConfig, githubProvider, googleProvider } from "../lib/firebase";
+import { auth, db, firebaseConfig, githubProvider, googleProvider, isFirestoreAssertionError } from "../lib/firebase";
 
 export interface QrSessionResponse {
   sessionId: string;
@@ -137,13 +137,19 @@ const pendingNativeCallbacks = new Map<
 
 function ensureNativeAuthCallbackDispatcher(): void {
   if (typeof window === "undefined") return;
-  if (window.__nexusAndroidAuthCallback) return;
-  window.__nexusAndroidAuthCallback = (callbackId, payload) => {
+  const existing = window.__nexusAndroidAuthCallback;
+  if (existing && (existing as { __nexusAuthWrapped?: boolean }).__nexusAuthWrapped) return;
+  const wrapped = ((callbackId: string, payload: NativeGoogleCallbackPayload) => {
     const handler = pendingNativeCallbacks.get(callbackId);
-    if (!handler) return;
-    pendingNativeCallbacks.delete(callbackId);
-    handler(payload);
-  };
+    if (handler) {
+      pendingNativeCallbacks.delete(callbackId);
+      handler(payload);
+      return;
+    }
+    existing?.(callbackId, payload);
+  }) as typeof window.__nexusAndroidAuthCallback & { __nexusAuthWrapped?: boolean };
+  wrapped.__nexusAuthWrapped = true;
+  window.__nexusAndroidAuthCallback = wrapped;
 }
 
 function tryNativeAndroidGoogleSignIn(): Promise<NativeGoogleCallbackPayload> {
@@ -238,7 +244,52 @@ export function evaluatePasswordStrength(password: string): {
   return { score: clamped, label: labels[clamped] };
 }
 
-function mapFirebaseError(err: unknown): string {
+const INTERNAL_ERROR_RE =
+  /Firebase:|auth\/|firestore|DOMException|OperationError|InvalidAccessError|SubtleCrypto|INTERNAL ASSERTION|\bca9\b|\bb815\b|\b0xda08\b|unexpected state|permission[- ]denied|insufficient permissions|missing or insufficient|googleapis|requires an index|unavailable|\be2ee\b|\bplaintext\b|TypeError|ReferenceError|SyntaxError|Failed to fetch|NetworkError|Load failed|XMLHttpRequest|callback port|HTTP \d{3}|\(\d{3}\)|\bstack\b|\bquota\b|invalid-argument/i;
+
+export function toUserErrorMessage(
+  err: unknown,
+  fallback = "Something went wrong. Please try again."
+): string {
+  if (isFirestoreAssertionError(err)) {
+    return "Secure sync connection was interrupted. Tap Reconnect to retry.";
+  }
+  if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+    return fallback;
+  }
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = String((err as { code: unknown }).code);
+    if (
+      code.startsWith("auth/") ||
+      code.startsWith("firestore/") ||
+      code === "permission-denied" ||
+      code === "unavailable" ||
+      code === "deadline-exceeded" ||
+      code === "unauthenticated" ||
+      code === "not-found" ||
+      code === "already-exists" ||
+      code === "failed-precondition" ||
+      code === "resource-exhausted"
+    ) {
+      return mapFirebaseError(err, fallback);
+    }
+  }
+  const msg =
+    typeof err === "string"
+      ? err.trim()
+      : err instanceof Error
+        ? err.message.trim()
+        : "";
+  if (!msg || msg.length > 180 || msg.includes("\n")) {
+    return fallback;
+  }
+  if (INTERNAL_ERROR_RE.test(msg) || (err instanceof Error && INTERNAL_ERROR_RE.test(err.name))) {
+    return fallback;
+  }
+  return msg;
+}
+
+function mapFirebaseError(err: unknown, fallback = "Something went wrong. Please try again."): string {
   if (typeof err === "object" && err !== null && "code" in err) {
     const code = String((err as { code: unknown }).code);
     switch (code) {
@@ -251,7 +302,7 @@ function mapFirebaseError(err: unknown): string {
       case "auth/email-already-in-use":
         return "An account with this email already exists.";
       case "auth/weak-password":
-        return "Password must be at least 6 characters.";
+        return `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`;
       case "auth/too-many-requests":
         return "Too many attempts. Please wait a moment and try again.";
       case "auth/network-request-failed":
@@ -262,20 +313,38 @@ function mapFirebaseError(err: unknown): string {
       case "auth/account-exists-with-different-credential":
         return "An account already exists with this email under another sign-in method.";
       case "auth/operation-not-allowed":
-        return "This sign-in provider is not enabled in Firebase Authentication yet.";
+        return "This sign-in method is currently unavailable. Please try another option.";
       case "auth/popup-blocked":
         return "Popup was blocked. Allow popups for Nexus and try again.";
       case "auth/unauthorized-domain":
-        return "This origin is not in Firebase Authorized Domains yet.";
+        return "Sign-in is temporarily unavailable. Please try again later.";
       case "auth/requires-recent-login":
         return "Please sign in again to finish setting your password.";
       case "permission-denied":
-        return "Firestore rejected this operation. Ensure Firestore rules are deployed.";
+        return "You don't have permission for this action.";
+      case "resource-exhausted":
+        return "Service is busy right now. Please try again later.";
+      case "unavailable":
+      case "deadline-exceeded":
+        return "Connection issue. Please try again when online.";
+      case "not-found":
+        return "This item is no longer available.";
+      case "unauthenticated":
+        return "Please sign in again and retry.";
       default:
-        break;
+        return fallback;
     }
   }
-  return err instanceof Error ? err.message : String(err);
+  if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+    return fallback;
+  }
+  if (err instanceof Error && err.message) {
+    if (INTERNAL_ERROR_RE.test(err.message) || INTERNAL_ERROR_RE.test(err.name)) {
+      return fallback;
+    }
+    return err.message;
+  }
+  return fallback;
 }
 
 function getFirebaseErrorCode(err: unknown): string {
@@ -322,7 +391,7 @@ export async function createQrSession(): Promise<QrSessionResponse> {
     | (QrSessionResponse & { error?: string })
     | null;
   if (!resp.ok || !data?.sessionId || !data?.qrPayload) {
-    throw new Error(data?.error || `QR service unavailable (${resp.status}).`);
+    throw new Error(data?.error || "QR service unavailable. Please try again.");
   }
   return data;
 }
@@ -458,6 +527,7 @@ const inFlightProfileFetches = new Map<string, Promise<NexusUserProfile | null>>
 const logoutHooks = new Set<LogoutHook>();
 
 function logAuthTiming(step: string, startMs: number): void {
+  if (!import.meta.env.DEV) return;
   const elapsed = Math.round(performance.now() - startMs);
   console.info(`[NexusAuth] ${step} (${elapsed}ms)`);
 }
@@ -1000,7 +1070,7 @@ async function postAuthApi<T extends Record<string, unknown>>(
 
   if (response.status === 404 && !payload.error) {
     throw new AuthApiError(
-      "Verification endpoint is not deployed on the server yet. Deploy the latest server/ update to Vercel and try again.",
+      "This service is temporarily unavailable. Please try again in a moment.",
       404,
       "endpoint-not-deployed"
     );
@@ -1362,7 +1432,7 @@ async function signInWithOAuthProvider(
           desktopCredential = GoogleAuthProvider.credential(nativeRes.idToken);
           usedNativeGoogle = true;
         } else if (nativeRes.cancelled) {
-          throw new Error(nativeRes.error || "Sign-in cancelled.");
+          throw new Error("Sign-in cancelled.");
         }
         // If native picker is unavailable/no credential, fall back to Chrome Custom Tab
       }
@@ -1396,6 +1466,15 @@ async function signInWithOAuthProvider(
             authDomain: firebaseConfig.authDomain,
             useCustomTab,
           });
+        } catch (invokeErr) {
+          const raw = invokeErr instanceof Error ? invokeErr.message : String(invokeErr ?? "");
+          if (/cancel/i.test(raw)) {
+            throw new Error("Sign-in cancelled.");
+          }
+          if (/timed?\s*out/i.test(raw)) {
+            throw new Error("Sign-in timed out. Please try again.");
+          }
+          throw new Error("Could not complete browser sign-in. Please try again.");
         } finally {
           unlisten?.();
         }
@@ -1428,7 +1507,7 @@ async function signInWithOAuthProvider(
       }
 
       if (!desktopCredential) {
-        throw new Error(`${label} sign-in did not return an OAuth credential.`);
+        throw new Error(`${label} sign-in did not return sign-in details.`);
       }
 
       await persistenceTask;
@@ -1636,7 +1715,7 @@ export async function completeOAuthSetup(
     const email = user.email;
     if (!email) {
       throw new Error(
-        "Your OAuth provider did not return an email address. Make sure your account email is visible/verified and try again."
+        "Your sign-in provider did not return an email address. Make sure your account email is visible and verified, then try again."
       );
     }
 
@@ -2115,4 +2194,77 @@ export function subscribeToAuthState(
     }
     unsubscribe();
   };
+}
+
+export async function requestEmailChangeOtp(
+  newEmail: string,
+  currentPassword: string
+): Promise<{ email: string; resendAfterSecs: number; expiresInSecs?: number; message: string }> {
+  const cleanEmail = newEmail.trim().toLowerCase();
+  const emailErr = validateEmailFormat(cleanEmail);
+  if (emailErr) {
+    throw new Error(emailErr);
+  }
+  const user = auth.currentUser;
+  if (!user) throw new Error("You must be signed in to change your email.");
+  const idToken = await user.getIdToken();
+  const data = await postAuthApi<{
+    ok?: boolean;
+    email?: string;
+    resendAfterSecs?: number;
+    expiresInSecs?: number;
+    message?: string;
+  }>(
+    "/api/auth/email-change/send-otp",
+    { newEmail: cleanEmail, password: currentPassword },
+    idToken
+  );
+  return {
+    email: data.email || cleanEmail,
+    resendAfterSecs: typeof data.resendAfterSecs === "number" ? data.resendAfterSecs : 45,
+    expiresInSecs: typeof data.expiresInSecs === "number" ? data.expiresInSecs : undefined,
+    message: data.message || `Verification code sent to ${cleanEmail}.`,
+  };
+}
+
+export async function confirmEmailChange(
+  newEmail: string,
+  currentPassword: string,
+  otp: string
+): Promise<NexusUserProfile> {
+  const cleanEmail = newEmail.trim().toLowerCase();
+  const emailErr = validateEmailFormat(cleanEmail);
+  if (emailErr) {
+    throw new Error(emailErr);
+  }
+  const cleanOtp = otp.replace(/\s+/g, "");
+  if (!OTP_REGEX.test(cleanOtp)) {
+    throw new Error("Enter the 6-digit verification code sent to your new email.");
+  }
+  const user = auth.currentUser;
+  if (!user) throw new Error("You must be signed in to confirm email change.");
+  const idToken = await user.getIdToken();
+  const data = await postAuthApi<{
+    ok?: boolean;
+    email?: string;
+  }>(
+    "/api/auth/email-change/confirm",
+    { newEmail: cleanEmail, password: currentPassword, otp: cleanOtp },
+    idToken
+  );
+  await user.reload().catch(() => undefined);
+  await user.getIdToken(true).catch(() => undefined);
+  const nextEmail = data.email || cleanEmail;
+  const fallbackUsername = user.displayName || nextEmail.split("@")[0] || "user";
+  const existing = (await fetchUserProfile(user.uid)) ?? {
+    uid: user.uid,
+    email: nextEmail,
+    username: fallbackUsername,
+    usernameLower: fallbackUsername.toLowerCase(),
+    providers: user.providerData.map((p) => p.providerId),
+    setupComplete: true,
+  };
+  const updated: NexusUserProfile = { ...existing, email: nextEmail };
+  writeCachedProfile(updated);
+  return updated;
 }

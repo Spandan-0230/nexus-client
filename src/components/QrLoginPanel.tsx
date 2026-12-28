@@ -5,6 +5,7 @@ import {
   claimQrSession,
   completeQrSignIn,
   createQrSession,
+  toUserErrorMessage,
   type NexusUserProfile,
   type QrSessionResponse,
 } from "../services/authBridge";
@@ -99,7 +100,7 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
         setErrorMsg(null);
       } else {
         setPanelStatus("error");
-        setErrorMsg(err instanceof Error ? err.message : "Click QR to retry.");
+        setErrorMsg(toUserErrorMessage(err, "Click QR to retry."));
       }
     }
   }, [clearExpiryTimer, expireSessionSilently, setPanelStatus]);
@@ -167,13 +168,19 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
             setPanelStatus("approving");
             setErrorMsg(null);
             window.clearInterval(poll);
-            const authRes = await completeQrSignIn(res.customToken);
-            if (!activeRef.current) return;
-            if (authRes.status === "authenticated") {
-              onAuthRef.current?.(authRes.profile);
-            } else {
+            try {
+              const authRes = await completeQrSignIn(res.customToken);
+              if (!activeRef.current) return;
+              if (authRes.status === "authenticated") {
+                onAuthRef.current?.(authRes.profile);
+              } else {
+                setPanelStatus("error");
+                setErrorMsg("Account setup incomplete. Click QR to retry.");
+              }
+            } catch (err) {
+              if (!activeRef.current) return;
               setPanelStatus("error");
-              setErrorMsg("Account setup incomplete.");
+              setErrorMsg(toUserErrorMessage(err, "QR sign-in failed. Click QR to retry."));
             }
           }
         })

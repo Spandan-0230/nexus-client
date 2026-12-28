@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitUiHint } from "../components/NotificationToast";
+import { registerLogoutHook, toUserErrorMessage } from "./authBridge";
 import { downloadEncryptedMedia, formatFileSize, type AttachmentMeta } from "./chatSync";
 import { isAndroidClient } from "./deviceSessionService";
 import { downloadEncryptedDmMedia } from "./dmService";
+import { downloadEncryptedGroupMedia, type WrappedGroupMemberKey } from "./groupService";
+import { getPrivacyPrefs, updatePrivacyPrefs } from "./privacyService";
 
-export type DownloadStatus = "downloading" | "completed" | "failed";
+export type DownloadStatus = "downloading" | "completed" | "failed" | "cancelled";
 
 export interface DownloadItem {
   id: string;
@@ -36,12 +39,101 @@ function getAndroidBridge(): AndroidDownloadBridge | undefined {
   return (window as unknown as { NexusAndroidAuth?: AndroidDownloadBridge }).NexusAndroidAuth;
 }
 
-const itemsState: DownloadItem[] = [];
-const listeners = new Set<() => void>();
+const HISTORY_STORAGE_KEY = "nexus_dl_history_v1";
 const MAX_HISTORY = 24;
+const cancelledIds = new Set<string>();
+const downloadControllers = new Map<string, AbortController>();
+const listeners = new Set<() => void>();
+
+function formatPreviewPath(folder: string, fileName: string): string {
+  const cleanFolder = folder.replace(/[\\/]+$/, "");
+  const cleanName = fileName.replace(/[\\/]+/g, "_");
+  const sep = cleanFolder.includes("/") && !cleanFolder.includes("\\") ? "/" : "\\";
+  return `${cleanFolder}${sep}${cleanName}`;
+}
+
+function loadPersistedHistory(): DownloadItem[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (i): i is DownloadItem =>
+          Boolean(i && typeof i.id === "string" && typeof i.name === "string" && i.status !== "downloading")
+      )
+      .slice(0, MAX_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function persistHistory(): void {
+  try {
+    const finished = itemsState
+      .filter((i) => i.status !== "downloading")
+      .slice(0, MAX_HISTORY);
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(finished));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+const itemsState: DownloadItem[] = loadPersistedHistory();
+
+registerLogoutHook(() => {
+  cancelledIds.clear();
+  for (const ctrl of downloadControllers.values()) {
+    ctrl.abort();
+  }
+  downloadControllers.clear();
+  itemsState.length = 0;
+  try {
+    localStorage.removeItem(HISTORY_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  for (const l of listeners) l();
+});
 
 function emit(): void {
+  persistHistory();
   for (const l of listeners) l();
+}
+
+export function cancelDownloadItem(id: string): void {
+  cancelledIds.add(id);
+  const ctrl = downloadControllers.get(id);
+  if (ctrl) {
+    ctrl.abort();
+    downloadControllers.delete(id);
+  }
+  patchItem(id, {
+    status: "cancelled",
+    speedBps: 0,
+    etaSecs: null,
+    error: "Cancelled",
+    finishedAt: Date.now(),
+  });
+}
+
+export async function pickDefaultDownloadFolder(): Promise<string | null> {
+  if (!hasTauriDesktopCommands()) return null;
+  try {
+    const chosen = await invoke<string | null>("pick_save_folder");
+    if (chosen) {
+      updatePrivacyPrefs({ defaultDownloadFolder: chosen });
+    }
+    return chosen;
+  } catch (err) {
+    emitUiHint(
+      "Folder dialog failed",
+      toUserErrorMessage(err, "Could not open folder picker."),
+      "warning"
+    );
+    return null;
+  }
 }
 
 function getSnapshot(): DownloadItem[] {
@@ -147,7 +239,7 @@ export async function openDownloadItem(item: DownloadItem): Promise<void> {
     if (item.mimeType === "application/vnd.android.package-archive") {
       emitUiHint(
         "Open from Downloads",
-        "APK files cannot be launched directly from chat Downloads.",
+        "App update files cannot be opened directly from here. Open it from your device's Downloads app.",
         "warning"
       );
       return;
@@ -165,7 +257,7 @@ export async function openDownloadItem(item: DownloadItem): Promise<void> {
   try {
     await invoke("open_downloaded_file", { path: item.path });
   } catch (err) {
-    emitUiHint("Cannot open file", err instanceof Error ? err.message : "File unavailable.", "warning");
+    emitUiHint("Cannot open file", toUserErrorMessage(err, "File unavailable."), "warning");
   }
 }
 
@@ -186,7 +278,7 @@ export async function revealDownloadItem(item: DownloadItem): Promise<void> {
   try {
     await invoke("reveal_in_folder", { path: item.path });
   } catch (err) {
-    emitUiHint("Cannot open folder", err instanceof Error ? err.message : "Folder unavailable.", "warning");
+    emitUiHint("Cannot open folder", toUserErrorMessage(err, "Folder unavailable."), "warning");
   }
 }
 
@@ -195,6 +287,7 @@ interface DownloadContext {
   vaultKey: CryptoKey;
   conversationId?: string;
   peerUid?: string;
+  group?: { id: string; myWrappedKey: WrappedGroupMemberKey | null };
   /** Optional already-decrypted blob so immediate single downloads avoid re-decrypting. */
   cachedBlob?: Blob;
   /** Silent mode skips individual completion toasts when batch-downloading. */
@@ -205,10 +298,26 @@ async function runSingleDownloadTask(
   itemId: string,
   attachment: AttachmentMeta,
   ctx: DownloadContext,
-  target: { mode: "path"; path: string } | { mode: "folder"; folder: string } | { mode: "platform" }
-): Promise<boolean> {
+  target: { mode: "path"; path: string } | { mode: "folder"; folder: string } | { mode: "platform" },
+  signal?: AbortSignal
+): Promise<"completed" | "failed" | "cancelled"> {
   const startedAt = Date.now();
+  const controller = new AbortController();
+  downloadControllers.set(itemId, controller);
+  const onParentAbort = () => {
+    cancelDownloadItem(itemId);
+  };
+  if (signal) {
+    if (signal.aborted) {
+      cancelledIds.add(itemId);
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const isCancelled = () => cancelledIds.has(itemId) || controller.signal.aborted;
   const updateProgress = (done: number, total: number) => {
+    if (isCancelled()) return;
     const safeTotal = Math.max(1, total || attachment.size || 1);
     const pct = Math.min(99, Math.round((done / safeTotal) * 100));
     const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
@@ -225,10 +334,22 @@ async function runSingleDownloadTask(
   };
 
   try {
+    if (isCancelled()) {
+      cancelledIds.delete(itemId);
+      return "cancelled";
+    }
     let blob: Blob;
     if (ctx.cachedBlob) {
       blob = ctx.cachedBlob;
       updateProgress(blob.size || attachment.size, blob.size || attachment.size);
+    } else if (ctx.group) {
+      blob = await downloadEncryptedGroupMedia(
+        ctx.uid,
+        ctx.vaultKey,
+        ctx.group,
+        attachment,
+        updateProgress
+      );
     } else if (ctx.conversationId && ctx.peerUid) {
       blob = await downloadEncryptedDmMedia(
         ctx.uid,
@@ -240,6 +361,11 @@ async function runSingleDownloadTask(
       );
     } else {
       blob = await downloadEncryptedMedia(ctx.uid, ctx.vaultKey, attachment, updateProgress);
+    }
+
+    if (isCancelled()) {
+      cancelledIds.delete(itemId);
+      return "cancelled";
     }
 
     let savedPath: string | null = null;
@@ -334,9 +460,13 @@ async function runSingleDownloadTask(
         "info"
       );
     }
-    return true;
+    return "completed";
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Download failed.";
+    if (isCancelled()) {
+      cancelledIds.delete(itemId);
+      return "cancelled";
+    }
+    const msg = toUserErrorMessage(err, "Download failed.");
     patchItem(itemId, {
       status: "failed",
       speedBps: 0,
@@ -347,7 +477,12 @@ async function runSingleDownloadTask(
     if (!ctx.silentToast) {
       emitUiHint("Download failed", `${attachment.name} — ${msg}`, "warning");
     }
-    return false;
+    return "failed";
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onParentAbort);
+    }
+    downloadControllers.delete(itemId);
   }
 }
 
@@ -357,22 +492,28 @@ export async function startAttachmentDownload(
 ): Promise<void> {
   let target:
     | { mode: "path"; path: string }
+    | { mode: "folder"; folder: string }
     | { mode: "platform" } = { mode: "platform" };
 
   if (hasTauriDesktopCommands()) {
-    try {
-      const chosen = await invoke<string | null>("pick_save_path", {
-        defaultName: attachment.name,
-      });
-      if (!chosen) return;
-      target = { mode: "path", path: chosen };
-    } catch (err) {
-      emitUiHint(
-        "Save dialog failed",
-        err instanceof Error ? err.message : "Could not open save dialog.",
-        "warning"
-      );
-      return;
+    const defaultFolder = getPrivacyPrefs().defaultDownloadFolder;
+    if (defaultFolder) {
+      target = { mode: "folder", folder: defaultFolder };
+    } else {
+      try {
+        const chosen = await invoke<string | null>("pick_save_path", {
+          defaultName: attachment.name,
+        });
+        if (!chosen) return;
+        target = { mode: "path", path: chosen };
+      } catch (err) {
+        emitUiHint(
+          "Save dialog failed",
+          toUserErrorMessage(err, "Could not open save dialog."),
+          "warning"
+        );
+        return;
+      }
     }
   }
 
@@ -386,7 +527,12 @@ export async function startAttachmentDownload(
     speedBps: 0,
     etaSecs: null,
     status: "downloading",
-    path: target.mode === "path" ? target.path : null,
+    path:
+      target.mode === "path"
+        ? target.path
+        : target.mode === "folder"
+          ? formatPreviewPath(target.folder, attachment.name)
+          : null,
     startedAt: Date.now(),
   });
 
@@ -395,7 +541,8 @@ export async function startAttachmentDownload(
 
 export async function startBatchDownload(
   attachments: AttachmentMeta[],
-  ctx: Omit<DownloadContext, "cachedBlob" | "silentToast">
+  ctx: Omit<DownloadContext, "cachedBlob" | "silentToast">,
+  signal?: AbortSignal
 ): Promise<void> {
   if (attachments.length === 0) return;
   if (attachments.length === 1) {
@@ -408,17 +555,22 @@ export async function startBatchDownload(
     | { mode: "platform" } = { mode: "platform" };
 
   if (hasTauriDesktopCommands()) {
-    try {
-      const chosenFolder = await invoke<string | null>("pick_save_folder");
-      if (!chosenFolder) return;
-      target = { mode: "folder", folder: chosenFolder };
-    } catch (err) {
-      emitUiHint(
-        "Folder dialog failed",
-        err instanceof Error ? err.message : "Could not open folder picker.",
-        "warning"
-      );
-      return;
+    const defaultFolder = getPrivacyPrefs().defaultDownloadFolder;
+    if (defaultFolder) {
+      target = { mode: "folder", folder: defaultFolder };
+    } else {
+      try {
+        const chosenFolder = await invoke<string | null>("pick_save_folder");
+        if (!chosenFolder) return;
+        target = { mode: "folder", folder: chosenFolder };
+      } catch (err) {
+        emitUiHint(
+          "Folder dialog failed",
+          toUserErrorMessage(err, "Could not open folder picker."),
+          "warning"
+        );
+        return;
+      }
     }
   }
 
@@ -433,7 +585,7 @@ export async function startBatchDownload(
       speedBps: 0,
       etaSecs: null,
       status: "downloading",
-      path: target.mode === "folder" ? `${target.folder}\\${att.name}` : null,
+      path: target.mode === "folder" ? formatPreviewPath(target.folder, att.name) : null,
       startedAt: Date.now(),
     });
     return { id, att };
@@ -441,24 +593,54 @@ export async function startBatchDownload(
 
   let succeeded = 0;
   let failed = 0;
+  let cancelled = 0;
   for (const entry of queued) {
-    const ok = await runSingleDownloadTask(
+    if (signal?.aborted || cancelledIds.has(entry.id)) {
+      cancelledIds.delete(entry.id);
+      if (signal?.aborted) {
+        patchItem(entry.id, {
+          status: "cancelled",
+          speedBps: 0,
+          etaSecs: null,
+          error: "Cancelled",
+          finishedAt: Date.now(),
+        });
+      }
+      cancelled += 1;
+      continue;
+    }
+    const outcome = await runSingleDownloadTask(
       entry.id,
       entry.att,
       { ...ctx, silentToast: true },
-      target
+      target,
+      signal
     );
-    if (ok) succeeded += 1;
+    if (outcome === "completed") succeeded += 1;
+    else if (outcome === "cancelled") cancelled += 1;
     else failed += 1;
   }
 
-  if (failed === 0 && (!isAndroidClient() || Boolean(getAndroidBridge()?.saveFileBase64WithUri))) {
+  const canToast = !isAndroidClient() || Boolean(getAndroidBridge()?.saveFileBase64WithUri);
+  if (!canToast) return;
+
+  if (failed === 0 && cancelled === 0) {
     emitUiHint("Downloads complete", `Saved ${succeeded} files.`, "info");
-  } else if (failed > 0) {
+  } else if (succeeded === 0 && failed === 0 && cancelled > 0) {
     emitUiHint(
-      "Download finished with errors",
-      `${succeeded} saved · ${failed} failed`,
-      "warning"
+      "Downloads cancelled",
+      `Cancelled ${cancelled} file${cancelled === 1 ? "" : "s"}.`,
+      "info"
+    );
+  } else {
+    const parts: string[] = [];
+    if (succeeded > 0) parts.push(`${succeeded} saved`);
+    if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    emitUiHint(
+      failed > 0 ? "Download finished with errors" : "Downloads finished",
+      parts.join(" · "),
+      failed > 0 ? "warning" : "info"
     );
   }
 }

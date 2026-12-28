@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Info, Send, UserCheck, UserPlus, Users, UserX, X } from "lucide-react";
+import { registerLogoutHook } from "../services/authBridge";
 import {
+  clearAllToasts,
   dismissToast as dismissServiceToast,
   formatNotificationTime,
   openConversation,
@@ -32,6 +34,17 @@ interface DisplayToast {
 
 const DEFAULT_AUTO_DISMISS_MS = 5200;
 const MAX_VISIBLE_TOASTS = 5;
+const hintClearListeners = new Set<() => void>();
+
+registerLogoutHook(() => {
+  for (const clear of hintClearListeners) {
+    try {
+      clear();
+    } catch {
+      // ignore listener errors
+    }
+  }
+});
 
 export function emitUiHint(title: string, body: string, kind: "info" | "warning" = "info"): void {
   if (typeof window === "undefined") return;
@@ -151,14 +164,24 @@ function ToastCard({
       className={`nx-toast-card ${exiting ? "is-exiting" : "is-entering"} ${
         item.kind === "warning" ? "is-warning" : ""
       } ${isClickable ? "is-clickable" : ""}`}
-      role="status"
-      aria-live="polite"
+      role={isClickable ? "button" : "status"}
+      tabIndex={isClickable ? 0 : undefined}
+      aria-live={isClickable ? undefined : "polite"}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
       onClick={() => {
         if (item.actionTarget && onOpen) {
+          onOpen(item.actionTarget);
+          triggerDismiss();
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (!isClickable || !item.actionTarget || !onOpen) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
           onOpen(item.actionTarget);
           triggerDismiss();
         }
@@ -223,6 +246,8 @@ export function NotificationToast({
   }, []);
 
   useEffect(() => {
+    const clearHints = () => setHintToasts([]);
+    hintClearListeners.add(clearHints);
     const onHint = (e: Event) => {
       const detail = (e as CustomEvent<UiHintEventDetail>).detail;
       if (!detail || !detail.body) return;
@@ -237,7 +262,10 @@ export function NotificationToast({
       setHintToasts((prev) => [...prev.slice(-2), hintItem]);
     };
     window.addEventListener("nexus-toast-hint", onHint);
-    return () => window.removeEventListener("nexus-toast-hint", onHint);
+    return () => {
+      hintClearListeners.delete(clearHints);
+      window.removeEventListener("nexus-toast-hint", onHint);
+    };
   }, []);
 
   const MAX_RESERVED_HINTS = 2;
@@ -261,6 +289,17 @@ export function NotificationToast({
     })),
   ];
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.shiftKey && e.key === "Escape") {
+        clearAllToasts();
+        setHintToasts([]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   if (items.length === 0) return null;
 
   const handleDismiss = (item: DisplayToast) => {
@@ -273,6 +312,18 @@ export function NotificationToast({
 
   return (
     <div className="nx-toast-stack" aria-label="Notifications">
+      {items.length >= 2 && (
+        <button
+          type="button"
+          className="nx-toast-clear-all"
+          onClick={() => {
+            clearAllToasts();
+            setHintToasts([]);
+          }}
+        >
+          Clear all ({items.length})
+        </button>
+      )}
       {items.map((item) => (
         <ToastCard
           key={item.id}

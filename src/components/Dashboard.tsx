@@ -18,6 +18,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Mail,
   Menu,
   MessageSquare,
   MessageSquarePlus,
@@ -29,6 +30,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  ShieldOff,
   Smartphone,
   Trash2,
   UserPlus,
@@ -42,20 +44,25 @@ import { invoke } from "@tauri-apps/api/core";
 import { AccountSettingsModal, type AccountSettingsTab } from "./AccountSettingsModal";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
+import { BlockedUsersModal } from "./BlockedUsersModal";
 import { ConnectedDevicesModal } from "./ConnectedDevicesModal";
 import { DeleteAccountModal } from "./DeleteAccountModal";
 import { DownloadsHeaderButton } from "./DownloadsHeaderButton";
+import { ForwardModal, type ForwardTarget } from "./ForwardModal";
 import { FriendDmInfoPanel, FriendDmView } from "./FriendDmView";
-import { GroupDmView } from "./GroupDmView";
+import { GroupDmInfoPanel } from "./GroupDmInfoPanel";
+import { GroupDmView, type GroupPreviewOverride } from "./GroupDmView";
+import { HelpModal } from "./HelpModal";
 import { NewGroupModal } from "./NewGroupModal";
 import { emitUiHint } from "./NotificationToast";
 import { QrScannerModal } from "./QrScannerModal";
+import { QuickSwitcherModal, type QuickSwitchEntry } from "./QuickSwitcherModal";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
 import { UpdateModal } from "./UpdateModal";
 import { VaultGatePanel } from "./VaultGatePanel";
 import { VaultRecoveryModal } from "./VaultRecoveryModal";
 import { WindowControls } from "./WindowTitleBar";
-import type { NexusUserProfile } from "../services/authBridge";
+import { toUserErrorMessage, type NexusUserProfile } from "../services/authBridge";
 import {
   createOrRotateRecoveryKey,
   deleteEncryptedSelfMessage,
@@ -90,6 +97,7 @@ import {
   lookupUserByUsername,
   publishIdentityPublicKey,
   removeFriend,
+  sendDmMessage,
   sendFriendRequest,
   setConversationMuted,
   setConversationNickname,
@@ -97,18 +105,36 @@ import {
   startPresenceHeartbeat,
   subscribeConversations,
   subscribeMyPublicAvatar,
+  subscribeMyPublicPrivacy,
   togglePinDmMessage,
   unblockUser,
   updateMyAvatar,
+  updateMyNonFriendSetting,
   type ConversationSummary,
   type DmMessage,
   type PublicProfile,
 } from "../services/dmService";
 import {
   createEncryptedGroup,
+  sendGroupMessage,
+  subscribeGroupPrefs,
   subscribeGroups,
+  type GroupMessage,
+  type GroupPrefs,
   type GroupSummary,
 } from "../services/groupService";
+import { pickDefaultDownloadFolder } from "../services/downloadManager";
+import {
+  enqueueOutboxMessage,
+  listOutboxMessages,
+  removeOutboxMessage,
+} from "../services/offlineOutbox";
+import {
+  getPrivacyPrefs,
+  updatePrivacyPrefs,
+  usePrivacyPrefs,
+  type ReadReceiptStyle,
+} from "../services/privacyService";
 import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
 import {
   getNotificationPermissionState,
@@ -208,6 +234,71 @@ function consumeAndroidPendingConversation(): string {
   }
 }
 
+function GroupSidebarRow({
+  myUid,
+  group,
+  override,
+  isActive,
+  onSelect,
+}: {
+  myUid: string;
+  group: GroupSummary;
+  override?: GroupPreviewOverride;
+  isActive: boolean;
+  onSelect: () => void;
+}) {
+  const [prefs, setPrefs] = useState<GroupPrefs>({ muted: false, mutedUntilMs: null });
+  useEffect(() => {
+    return subscribeGroupPrefs(myUid, group.id, setPrefs);
+  }, [myUid, group.id]);
+  const isMuted = prefs.muted && (!prefs.mutedUntilMs || prefs.mutedUntilMs > Date.now());
+  const useOverride = Boolean(override && group.lastMessageId !== override.msgId);
+  const effectiveAt = useOverride ? override!.at : group.lastMessageAt;
+  const effectiveSender = useOverride ? override!.senderUid : group.lastMessageSenderUid;
+  const myLastRead = group.lastReadAt?.[myUid] ?? 0;
+  const hasUnread =
+    !isActive &&
+    effectiveAt > 0 &&
+    effectiveSender !== myUid &&
+    effectiveAt > myLastRead;
+  const gPreview = useOverride
+    ? override!.text || "No messages yet"
+    : group.lastMessagePreviewText || `${group.memberUids.length} members`;
+
+  return (
+    <button
+      type="button"
+      className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
+      onClick={onSelect}
+    >
+      <div className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}>
+        <Users size={13.5} strokeWidth={2} />
+      </div>
+      <div className="dash-dm-item-col">
+        <div className="dash-dm-item-top">
+          <span className="dash-dm-item-name">{group.name}</span>
+          {effectiveAt > 0 && (
+            <span className="dash-dm-item-time">
+              {formatShortTime(effectiveAt)}
+            </span>
+          )}
+        </div>
+        <div className="dash-dm-item-bottom">
+          <span className="dash-dm-item-preview">{gPreview}</span>
+          {isMuted && (
+            <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
+          )}
+          {hasUnread && (
+            <span className="dash-dm-unread-pill" aria-label="Unread messages">
+              •
+            </span>
+          )}
+        </div>
+      </div>
+    </button>
+  );
+}
+
 export function Dashboard({
   profile,
   authVerified = true,
@@ -240,6 +331,19 @@ export function Dashboard({
 
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [notifPrefsOpen, setNotifPrefsOpen] = useState(false);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() =>
@@ -256,7 +360,25 @@ export function Dashboard({
   const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const [bgPrefsOpen, setBgPrefsOpen] = useState(false);
+  const [privacyPrefsOpen, setPrivacyPrefsOpen] = useState(false);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
+  const [launchOnStartup, setLaunchOnStartup] = useState(false);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [quickSwitchOpen, setQuickSwitchOpen] = useState(false);
+  const [blockedModalOpen, setBlockedModalOpen] = useState(false);
+  const [forwardText, setForwardText] = useState<string | null>(null);
+  const privacyPrefs = usePrivacyPrefs();
+  const [groupPreviewOverrides, setGroupPreviewOverrides] = useState<
+    Record<string, GroupPreviewOverride>
+  >({});
+  const [, setPresenceClockTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setPresenceClockTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    setGroupPreviewOverrides({});
+  }, [profile.uid]);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const isDesktopTauri =
     typeof window !== "undefined" &&
@@ -270,7 +392,33 @@ export function Dashboard({
         if (typeof val === "boolean") setMinimizeToTray(val);
       })
       .catch(() => undefined);
+    void invoke<boolean>("get_launch_on_startup")
+      .then((val) => {
+        if (typeof val === "boolean") setLaunchOnStartup(val);
+      })
+      .catch(() => undefined);
   }, [isDesktopTauri]);
+
+  const handleToggleLaunchOnStartup = (next: boolean) => {
+    setLaunchOnStartup(next);
+    if (!isDesktopTauri) return;
+    void invoke<boolean>("set_launch_on_startup", { enabled: next })
+      .then((actual) => {
+        setLaunchOnStartup(Boolean(actual));
+        emitUiHint(
+          "Startup updated",
+          actual ? "Nexus will launch when Windows starts." : "Removed Nexus from Windows startup."
+        );
+      })
+      .catch((err) => {
+        setLaunchOnStartup(!next);
+        emitUiHint(
+          "Startup setting failed",
+          toUserErrorMessage(err, "Could not update startup entry."),
+          "warning"
+        );
+      });
+  };
 
   const handleSetCloseBehavior = (tray: boolean) => {
     setMinimizeToTray(tray);
@@ -300,14 +448,14 @@ export function Dashboard({
   }, []);
 
   const handleCopyProfileLink = useCallback(() => {
-    const link = `https://nexus.chat/u/${profile.username}`;
-    void navigator.clipboard?.writeText(link).then(() => {
+    const handle = `@${profile.username}`;
+    void navigator.clipboard?.writeText(handle).then(() => {
       setCopiedHandle(true);
       if (handleCopyTimerRef.current !== null) {
         window.clearTimeout(handleCopyTimerRef.current);
       }
       handleCopyTimerRef.current = window.setTimeout(() => setCopiedHandle(false), 1800);
-      emitUiHint("Copied", `@${profile.username} handle link copied.`, "info");
+      emitUiHint("Copied", `${handle} copied to clipboard.`, "info");
     }).catch(() => undefined);
   }, [profile.username]);
 
@@ -321,6 +469,9 @@ export function Dashboard({
     isMobileViewport() ? false : readBoolPref(savedSpacePrefKey, true)
   );
   const [dmInfoOpen, setDmInfoOpen] = useState(() =>
+    isMobileViewport() ? false : true
+  );
+  const [groupInfoOpen, setGroupInfoOpen] = useState(() =>
     isMobileViewport() ? false : true
   );
   const [skipDeleteConfirm, setSkipDeleteConfirm] = useState(() =>
@@ -346,9 +497,39 @@ export function Dashboard({
 
   // Friend DMs & E2EE Group DMs state
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationsLoaded, setConversationsLoaded] = useState(false);
   const [groups, setGroups] = useState<GroupSummary[]>([]);
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [newGroupModalOpen, setNewGroupModalOpen] = useState(false);
+  const anyModalOpen = Boolean(
+    deleteModalOpen ||
+      accountSettingsTab ||
+      devicesModalOpen ||
+      qrScannerOpen ||
+      helpModalOpen ||
+      blockedModalOpen ||
+      forwardText !== null ||
+      updateModalOpen ||
+      recoveryModalOpen ||
+      avatarModalOpen ||
+      newGroupModalOpen
+  );
+  const anyModalOpenRef = useRef(anyModalOpen);
+  anyModalOpenRef.current = anyModalOpen;
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        if (anyModalOpenRef.current) return;
+        e.preventDefault();
+        setQuickSwitchOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
   const [activeDmMessages, setActiveDmMessages] = useState<DmMessage[]>([]);
+  const [activeGroupMessages, setActiveGroupMessages] = useState<GroupMessage[]>([]);
   const [activeDmFingerprint, setActiveDmFingerprint] = useState<string | null>(null);
   const [activeDmPeerHasKey, setActiveDmPeerHasKey] = useState<boolean>(true);
 
@@ -451,7 +632,7 @@ export function Dashboard({
       })
       .catch((err) => {
         if (!active) return;
-        setVaultError(err instanceof Error ? err.message : "Could not inspect encrypted vault.");
+        setVaultError(toUserErrorMessage(err, "Could not inspect encrypted vault."));
         setVaultStatus("error");
       });
 
@@ -486,7 +667,9 @@ export function Dashboard({
           );
         }
       } catch (err) {
-        console.warn("[NexusDM] Could not publish E2EE identity key:", err);
+        if (import.meta.env.DEV) {
+          console.warn("[NexusDM] Could not publish identity key:", err);
+        }
       }
     })();
     return () => {
@@ -497,20 +680,12 @@ export function Dashboard({
   // Clear active DM snapshot metadata when switching conversations or using Back/Forward
   useEffect(() => {
     setActiveDmMessages([]);
+    setActiveGroupMessages([]);
     setActiveDmFingerprint(null);
     setActiveDmPeerHasKey(true);
   }, [activeConversationId]);
 
   // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
-  // Register device session heartbeat & auto-logout if revoked from another device
-  useEffect(() => {
-    if (!authVerified || !profile.uid) return;
-    return startDeviceSessionHeartbeat(() => {
-      emitUiHint("Session revoked", "This device was disconnected from another device.", "warning");
-      void onLogout();
-    });
-  }, [authVerified, profile.uid, onLogout]);
-
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) return;
     const unsubscribe = subscribeSelfMessages(
@@ -535,6 +710,7 @@ export function Dashboard({
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) {
       setConversations([]);
+      setConversationsLoaded(false);
       return;
     }
     const unsub = subscribeConversations(
@@ -542,18 +718,25 @@ export function Dashboard({
       vaultKey,
       (convs) => {
         setConversations(convs);
+        setConversationsLoaded(true);
       },
       (errMsg) => {
-        emitUiHint("Sync warning", errMsg, "warning");
+        emitUiHint("Connection issue", errMsg, "warning");
       },
       (nick) => {
         setSelfNickname(nick);
       }
     );
     const unsubAvatar = subscribeMyPublicAvatar(profile.uid, setMyAvatarUrl);
+    const unsubPrivacy = subscribeMyPublicPrivacy(profile.uid, (allowed) => {
+      if (getPrivacyPrefs().allowNonFriendMessages !== allowed) {
+        updatePrivacyPrefs({ allowNonFriendMessages: allowed });
+      }
+    });
     return () => {
       unsub();
       unsubAvatar();
+      unsubPrivacy();
     };
   }, [authVerified, profile.uid, vaultStatus, vaultKey]);
 
@@ -564,9 +747,16 @@ export function Dashboard({
       current.tab === entry.tab &&
       (current.view !== "dm" ||
         entry.view !== "dm" ||
-        current.conversationId === entry.conversationId);
+        current.conversationId === entry.conversationId) &&
+      (current.view !== "group" ||
+        entry.view !== "group" ||
+        current.groupId === entry.groupId);
 
     setMobileSidebarOpen(false);
+    setSettingsOpen(false);
+    setNotifPrefsOpen(false);
+    setPrivacyPrefsOpen(false);
+    setBgPrefsOpen(false);
     if (same) return;
 
     setNavState((prev) => {
@@ -576,7 +766,10 @@ export function Dashboard({
         prevCurrent.tab === entry.tab &&
         (prevCurrent.view !== "dm" ||
           entry.view !== "dm" ||
-          prevCurrent.conversationId === entry.conversationId);
+          prevCurrent.conversationId === entry.conversationId) &&
+        (prevCurrent.view !== "group" ||
+          entry.view !== "group" ||
+          prevCurrent.groupId === entry.groupId);
       if (prevSame) return prev;
       const trimmed = prev.history.slice(0, prev.index + 1);
       trimmed.push(entry);
@@ -609,6 +802,11 @@ export function Dashboard({
         navigate({ view: "friends", tab: "pending" });
       } else if (convId === "friends:all") {
         navigate({ view: "friends", tab: "all" });
+      } else if (convId.startsWith("group:")) {
+        const gid = convId.slice("group:".length).trim();
+        if (gid) navigate({ view: "group", tab, groupId: gid });
+      } else if (convId.startsWith("grp_")) {
+        navigate({ view: "group", tab, groupId: convId });
       } else {
         navigate({ view: "dm", tab, conversationId: convId });
       }
@@ -687,7 +885,7 @@ export function Dashboard({
   const handleUnlockVault = useCallback(
     async (passphrase: string) => {
       if (!vaultMeta) {
-        throw new Error("Vault metadata not loaded yet. Please retry.");
+        throw new Error("Encryption vault is still loading. Please try again.");
       }
       const key = await unlockExistingSyncVault(profile.uid, passphrase, vaultMeta, vaultKeyWrap);
       setVaultKey(key);
@@ -733,7 +931,7 @@ export function Dashboard({
   const handleGenerateRecoveryKey = useCallback(
     async (currentPassphrase: string) => {
       if (!vaultMeta) {
-        throw new Error("Vault metadata not loaded yet.");
+        throw new Error("Encryption vault is still loading. Please try again.");
       }
       const { recoveryKey, recovery, keyWrap } = await createOrRotateRecoveryKey(
         profile.uid,
@@ -775,12 +973,16 @@ export function Dashboard({
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setSettingsOpen(false);
         setNotifPrefsOpen(false);
+        setPrivacyPrefsOpen(false);
+        setBgPrefsOpen(false);
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setSettingsOpen(false);
         setNotifPrefsOpen(false);
+        setPrivacyPrefsOpen(false);
+        setBgPrefsOpen(false);
       }
     };
     window.addEventListener("mousedown", handleClickOutside);
@@ -797,7 +999,7 @@ export function Dashboard({
   // Derived friend & DM lists
   const visibleConversations = useMemo(() => {
     return conversations
-      .filter((c) => !c.hidden && c.status !== "declined")
+      .filter((c) => !c.hidden && c.status !== "declined" && c.status !== "blocked")
       .slice()
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -811,8 +1013,8 @@ export function Dashboard({
   );
 
   const onlineFriends = useMemo(
-    () => acceptedFriends.filter((c) => c.peerOnline),
-    [acceptedFriends]
+    () => (privacyPrefs.shareLastSeen ? acceptedFriends.filter((c) => c.peerOnline) : []),
+    [acceptedFriends, privacyPrefs.shareLastSeen]
   );
 
   const outgoingPending = useMemo(
@@ -829,9 +1031,13 @@ export function Dashboard({
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) {
       setGroups([]);
+      setGroupsLoaded(false);
       return;
     }
-    return subscribeGroups(profile.uid, vaultKey, setGroups);
+    return subscribeGroups(profile.uid, vaultKey, (next) => {
+      setGroups(next);
+      setGroupsLoaded(true);
+    });
   }, [authVerified, profile.uid, vaultStatus, vaultKey]);
 
   const activeGroup = useMemo(
@@ -870,6 +1076,15 @@ export function Dashboard({
     });
   }, [visibleConversations, cleanConvoQuery]);
 
+  const filteredSidebarGroups = useMemo(() => {
+    if (!cleanConvoQuery) return groups;
+    return groups.filter((g) => {
+      const name = g.name.toLowerCase();
+      const preview = (g.lastMessagePreviewText || "").toLowerCase();
+      return name.includes(cleanConvoQuery) || preview.includes(cleanConvoQuery);
+    });
+  }, [groups, cleanConvoQuery]);
+
   const canOfferDirectLookup =
     USERNAME_PATTERN.test(cleanConvoQuery) &&
     cleanConvoQuery !== profile.usernameLower &&
@@ -879,7 +1094,11 @@ export function Dashboard({
     (list: ConversationSummary[]) => {
       const q = friendsSearch.trim().replace(/^@/, "").toLowerCase();
       if (!q) return list;
-      return list.filter((c) => (c.peerProfile?.usernameLower || "").includes(q));
+      return list.filter(
+        (c) =>
+          (c.peerProfile?.usernameLower || "").includes(q) ||
+          (c.nickname || "").toLowerCase().includes(q)
+      );
     },
     [friendsSearch]
   );
@@ -915,10 +1134,20 @@ export function Dashboard({
         setOptimisticSelfMsgs((prev) => [...prev, optimistic]);
         try {
           await upsertEncryptedSelfMessage(profile.uid, vaultKey, optimistic, true);
+          await removeOutboxMessage(profile.uid, msgId);
         } catch (err) {
           setOptimisticSelfMsgs((prev) =>
             prev.map((m) => (m.id === msgId ? { ...m, deliveryStatus: "error" } : m))
           );
+          await enqueueOutboxMessage(profile.uid, vaultKey, {
+            id: msgId,
+            kind: "self",
+            threadId: "self",
+            text,
+            replyTo,
+            createdAtMs: nowMs,
+            timestamp,
+          });
           throw err;
         }
         return;
@@ -967,15 +1196,124 @@ export function Dashboard({
       );
       try {
         await upsertEncryptedSelfMessage(profile.uid, vaultKey, msg, true);
+        await removeOutboxMessage(profile.uid, msg.id);
       } catch (err) {
         setOptimisticSelfMsgs((prev) =>
           prev.map((m) => (m.id === msg.id ? { ...m, deliveryStatus: "error" } : m))
         );
-        emitUiHint("Retry failed", err instanceof Error ? err.message : "Could not send message.", "warning");
+        emitUiHint("Retry failed", toUserErrorMessage(err, "Could not send message."), "warning");
       }
     },
     [profile.uid, vaultKey]
   );
+
+  // Hydrate persistent encrypted offline outbox for Self Space & auto-retry on reconnect.
+  useEffect(() => {
+    if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) return;
+    let alive = true;
+    const replaySelfOutbox = async () => {
+      const saved = await listOutboxMessages(profile.uid, vaultKey, {
+        kind: "self",
+        threadId: "self",
+      });
+      if (!alive || saved.length === 0) return;
+      setOptimisticSelfMsgs((prev) => {
+        const known = new Set(prev.map((m) => m.id));
+        const added: SelfMessage[] = saved
+          .filter((s) => !known.has(s.id))
+          .map((s) => ({
+            id: s.id,
+            text: s.text,
+            timestamp: s.timestamp,
+            createdAt: new Date(s.createdAtMs).toISOString(),
+            createdAtMs: s.createdAtMs,
+            replyTo: s.replyTo,
+            deliveryStatus: "error",
+          }));
+        return added.length > 0 ? [...prev, ...added] : prev;
+      });
+      if (navigator.onLine) {
+        for (const s of saved) {
+          const msg: SelfMessage = {
+            id: s.id,
+            text: s.text,
+            timestamp: s.timestamp,
+            createdAt: new Date(s.createdAtMs).toISOString(),
+            createdAtMs: s.createdAtMs,
+            replyTo: s.replyTo,
+            deliveryStatus: "sending",
+          };
+          try {
+            await upsertEncryptedSelfMessage(profile.uid, vaultKey, msg, true);
+            await removeOutboxMessage(profile.uid, s.id);
+            if (alive) {
+              setOptimisticSelfMsgs((prev) =>
+                prev.map((m) => (m.id === s.id ? { ...m, deliveryStatus: "sending" } : m))
+              );
+            }
+          } catch {
+            // stays queued for next reconnect
+          }
+        }
+      }
+    };
+    void replaySelfOutbox();
+    const onOnline = () => {
+      void replaySelfOutbox();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      alive = false;
+      window.removeEventListener("online", onOnline);
+    };
+  }, [authVerified, vaultStatus, vaultKey, profile.uid]);
+
+  // Global background outbox drainer: flushes queued DM messages immediately
+  // even when the user isn't currently inside that DM tab when a friend accepts!
+  const bgFlushingRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) return;
+    let alive = true;
+    const flushAcceptedDms = async () => {
+      if (!navigator.onLine) return;
+      const dmItems = await listOutboxMessages(profile.uid, vaultKey, { kind: "dm" });
+      if (!alive || dmItems.length === 0) return;
+      for (const item of dmItems) {
+        if (bgFlushingRef.current.has(item.id)) continue;
+        if (activeView === "dm" && activeConversationId === item.threadId) continue;
+        const conv = conversations.find((c) => c.id === item.threadId);
+        if (!conv || !conv.peerHasKey) continue;
+        const allowed =
+          conv.status === "accepted" ||
+          (conv.status === "pending" && Boolean(conv.peerProfile?.allowNonFriendMessages));
+        if (!allowed) continue;
+        bgFlushingRef.current.add(item.id);
+        try {
+          await sendDmMessage(profile.uid, vaultKey, conv.peerUid, item.text, {
+            replyTo: item.replyTo,
+            clientMessageId: item.id,
+            isRetry: true,
+            peerPubKey: conv.peerProfile?.identityPubKey ?? undefined,
+            conversationKnownOpen: true,
+          });
+          await removeOutboxMessage(profile.uid, item.id);
+        } catch {
+          // leave in encrypted outbox for next trigger
+        } finally {
+          bgFlushingRef.current.delete(item.id);
+        }
+      }
+    };
+    void flushAcceptedDms();
+    const onOnline = () => {
+      void flushAcceptedDms();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      alive = false;
+      window.removeEventListener("online", onOnline);
+    };
+  }, [authVerified, vaultStatus, vaultKey, profile.uid, conversations, activeView, activeConversationId]);
 
   const handleEditSelfMessage = useCallback(
     async (id: string, text: string) => {
@@ -1015,6 +1353,7 @@ export function Dashboard({
   const handleDeleteSelfMessage = useCallback(
     async (msg: SelfMessage) => {
       setOptimisticSelfMsgs((prev) => prev.filter((m) => m.id !== msg.id));
+      await removeOutboxMessage(profile.uid, msg.id).catch(() => undefined);
       await deleteEncryptedSelfMessage(profile.uid, msg);
     },
     [profile.uid]
@@ -1052,7 +1391,7 @@ export function Dashboard({
         setConvoQuery("");
         navigate({ view: "dm", tab: friendsTab, conversationId: convId });
       } catch (err) {
-        emitUiHint("Could not start chat", err instanceof Error ? err.message : "Try again.", "warning");
+        emitUiHint("Could not start chat", toUserErrorMessage(err, "Try again."), "warning");
       }
     },
     [profile.uid, vaultStatus, vaultKey, navigate, friendsTab]
@@ -1069,7 +1408,7 @@ export function Dashboard({
       }
       await startDmWithProfile(found);
     } catch (err) {
-      emitUiHint("Lookup failed", err instanceof Error ? err.message : "Could not search user.", "warning");
+      emitUiHint("Lookup failed", toUserErrorMessage(err, "Could not search user."), "warning");
     } finally {
       setSidebarLookupBusy(false);
     }
@@ -1100,7 +1439,7 @@ export function Dashboard({
         setLookupResult(found);
       }
     } catch (err) {
-      setLookupError(err instanceof Error ? err.message : "Could not look up username.");
+      setLookupError(toUserErrorMessage(err, "Could not look up username."));
     } finally {
       setLookupBusy(false);
     }
@@ -1116,10 +1455,13 @@ export function Dashboard({
     setAddFriendNotice(null);
     try {
       const res = await sendFriendRequest(profile.uid, vaultKey, { uid: peer.uid });
-      setAddFriendNotice(`Request sent to @${res.peer.username}! You can also message them immediately.`);
+      emitUiHint(
+        "Request sent",
+        `Request sent to @${res.peer.username}. Messages you send will stay queued until they accept.`
+      );
       navigate({ view: "dm", tab: "pending", conversationId: res.conversationId });
     } catch (err) {
-      setLookupError(err instanceof Error ? err.message : "Could not send request.");
+      setLookupError(toUserErrorMessage(err, "Could not send request."));
     } finally {
       setLookupBusy(false);
     }
@@ -1148,7 +1490,7 @@ export function Dashboard({
         } else if (status === "denied") {
           setNotifPermissionGranted(false);
           setNotifPermHint(
-            "Blocked by OS/WebView settings. In-app toasts & chimes remain active."
+            "Notifications are turned off in your device settings. You'll still see alerts inside Nexus."
           );
           emitUiHint(
             "Notifications blocked",
@@ -1158,7 +1500,7 @@ export function Dashboard({
         } else if (status === "unsupported") {
           setNotifPermissionGranted(false);
           setNotifPermHint("System alerts unavailable here — in-app toasts stay active.");
-          emitUiHint("In-app alerts active", "This desktop runtime uses in-app toasts instead.");
+          emitUiHint("In-app alerts active", "Alerts will appear inside Nexus while it's open.");
         } else {
           setNotifPermissionGranted(getNotificationPermissionState() === "granted");
           setNotifPermHint(
@@ -1190,7 +1532,7 @@ export function Dashboard({
             label={conv.nickname || uname}
             src={conv.peerProfile?.avatarDataUrl}
             className="dash-avatar dash-avatar--sm dash-avatar--on-card"
-            online={conv.peerOnline}
+            online={privacyPrefs.shareLastSeen && conv.peerOnline}
           />
           <div className="dash-friend-row-copy">
             <span className="dash-friend-row-name">
@@ -1202,9 +1544,11 @@ export function Dashboard({
                 ? `@${uname} · Incoming request`
                 : variant === "pending"
                   ? `@${uname} · Request pending`
-                  : conv.peerOnline
-                    ? "Online"
-                    : formatLastSeen(conv.peerLastSeenAt)}
+                  : !privacyPrefs.shareLastSeen
+                    ? `@${uname}`
+                    : conv.peerOnline
+                      ? "Online"
+                      : formatLastSeen(conv.peerLastSeenAt)}
             </span>
           </div>
         </button>
@@ -1217,7 +1561,7 @@ export function Dashboard({
                 className="dash-primary-pill dash-primary-pill--sm"
                 onClick={() =>
                   void acceptRequest(profile.uid, conv.id).catch((e) =>
-                    emitUiHint("Error", e instanceof Error ? e.message : "Could not accept.", "warning")
+                    emitUiHint("Error", toUserErrorMessage(e, "Could not accept."), "warning")
                   )
                 }
               >
@@ -1228,7 +1572,7 @@ export function Dashboard({
                 className="dash-pill-secondary dash-pill-secondary--sm"
                 onClick={() =>
                   void declineRequest(profile.uid, conv.id).catch((e) =>
-                    emitUiHint("Error", e instanceof Error ? e.message : "Could not decline.", "warning")
+                    emitUiHint("Error", toUserErrorMessage(e, "Could not decline."), "warning")
                   )
                 }
               >
@@ -1256,7 +1600,9 @@ export function Dashboard({
       ? true
       : activeView === "me"
         ? savedSpaceOpen
-        : dmInfoOpen;
+        : activeView === "group"
+          ? groupInfoOpen
+          : dmInfoOpen;
 
   return (
     <div
@@ -1376,7 +1722,13 @@ export function Dashboard({
               )}
             </button>
             <span className="dash-topbar-util-sep" aria-hidden="true" />
-            <button type="button" className="dash-icon-btn dash-icon-btn--sq" aria-label="Help" title="Help">
+            <button
+              type="button"
+              className="dash-icon-btn dash-icon-btn--sq"
+              aria-label={isAndroidClient() ? "Help" : "Help and shortcuts"}
+              title={isAndroidClient() ? "Help" : "Help & Shortcuts"}
+              onClick={() => setHelpModalOpen(true)}
+            >
               <HelpCircle size={15} strokeWidth={1.9} />
             </button>
           </div>
@@ -1440,11 +1792,23 @@ export function Dashboard({
                   e.preventDefault();
                   if (canOfferDirectLookup) {
                     void handleSidebarDirectLookup();
+                  } else if (filteredSidebarGroups.length > 0 && cleanConvoQuery && filteredSidebarConvos.length === 0) {
+                    navigate({
+                      view: "group",
+                      tab: friendsTab,
+                      groupId: filteredSidebarGroups[0].id,
+                    });
                   } else if (filteredSidebarConvos.length > 0 && cleanConvoQuery) {
                     navigate({
                       view: "dm",
                       tab: friendsTab,
                       conversationId: filteredSidebarConvos[0].id,
+                    });
+                  } else if (filteredSidebarGroups.length > 0 && cleanConvoQuery) {
+                    navigate({
+                      view: "group",
+                      tab: friendsTab,
+                      groupId: filteredSidebarGroups[0].id,
                     });
                   } else if (showSelfDmRow) {
                     navigate({ view: "me", tab: friendsTab });
@@ -1562,37 +1926,18 @@ export function Dashboard({
                     );
                   })()}
 
-                  {groups.map((grp) => {
-                    const isActive = activeView === "group" && activeGroupId === grp.id;
-                    const gPreview = grp.lastMessagePreviewText || `${grp.memberUids.length} members`;
-                    return (
-                      <button
-                        key={grp.id}
-                        type="button"
-                        className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
-                        onClick={() =>
-                          navigate({ view: "group", tab: friendsTab, groupId: grp.id })
-                        }
-                      >
-                        <div className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}>
-                          <Users size={13.5} strokeWidth={2} />
-                        </div>
-                        <div className="dash-dm-item-col">
-                          <div className="dash-dm-item-top">
-                            <span className="dash-dm-item-name">{grp.name}</span>
-                            {grp.lastMessageAt > 0 && (
-                              <span className="dash-dm-item-time">
-                                {formatShortTime(grp.lastMessageAt)}
-                              </span>
-                            )}
-                          </div>
-                          <div className="dash-dm-item-bottom">
-                            <span className="dash-dm-item-preview">{gPreview}</span>
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
+                  {filteredSidebarGroups.map((grp) => (
+                    <GroupSidebarRow
+                      key={grp.id}
+                      myUid={profile.uid}
+                      group={grp}
+                      override={groupPreviewOverrides[grp.id]}
+                      isActive={activeView === "group" && activeGroupId === grp.id}
+                      onSelect={() =>
+                        navigate({ view: "group", tab: friendsTab, groupId: grp.id })
+                      }
+                    />
+                  ))}
 
                   {filteredSidebarConvos.map((conv) => {
                     const uname = conv.peerProfile?.username || "User";
@@ -1616,7 +1961,7 @@ export function Dashboard({
                           label={conv.nickname || uname}
                           src={conv.peerProfile?.avatarDataUrl}
                           className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                          online={conv.peerOnline}
+                          online={privacyPrefs.shareLastSeen && conv.peerOnline}
                         />
                         <div className="dash-dm-item-col">
                           <div className="dash-dm-item-top">
@@ -1630,31 +1975,42 @@ export function Dashboard({
                           </div>
                           <div className="dash-dm-item-bottom">
                             {conv.lastMessageAt > 0 &&
-                              conv.lastMessageSenderUid === profile.uid && (
-                                <span
-                                  className={`dash-dm-sidebar-tick ${
-                                    conv.peerLastReadAt >= conv.lastMessageAt
-                                      ? "is-read"
-                                      : conv.peerLastDeliveredAt >= conv.lastMessageAt
-                                        ? "is-delivered"
-                                        : "is-sent"
-                                  }`}
-                                  aria-label={
-                                    conv.peerLastReadAt >= conv.lastMessageAt
-                                      ? "Read"
-                                      : conv.peerLastDeliveredAt >= conv.lastMessageAt
-                                        ? "Delivered"
-                                        : "Sent"
-                                  }
-                                >
-                                  {conv.peerLastReadAt >= conv.lastMessageAt ||
-                                  conv.peerLastDeliveredAt >= conv.lastMessageAt ? (
-                                    <CheckCheck size={12} strokeWidth={2.2} />
-                                  ) : (
-                                    <Check size={11.5} strokeWidth={2.2} />
-                                  )}
-                                </span>
-                              )}
+                              conv.lastMessageSenderUid === profile.uid && (() => {
+                                const isSideRead =
+                                  privacyPrefs.readReceiptsEnabled &&
+                                  conv.peerLastReadAt >= conv.lastMessageAt;
+                                const isSideDelivered =
+                                  !isSideRead &&
+                                  conv.peerLastDeliveredAt >= conv.lastMessageAt;
+                                const stateCls = isSideRead
+                                  ? "is-read"
+                                  : isSideDelivered
+                                    ? "is-delivered"
+                                    : "is-sent";
+                                const labelTxt = isSideRead
+                                  ? "Read"
+                                  : isSideDelivered
+                                    ? "Delivered"
+                                    : "Sent";
+                                return (
+                                  <span
+                                    className={`dash-dm-sidebar-tick ${stateCls}`}
+                                    aria-label={labelTxt}
+                                  >
+                                    {privacyPrefs.readReceiptStyle === "dots" ||
+                                    privacyPrefs.readReceiptStyle === "line" ? (
+                                      <span
+                                        className={`nx-receipt-inline-mark is-${privacyPrefs.readReceiptStyle} ${stateCls}`}
+                                        aria-hidden="true"
+                                      />
+                                    ) : isSideRead || isSideDelivered ? (
+                                      <CheckCheck size={12} strokeWidth={2.2} />
+                                    ) : (
+                                      <Check size={11.5} strokeWidth={2.2} />
+                                    )}
+                                  </span>
+                                );
+                              })()}
                             <span className="dash-dm-item-preview">{preview}</span>
                             {conv.muted && (
                               <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
@@ -1668,7 +2024,10 @@ export function Dashboard({
                     );
                   })}
 
-                  {!showSelfDmRow && filteredSidebarConvos.length === 0 && !canOfferDirectLookup && (
+                  {!showSelfDmRow &&
+                    filteredSidebarConvos.length === 0 &&
+                    filteredSidebarGroups.length === 0 &&
+                    !canOfferDirectLookup && (
                     <p className="dash-dm-no-match">
                       No match. Type a username (3–20 chars) to start a new DM.
                     </p>
@@ -1687,6 +2046,8 @@ export function Dashboard({
                     onClick={() => {
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
                       setMobileSidebarOpen(false);
                       setAccountSettingsTab("username");
                     }}
@@ -1701,6 +2062,24 @@ export function Dashboard({
                     onClick={() => {
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setAccountSettingsTab("email");
+                    }}
+                  >
+                    <Mail size={14} strokeWidth={2} />
+                    <span>Change Email</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
                       setMobileSidebarOpen(false);
                       setAccountSettingsTab("password");
                     }}
@@ -1714,6 +2093,9 @@ export function Dashboard({
                     className="dash-popover-btn dash-popover-btn--left"
                     onClick={() => {
                       setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
                       setFreshRecoveryKey(null);
                       setRecoveryModalOpen(true);
                     }}
@@ -1853,9 +2235,214 @@ export function Dashboard({
                   <button
                     type="button"
                     className="dash-popover-btn dash-popover-btn--left"
+                    aria-expanded={privacyPrefsOpen}
+                    onClick={() => setPrivacyPrefsOpen((p) => !p)}
+                  >
+                    <ShieldCheck size={14} strokeWidth={2} />
+                    <span>{isAndroidClient() ? "Privacy" : "Privacy & Downloads"}</span>
+                  </button>
+
+                  {privacyPrefsOpen && (
+                    <div className="dash-notif-prefs-box">
+                      <label className="dash-pref-toggle">
+                        <span>Read receipts</span>
+                        <input
+                          type="checkbox"
+                          checked={privacyPrefs.readReceiptsEnabled}
+                          onChange={(e) =>
+                            updatePrivacyPrefs({ readReceiptsEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${privacyPrefs.readReceiptsEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+                      <div className="nx-receipt-style-section" role="radiogroup" aria-label="Read receipt style">
+                        <span className="nx-receipt-style-label">Receipt style</span>
+                        <div className="nx-receipt-style-grid">
+                          {(
+                            [
+                              { id: "ticks", label: "Ticks" },
+                              { id: "dots", label: "Dots" },
+                              { id: "line", label: "Line" },
+                            ] as Array<{ id: ReadReceiptStyle; label: string }>
+                          ).map((opt) => {
+                            const active = privacyPrefs.readReceiptStyle === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                className={`nx-receipt-style-card ${active ? "is-active" : ""}`}
+                                onClick={() => updatePrivacyPrefs({ readReceiptStyle: opt.id })}
+                              >
+                                <span className="nx-receipt-style-preview" aria-hidden="true">
+                                  {opt.id === "ticks" ? (
+                                    <>
+                                      <CheckCheck size={12} strokeWidth={2.3} className="is-read-col" />
+                                      <CheckCheck size={12} strokeWidth={2.2} className="is-sent-col" />
+                                    </>
+                                  ) : opt.id === "dots" ? (
+                                    <span className="nx-receipt-stack">
+                                      <span className="nx-receipt-stack-row">
+                                        <span className="nx-receipt-mini-dot is-read" />
+                                        <span className="nx-receipt-bar-skel" />
+                                      </span>
+                                      <span className="nx-receipt-stack-row">
+                                        <span className="nx-receipt-mini-dot is-sent" />
+                                        <span className="nx-receipt-bar-skel is-short" />
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="nx-receipt-stack">
+                                      <span className="nx-receipt-stack-row">
+                                        <span className="nx-receipt-mini-line is-read" />
+                                        <span className="nx-receipt-bar-skel" />
+                                      </span>
+                                      <span className="nx-receipt-stack-row">
+                                        <span className="nx-receipt-mini-line is-sent" />
+                                        <span className="nx-receipt-bar-skel is-short" />
+                                      </span>
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="nx-receipt-style-name">{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <label className="dash-pref-toggle">
+                        <span>Typing indicator</span>
+                        <input
+                          type="checkbox"
+                          checked={privacyPrefs.typingIndicatorsEnabled}
+                          onChange={(e) =>
+                            updatePrivacyPrefs({ typingIndicatorsEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${privacyPrefs.typingIndicatorsEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+                      <label className="dash-pref-toggle">
+                        <span>Share last seen</span>
+                        <input
+                          type="checkbox"
+                          checked={privacyPrefs.shareLastSeen}
+                          onChange={(e) =>
+                            updatePrivacyPrefs({ shareLastSeen: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${privacyPrefs.shareLastSeen ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+                      <label className="dash-pref-toggle">
+                        <span>Allow non-friend messages</span>
+                        <input
+                          type="checkbox"
+                          checked={privacyPrefs.allowNonFriendMessages}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            updatePrivacyPrefs({ allowNonFriendMessages: next });
+                            void updateMyNonFriendSetting(
+                              profile.uid,
+                              profile.username,
+                              profile.usernameLower,
+                              next
+                            ).catch((err) => {
+                              updatePrivacyPrefs({ allowNonFriendMessages: !next });
+                              emitUiHint(
+                                "Privacy sync failed",
+                                toUserErrorMessage(err, "Could not update setting."),
+                                "warning"
+                              );
+                            });
+                          }}
+                        />
+                        <span className={`dash-toggle-track ${privacyPrefs.allowNonFriendMessages ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+                      <span className="nx-privacy-mutual-note">
+                        {privacyPrefs.allowNonFriendMessages
+                          ? "Non-friends can message you before you accept."
+                          : "Only accepted friends can send; others stay queued until accepted."}
+                      </span>
+                      <label className="dash-pref-toggle">
+                        <span>Link previews (proxied)</span>
+                        <input
+                          type="checkbox"
+                          checked={privacyPrefs.linkPreviewsEnabled}
+                          onChange={(e) =>
+                            updatePrivacyPrefs({ linkPreviewsEnabled: e.target.checked })
+                          }
+                        />
+                        <span className={`dash-toggle-track ${privacyPrefs.linkPreviewsEnabled ? "is-on" : ""}`}>
+                          <span className="dash-toggle-thumb" />
+                        </span>
+                      </label>
+                      <span className="nx-privacy-mutual-note">
+                        Mutual: turning receipts, typing, or last seen off hides it both ways. Link previews and preview images are opt-in and proxied through Nexus so sites never see your IP.
+                      </span>
+                      {isDesktopTauri && (
+                        <>
+                          <button
+                            type="button"
+                            className="dash-pref-perm-btn"
+                            onClick={() => void pickDefaultDownloadFolder()}
+                          >
+                            {privacyPrefs.defaultDownloadFolder
+                              ? "Change download folder"
+                              : "Set default download folder"}
+                          </button>
+                          {privacyPrefs.defaultDownloadFolder && (
+                            <div className="nx-dl-folder-meta">
+                              <span title={privacyPrefs.defaultDownloadFolder}>
+                                {privacyPrefs.defaultDownloadFolder}
+                              </span>
+                              <button
+                                type="button"
+                                className="dash-icon-btn"
+                                style={{ marginLeft: 4 }}
+                                title="Ask where to save every time"
+                                onClick={() => updatePrivacyPrefs({ defaultDownloadFolder: null })}
+                              >
+                                <X size={11} strokeWidth={2} />
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
                     onClick={() => {
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
+                      setMobileSidebarOpen(false);
+                      setBlockedModalOpen(true);
+                    }}
+                  >
+                    <ShieldOff size={14} strokeWidth={2} />
+                    <span>Blocked Users</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="dash-popover-btn dash-popover-btn--left"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
                       setMobileSidebarOpen(false);
                       setDevicesModalOpen(true);
                     }}
@@ -1871,6 +2458,8 @@ export function Dashboard({
                       onClick={() => {
                         setSettingsOpen(false);
                         setNotifPrefsOpen(false);
+                        setPrivacyPrefsOpen(false);
+                        setBgPrefsOpen(false);
                         setMobileSidebarOpen(false);
                         setQrScannerOpen(true);
                       }}
@@ -1921,6 +2510,18 @@ export function Dashboard({
                               <span>Stop everywhere on close</span>
                             </span>
                           </button>
+
+                          <label className="dash-pref-toggle" style={{ marginTop: 4 }}>
+                            <span>Launch on startup</span>
+                            <input
+                              type="checkbox"
+                              checked={launchOnStartup}
+                              onChange={(e) => handleToggleLaunchOnStartup(e.target.checked)}
+                            />
+                            <span className={`dash-toggle-track ${launchOnStartup ? "is-on" : ""}`}>
+                              <span className="dash-toggle-thumb" />
+                            </span>
+                          </label>
                         </div>
                       )}
                     </>
@@ -1934,6 +2535,7 @@ export function Dashboard({
                     onClick={() => {
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
                       setBgPrefsOpen(false);
                       setMobileSidebarOpen(false);
                       setUpdateModalOpen(true);
@@ -1965,6 +2567,8 @@ export function Dashboard({
                     onClick={() => {
                       setSettingsOpen(false);
                       setNotifPrefsOpen(false);
+                      setPrivacyPrefsOpen(false);
+                      setBgPrefsOpen(false);
                       setMobileSidebarOpen(false);
                       setDeleteModalOpen(true);
                     }}
@@ -1982,13 +2586,15 @@ export function Dashboard({
                     label={displayName}
                     src={myAvatarUrl}
                     className="dash-avatar dash-avatar--sm dash-avatar--solid-white"
-                    online
+                    online={isOnline && privacyPrefs.shareLastSeen}
                     ariaLabel="Edit profile picture"
                     onClick={() => setAvatarModalOpen(true)}
                   />
                   <div className="dash-user-text">
                     <span className="dash-user-name">{displayName}</span>
-                    <span className="dash-user-status">Online</span>
+                    <span className="dash-user-status">
+                      {!isOnline ? "Offline" : privacyPrefs.shareLastSeen ? "Online" : "Private"}
+                    </span>
                   </div>
                 </div>
 
@@ -2037,7 +2643,8 @@ export function Dashboard({
         {/* 3 & 4. Main Workspace + Right Context Drawer */}
         <div className="dash-stage-wrap">
           <main className="dash-main">
-            {vaultStatus === "needs_setup" ||
+            {vaultStatus === "checking" ||
+            vaultStatus === "needs_setup" ||
             vaultStatus === "needs_unlock" ||
             vaultStatus === "error" ? (
               <VaultGatePanel
@@ -2336,16 +2943,18 @@ export function Dashboard({
                     {lookupResult && (
                       <article className="dash-lookup-card">
                         <div className="dash-lookup-card-left">
-                          <div className="dash-avatar dash-avatar--lg dash-avatar--on-card">
-                            <span>{lookupResult.username.charAt(0).toUpperCase()}</span>
-                          </div>
+                          <Avatar
+                            label={lookupResult.username}
+                            src={lookupResult.avatarDataUrl}
+                            className="dash-avatar dash-avatar--lg dash-avatar--on-card"
+                          />
                           <div className="dash-lookup-card-meta">
                             <h3>@{lookupResult.username}</h3>
                             <span className="dash-lookup-key-status">
                               {lookupResult.identityPubKey ? (
                                 <>
                                   <ShieldCheck size={12} strokeWidth={2.2} />
-                                  <span>E2EE ready</span>
+                                  <span>Encrypted chat ready</span>
                                 </>
                               ) : (
                                 <>
@@ -2420,6 +3029,7 @@ export function Dashboard({
                 onTogglePin={handleTogglePin}
                 focusMessageId={focusMessageId}
                 onFocusHandled={() => setFocusMessageId(null)}
+                onForward={(txt) => setForwardText(txt)}
               />
             ) : activeView === "group" && activeGroup && vaultKey ? (
               <GroupDmView
@@ -2429,7 +3039,29 @@ export function Dashboard({
                 myAvatarUrl={myAvatarUrl}
                 group={activeGroup}
                 vaultKey={vaultKey}
+                friends={conversations}
+                infoPanelOpen={groupInfoOpen}
+                onToggleInfoPanel={() => setGroupInfoOpen((prev) => !prev)}
+                onMessagesSnapshot={setActiveGroupMessages}
+                focusMessageId={focusMessageId}
+                onFocusHandled={() => setFocusMessageId(null)}
+                onForward={(txt) => setForwardText(txt)}
                 onBack={() => navigate({ view: "friends", tab: friendsTab })}
+                onLatestMessageSync={(gid, latest) => {
+                  setGroupPreviewOverrides((prev) => {
+                    const cur = prev[gid];
+                    if (
+                      cur &&
+                      cur.msgId === latest.msgId &&
+                      cur.text === latest.text &&
+                      cur.at === latest.at &&
+                      cur.senderUid === latest.senderUid
+                    ) {
+                      return prev;
+                    }
+                    return { ...prev, [gid]: latest };
+                  });
+                }}
               />
             ) : activeConversation && vaultKey ? (
               <FriendDmView
@@ -2451,6 +3083,7 @@ export function Dashboard({
                 }}
                 focusMessageId={focusMessageId}
                 onFocusHandled={() => setFocusMessageId(null)}
+                onForward={(txt) => setForwardText(txt)}
               />
             ) : vaultStatus !== "unlocked" ? (
               <VaultGatePanel
@@ -2463,6 +3096,27 @@ export function Dashboard({
                 onResetVault={handleResetVault}
                 onRetryVault={() => setVaultAttempt((a) => a + 1)}
               />
+            ) : (activeView === "group" ? groupsLoaded : conversationsLoaded) ? (
+              <div className="dash-vault-gate">
+                <article className="dash-vault-card">
+                  <div className="dash-empty-icon-well">
+                    <MessageSquare size={18} strokeWidth={1.9} aria-hidden="true" />
+                  </div>
+                  <h2>Conversation not found</h2>
+                  <p>
+                    {activeView === "group"
+                      ? "This group may have been deleted or you are no longer a member."
+                      : "This conversation is no longer available."}
+                  </p>
+                  <button
+                    type="button"
+                    className="dash-primary-pill"
+                    onClick={() => navigate({ view: "friends", tab: "all" })}
+                  >
+                    Back to Friends
+                  </button>
+                </article>
+              </div>
             ) : (
               <div className="dash-vault-gate">
                 <div className="dash-vault-loading">
@@ -2496,14 +3150,14 @@ export function Dashboard({
                     <div className="dash-qc-handle-row">
                       <div className="dash-qc-handle-copy">
                         <span className="dash-qc-handle-name">@{profile.username}</span>
-                        <span className="dash-qc-handle-url">nexus.chat/u/{profile.username}</span>
+                        <span className="dash-qc-handle-url">Share your handle to connect</span>
                       </div>
                       <span className="dash-ci-safety-sep" aria-hidden="true" />
                       <button
                         type="button"
                         className="dash-qc-copy-btn"
-                        aria-label="Copy invite link"
-                        title="Copy handle link"
+                        aria-label="Copy handle"
+                        title="Copy handle"
                         onClick={handleCopyProfileLink}
                       >
                         {copiedHandle ? (
@@ -2561,14 +3215,36 @@ export function Dashboard({
                   }}
                   onTogglePin={(id) =>
                     void handleTogglePin(id).catch((err) => {
-                      emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+                      emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
                     })
                   }
                   onRemoveNote={(id) =>
                     void handleSaveNote(id, undefined).catch((err) => {
-                      emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
+                      emitUiHint("Note error", toUserErrorMessage(err, "Could not remove note."), "warning");
                     })
                   }
+                />
+              ) : activeView === "group" && activeGroup && vaultKey ? (
+                <GroupDmInfoPanel
+                  myUid={profile.uid}
+                  myDisplayName={displayName}
+                  myUsername={profile.username}
+                  myAvatarUrl={myAvatarUrl}
+                  group={activeGroup}
+                  vaultKey={vaultKey}
+                  friends={conversations}
+                  messages={activeGroupMessages}
+                  onClosePanel={() => setGroupInfoOpen(false)}
+                  onJumpToMessage={(id) => {
+                    setFocusMessageId(id);
+                    if (isMobileViewport() || (typeof window !== "undefined" && window.innerWidth <= 1120)) {
+                      setGroupInfoOpen(false);
+                    }
+                  }}
+                  onGroupRemoved={() => {
+                    setActiveGroupMessages([]);
+                    navigate({ view: "friends", tab: friendsTab });
+                  }}
                 />
               ) : (
                 activeConversation &&
@@ -2599,7 +3275,7 @@ export function Dashboard({
                           setConversationMutedLocal(convId, prevMuted);
                           emitUiHint(
                             "Action failed",
-                            err instanceof Error ? err.message : "Could not update mute setting.",
+                            toUserErrorMessage(err, "Could not update mute setting."),
                             "warning"
                           );
                         });
@@ -2616,12 +3292,22 @@ export function Dashboard({
                         return;
                       }
                       const action = blockedByMe
-                        ? unblockUser(profile.uid, activeConversation.id)
-                        : blockUser(profile.uid, activeConversation.id);
+                        ? unblockUser(profile.uid, activeConversation.id).then(() => {
+                            emitUiHint(
+                              "User unblocked",
+                              `Send a new friend request to reconnect with @${activeConversation.peerProfile?.username || "User"}.`
+                            );
+                          })
+                        : blockUser(profile.uid, activeConversation.id).then(() => {
+                            emitUiHint(
+                              "User blocked",
+                              `Blocked @${activeConversation.peerProfile?.username || "User"} and removed from your friends list.`
+                            );
+                          });
                       void action.catch((err) => {
                         emitUiHint(
                           "Action failed",
-                          err instanceof Error ? err.message : "Could not update block status.",
+                          toUserErrorMessage(err, "Could not update block status."),
                           "warning"
                         );
                       });
@@ -2635,7 +3321,7 @@ export function Dashboard({
                         .catch((err) => {
                           emitUiHint(
                             "Action failed",
-                            err instanceof Error ? err.message : "Could not remove friend.",
+                            toUserErrorMessage(err, "Could not remove friend."),
                             "warning"
                           );
                         });
@@ -2653,7 +3339,7 @@ export function Dashboard({
                       ).catch((err) => {
                         emitUiHint(
                           "Pin failed",
-                          err instanceof Error ? err.message : "Could not update pin.",
+                          toUserErrorMessage(err, "Could not update pin."),
                           "warning"
                         );
                       });
@@ -2668,7 +3354,7 @@ export function Dashboard({
                       ).catch((err) => {
                         emitUiHint(
                           "Note error",
-                          err instanceof Error ? err.message : "Could not remove note.",
+                          toUserErrorMessage(err, "Could not remove note."),
                           "warning"
                         );
                       });
@@ -2683,6 +3369,7 @@ export function Dashboard({
 
       {(mobileSidebarOpen ||
         (activeView === "me" && savedSpaceOpen) ||
+        (activeView === "group" && groupInfoOpen) ||
         (activeView === "dm" && dmInfoOpen)) && (
         <button
           type="button"
@@ -2691,6 +3378,7 @@ export function Dashboard({
           onClick={() => {
             setMobileSidebarOpen(false);
             if (activeView === "me" && savedSpaceOpen) setSavedSpaceOpen(false);
+            if (activeView === "group" && groupInfoOpen) setGroupInfoOpen(false);
             if (activeView === "dm" && dmInfoOpen) setDmInfoOpen(false);
           }}
         />
@@ -2806,6 +3494,149 @@ export function Dashboard({
           onApproved={(deviceLabel) => {
             setQrScannerOpen(false);
             emitUiHint("Device linked", `Signed in on ${deviceLabel}.`);
+          }}
+        />
+      )}
+
+      {helpModalOpen && (
+        <HelpModal
+          uid={profile.uid}
+          appVersion={appVersion}
+          onClose={() => setHelpModalOpen(false)}
+        />
+      )}
+
+      {blockedModalOpen && (
+        <BlockedUsersModal
+          myUid={profile.uid}
+          conversations={conversations}
+          onClose={() => setBlockedModalOpen(false)}
+          onUnblock={async (conv) => {
+            try {
+              await unblockUser(profile.uid, conv.id);
+              emitUiHint(
+                "Unblocked",
+                `@${conv.peerProfile?.username || "User"} unblocked. Send a new friend request to reconnect.`
+              );
+            } catch {
+              const msg = `Could not unblock @${conv.peerProfile?.username || "User"}. Please try again.`;
+              emitUiHint("Action failed", msg, "warning");
+              throw new Error(msg);
+            }
+          }}
+        />
+      )}
+
+      {quickSwitchOpen && (
+        <QuickSwitcherModal
+          onClose={() => setQuickSwitchOpen(false)}
+          entries={([
+            {
+              id: "me",
+              label: selfNickname?.trim() || "Me",
+              sublabel: "Saved Space",
+              kind: "me",
+              avatarUrl: myAvatarUrl,
+              onSelect: () => navigate({ view: "me", tab: friendsTab }),
+            },
+            ...conversations
+              .filter((c) => c.status === "accepted" || c.status === "pending")
+              .map(
+                (c): QuickSwitchEntry => ({
+                  id: c.id,
+                  label: c.nickname?.trim() || c.peerProfile?.username || "User",
+                  sublabel:
+                    c.status === "pending"
+                      ? c.peerProfile?.username
+                        ? `@${c.peerProfile.username} · Pending`
+                        : "Pending request"
+                      : c.peerProfile?.username
+                        ? `@${c.peerProfile.username}`
+                        : undefined,
+                  kind: "dm",
+                  avatarUrl: c.peerProfile?.avatarDataUrl ?? null,
+                  online: c.status === "accepted" && privacyPrefs.shareLastSeen && c.peerOnline,
+                  onSelect: () =>
+                    navigate({ view: "dm", tab: friendsTab, conversationId: c.id }),
+                })
+              ),
+            ...groups.map(
+              (g): QuickSwitchEntry => ({
+                id: g.id,
+                label: g.name,
+                sublabel: `${g.memberUids.length} members`,
+                kind: "group",
+                onSelect: () => navigate({ view: "group", tab: friendsTab, groupId: g.id }),
+              })
+            ),
+          ] as QuickSwitchEntry[])}
+        />
+      )}
+
+      {forwardText !== null && vaultKey && (
+        <ForwardModal
+          snippet={forwardText}
+          onClose={() => setForwardText(null)}
+          targets={([
+            {
+              id: "me",
+              label: selfNickname?.trim() || "Me",
+              sublabel: "Saved Space",
+              kind: "me",
+              avatarUrl: myAvatarUrl,
+            },
+            ...conversations
+              .filter((c) => c.status === "accepted" && c.peerHasKey)
+              .map(
+                (c): ForwardTarget => ({
+                  id: c.id,
+                  label: c.nickname?.trim() || c.peerProfile?.username || "User",
+                  sublabel: c.peerProfile?.username ? `@${c.peerProfile.username}` : undefined,
+                  kind: "dm",
+                  avatarUrl: c.peerProfile?.avatarDataUrl ?? null,
+                })
+              ),
+            ...groups
+              .filter((g) => Boolean(g.myWrappedKey))
+              .map(
+                (g): ForwardTarget => ({
+                  id: g.id,
+                  label: g.name,
+                  sublabel: `${g.memberUids.length} members`,
+                  kind: "group",
+                })
+              ),
+          ] as ForwardTarget[])}
+          onForward={async (target) => {
+            try {
+              if (target.kind === "me") {
+                await handleSendSelfMessage(forwardText, [], undefined, () => undefined);
+                emitUiHint("Forwarded", `Sent to ${target.label}.`);
+                return;
+              }
+              if (target.kind === "dm") {
+                const conv = conversations.find((c) => c.id === target.id);
+                if (!conv) {
+                  throw new Error("Conversation is no longer available.");
+                }
+                await sendDmMessage(profile.uid, vaultKey, conv.peerUid, forwardText, {
+                  peerPubKey: conv.peerProfile?.identityPubKey ?? undefined,
+                  conversationKnownOpen: true,
+                });
+                emitUiHint("Forwarded", `Sent to ${target.label}.`);
+                return;
+              }
+              const grp = groups.find((g) => g.id === target.id);
+              if (!grp || !grp.myWrappedKey) {
+                throw new Error("This group is unavailable right now.");
+              }
+              await sendGroupMessage(profile.uid, vaultKey, grp, forwardText);
+              emitUiHint("Forwarded", `Sent to ${target.label}.`);
+            } catch (err) {
+              const msg = toUserErrorMessage(err, `Could not forward to ${target.label}.`);
+              emitUiHint("Forward failed", msg, "warning");
+              throw new Error(msg);
+            }
           }}
         />
       )}

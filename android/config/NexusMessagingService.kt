@@ -1,11 +1,13 @@
 package com.spandan.nexus
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -83,6 +85,93 @@ class NexusMessagingService : FirebaseMessagingService() {
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
     const val DEFAULT_NOTIFICATION_ID = 2000
     private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,128}$")
+    private val GROUP_SENDER_PREFIX_RE = Regex("^@([A-Za-z0-9_.-]{1,32}):\\s*([\\s\\S]*)$")
+
+    fun isDebugBuild(context: Context): Boolean {
+      return (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    private fun stripLeadingSenderPrefix(body: String, sender: String): String {
+      val trimmedBody = body.trim()
+      val cleanSender = sender.trim().removePrefix("@").trim()
+      if (cleanSender.isNotEmpty()) {
+        val escaped = Regex.escape(cleanSender)
+        val exactRe = Regex("^@?$escaped:\\s*", RegexOption.IGNORE_CASE)
+        val exactStripped = trimmedBody.replaceFirst(exactRe, "").trim()
+        if (exactStripped != trimmedBody) {
+          return exactStripped
+        }
+      }
+
+      // Also handle display-name vs @handle mismatch (e.g. sender="Alice Smith", body="@alice: ...")
+      // only when the token clearly aligns with sender or the body is the server placeholder.
+      val match = GROUP_SENDER_PREFIX_RE.matchEntire(trimmedBody)
+      if (match != null) {
+        val token = match.groupValues[1].trim().lowercase()
+        val rest = match.groupValues[2].trim()
+        val compactSender = cleanSender.lowercase().replace(Regex("\\s+"), "")
+        val tokenMatchesSender = token.length >= 3 && compactSender.isNotEmpty() && (
+          compactSender.startsWith(token) || token.startsWith(compactSender)
+        )
+        if (tokenMatchesSender || rest == "New encrypted message") {
+          return rest
+        }
+      }
+      return trimmedBody
+    }
+
+    /**
+     * Resolves a clean (senderName, body) pair for group DM notifications without double
+     * `@sender:` prefixes or falling back to the group title as the sender person.
+     */
+    fun normalizeGroupNotificationText(
+      rawBody: String,
+      rawSender: String,
+      groupTitle: String
+    ): Pair<String, String> {
+      val trimmedBody = rawBody.trim()
+      val trimmedSender = rawSender.trim().removePrefix("@").trim()
+      val trimmedGroup = groupTitle.trim()
+
+      val senderIsSeparate = trimmedSender.isNotEmpty() &&
+        !trimmedSender.equals(trimmedGroup, ignoreCase = true)
+
+      if (senderIsSeparate) {
+        val cleanBody = stripLeadingSenderPrefix(trimmedBody, trimmedSender)
+        return Pair(trimmedSender, cleanBody.ifEmpty { "New encrypted message" })
+      }
+
+      // Legacy callers (e.g. 6-arg JS bridge) embed "@sender: preview" inside body.
+      val match = GROUP_SENDER_PREFIX_RE.matchEntire(trimmedBody)
+      if (match != null) {
+        val parsedSender = match.groupValues[1].trim()
+        val parsedBody = match.groupValues[2].trim().ifEmpty { "New encrypted message" }
+        return Pair(parsedSender.ifEmpty { trimmedGroup.ifEmpty { "Nexus" } }, parsedBody)
+      }
+
+      return Pair(trimmedSender.ifEmpty { trimmedGroup.ifEmpty { "Nexus" } }, trimmedBody)
+    }
+
+    fun shouldPostGroupSummary(context: Context, category: String, groupKey: String): Boolean {
+      if (category == "message" || category == "group_message") return false
+      val isFriendReq = category == "friend_request_received" ||
+        category == "friend_request_accepted" ||
+        category == "friend_request_declined" ||
+        category == "friend_request_sent"
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        return try {
+          val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+          val count = nm.activeNotifications.count { sbn ->
+            sbn.notification.group == groupKey &&
+              (sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+          }
+          count >= 2
+        } catch (_: Exception) {
+          !isFriendReq
+        }
+      }
+      return !isFriendReq
+    }
 
     private val AVATAR_PALETTES = arrayOf(
       intArrayOf(0xFF3E424D.toInt(), 0xFF1E2026.toInt()),
@@ -276,7 +365,16 @@ class NexusMessagingService : FirebaseMessagingService() {
         return
       }
       val isGroup = category == "group_message"
-      val displaySender = (if (isGroup) senderName else title).ifBlank { "Nexus" }
+      val displaySender: String
+      val messageBody: String
+      if (isGroup) {
+        val normalized = normalizeGroupNotificationText(body, senderName, title)
+        displaySender = normalized.first.ifBlank { "Nexus" }
+        messageBody = normalized.second
+      } else {
+        displaySender = title.ifBlank { "Nexus" }
+        messageBody = body
+      }
       val safeKey = target.ifEmpty {
         displaySender.lowercase().replace(Regex("[^a-z0-9_:-]"), "_").ifEmpty { "general" }
       }
@@ -311,7 +409,7 @@ class NexusMessagingService : FirebaseMessagingService() {
 
       val selfPerson = Person.Builder().setName("You").build()
       val style = NotificationCompat.MessagingStyle(selfPerson)
-        .addMessage(body.ifEmpty { "New notification" }, sentAtMs, senderPerson)
+        .addMessage(messageBody.ifEmpty { "New notification" }, sentAtMs, senderPerson)
       if (isGroup) {
         style.setConversationTitle(title).setGroupConversation(true)
       }
@@ -373,6 +471,21 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
+      val dmPrefs = context.getSharedPreferences(PREFS_DM_CHANNELS, Context.MODE_PRIVATE)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        try {
+          val manager = context.getSystemService(NotificationManager::class.java)
+          if (manager != null) {
+            for (convId in dmPrefs.all.keys) {
+              val channelId = "nexus_dm_${hashSeed(convId).toString(16)}"
+              manager.deleteNotificationChannel(channelId)
+            }
+          }
+        } catch (_: Exception) {
+          // Non-fatal
+        }
+      }
+      dmPrefs.edit().clear().apply()
       try {
         ShortcutManagerCompat.removeAllDynamicShortcuts(context)
       } catch (_: Exception) {
@@ -416,8 +529,24 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
     }
 
-    fun recordDeliveredNotifId(context: Context, convId: String, messageId: String, sentAtMs: Long) {
-      if (convId.isEmpty() || messageId.isEmpty()) return
+    fun recordDeliveredNotifId(
+      context: Context,
+      convId: String,
+      messageId: String,
+      sentAtMs: Long,
+      category: String = "message"
+    ) {
+      val cleanConv = convId.trim()
+      if (cleanConv.isEmpty()) return
+      val entryKey = when (category) {
+        "friend_request_received" -> "req-in:$cleanConv"
+        "friend_request_accepted" -> "req-acc:$cleanConv"
+        "friend_request_declined" -> "req-dec:$cleanConv"
+        else -> {
+          if (messageId.isEmpty()) return
+          "$cleanConv:$messageId"
+        }
+      }
       try {
         val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
         val arr = try {
@@ -425,14 +554,19 @@ class NexusMessagingService : FirebaseMessagingService() {
         } catch (_: Exception) {
           JSONArray()
         }
-        val entryKey = "$convId:$messageId"
         val next = JSONArray()
         for (i in 0 until arr.length()) {
           val obj = arr.optJSONObject(i) ?: continue
           if (obj.optString("k") == entryKey) continue
           next.put(obj)
         }
-        next.put(JSONObject().put("k", entryKey).put("c", convId).put("t", sentAtMs))
+        next.put(
+          JSONObject()
+            .put("k", entryKey)
+            .put("c", cleanConv)
+            .put("cat", category)
+            .put("t", sentAtMs)
+        )
         val trimmed = JSONArray()
         val start = (next.length() - MAX_DELIVERED_IDS).coerceAtLeast(0)
         for (i in start until next.length()) {
@@ -458,7 +592,8 @@ class NexusMessagingService : FirebaseMessagingService() {
       conversationId: String,
       messageId: String,
       sentAtMs: Long,
-      token: String
+      token: String,
+      includeConvInLog: Boolean
     ) {
       if (recipientUid.isEmpty() || conversationId.isEmpty() || messageId.isEmpty() || token.length != 64) {
         return
@@ -476,8 +611,9 @@ class NexusMessagingService : FirebaseMessagingService() {
         conn = (URL(ACK_ENDPOINT).openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
           doOutput = true
-          connectTimeout = 3000
-          readTimeout = 4000
+          // Bounded under 4.5s total so running after manager.notify() keeps FCM's wake lock alive.
+          connectTimeout = 2000
+          readTimeout = 2500
           setRequestProperty("Content-Type", "application/json")
         }
         OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -485,7 +621,11 @@ class NexusMessagingService : FirebaseMessagingService() {
           writer.flush()
         }
         val code = conn.responseCode
-        Log.i(TAG, "Background delivery ack HTTP $code (conv=$conversationId)")
+        if (includeConvInLog) {
+          Log.i(TAG, "Background delivery ack HTTP $code (conv=$conversationId)")
+        } else {
+          Log.i(TAG, "Background delivery ack HTTP $code")
+        }
       } catch (e: Exception) {
         Log.w(TAG, "Background delivery ack skipped: ${e.message}")
       } finally {
@@ -499,8 +639,18 @@ class NexusMessagingService : FirebaseMessagingService() {
       sentAtMs: Long,
       messageId: String = ""
     ): Int {
-      val key = messageId.trim().ifEmpty { sentAtMs.toString() }
-      val seed = "$category:$target:$key"
+      // Friend-request lifecycle notifications map to a single stable ID per (category, target)
+      // so a reopen/retry replaces the existing shade card instead of stacking duplicates.
+      val seed = when (category) {
+        "friend_request_received",
+        "friend_request_accepted",
+        "friend_request_declined",
+        "friend_request_sent" -> "$category:$target"
+        else -> {
+          val key = messageId.trim().ifEmpty { sentAtMs.toString() }
+          "$category:$target:$key"
+        }
+      }
       return (seed.hashCode() and 0x7FFFFFFF).coerceAtLeast(DEFAULT_NOTIFICATION_ID + 1)
     }
 
@@ -601,7 +751,11 @@ class NexusMessagingService : FirebaseMessagingService() {
         }
         return channelId
       } catch (e: Exception) {
-        Log.w(TAG, "Failed to create DM channel for $cleanId: ${e.message}")
+        if (isDebugBuild(context)) {
+          Log.w(TAG, "Failed to create DM channel for $cleanId: ${e.message}")
+        } else {
+          Log.w(TAG, "Failed to create DM channel: ${e.message}")
+        }
         return CHANNEL_MESSAGES
       }
     }
@@ -746,159 +900,185 @@ class NexusMessagingService : FirebaseMessagingService() {
       ?: System.currentTimeMillis()
     val messageId = (data["messageId"] ?: remoteMessage.messageId ?: "").trim()
 
-    // Always ack delivery immediately on message arrival (even if muted or killed),
-    // matching WhatsApp's double grey tick whenever the phone has internet!
-    if (category == "message") {
-      val recipientUid = (data["recipientUid"] ?: "").trim()
-      val ackToken = (data["deliveryAckToken"] ?: "").trim().lowercase()
-      if (recipientUid.isNotEmpty() && ackToken.length == 64 && messageId.isNotEmpty()) {
-        postDeliveryAck(recipientUid, conversationId, messageId, sentAtMs, ackToken)
-      }
-    }
-
-    if (!shouldDisplayNotification(applicationContext, category, safeTarget)) {
-      Log.i(TAG, "Skipped push by user prefs (category=$category)")
-      return
-    }
-
-    if (!hasNotificationPermission(applicationContext)) {
-      Log.w(TAG, "POST_NOTIFICATIONS not granted; dropping push alert")
-      return
-    }
-
-    // Record immediately so opening the app never fires a 2nd duplicate notification.
-    if (messageId.isNotEmpty()) {
-      recordDeliveredNotifId(applicationContext, conversationId, messageId, sentAtMs)
-    }
-
-    // If the app is actively foregrounded & viewing that exact conversation, let the in-app UI handle it
-    if (
-      category == "message" &&
-      safeTarget.isNotEmpty() &&
-      MainActivity.isForegroundOnConversation(safeTarget)
-    ) {
-      return
-    }
-
-    ensureChannels(applicationContext)
-
-    val cachedDisplayName = if (category == "message") {
-      loadConversationDisplayName(applicationContext, conversationId.ifEmpty { safeTarget })
-    } else {
-      null
-    }
-    val title = cachedDisplayName
-      ?: (data["title"] ?: "Nexus").trim().take(120).ifEmpty { "Nexus" }
-    val senderName = cachedDisplayName
-      ?: (data["senderName"] ?: title).trim()
-    var body = (data["body"] ?: "New notification").trim().take(500)
-
-    if (category == "message" && shouldShowPreview(applicationContext)) {
-      val encIv = (data["encIv"] ?: "").trim()
-      val encCt = (data["encCt"] ?: "").trim()
-      val decrypted = decryptPreviewLocally(applicationContext, conversationId, encIv, encCt)
-      if (!decrypted.isNullOrEmpty()) {
-        body = decrypted.take(500)
-      }
-    }
-
-    val channelId = when (category) {
-      "friend_request_received" -> CHANNEL_REQUESTS
-      "friend_request_accepted", "friend_request_sent", "friend_request_declined", "system" -> CHANNEL_SOCIAL
-      "message", "group_message" -> getOrCreateConversationChannel(
-        applicationContext,
-        conversationId.ifEmpty { safeTarget },
-        if (category == "group_message") title else senderName
-      )
-      else -> CHANNEL_MESSAGES
-    }
-    val notifCategory = when (category) {
-      "friend_request_received", "friend_request_accepted", "friend_request_sent", "friend_request_declined" ->
-        NotificationCompat.CATEGORY_SOCIAL
-      "system" -> NotificationCompat.CATEGORY_STATUS
-      else -> NotificationCompat.CATEGORY_MESSAGE
-    }
-    val priority = if (channelId == CHANNEL_SOCIAL) {
-      NotificationCompat.PRIORITY_DEFAULT
-    } else {
-      NotificationCompat.PRIORITY_HIGH
-    }
-    val smallIcon = R.drawable.ic_stat_nexus
-
-    val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
-    val groupKey = "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
-
-    val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
-      action = ACTION_OPEN_CONVERSATION
-      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
-      if (safeTarget.isNotEmpty()) {
-        putExtra(EXTRA_CONVERSATION_ID, safeTarget)
-      }
-    }
-
-    val pendingIntent = PendingIntent.getActivity(
-      applicationContext,
-      notificationId,
-      openIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-    )
-
-    val avatarBmp = renderAvatarBitmap(
-      senderName,
-      category,
-      loadConversationAvatar(applicationContext, conversationId)
-    )
-    val builder = NotificationCompat.Builder(applicationContext, channelId)
-      .setSmallIcon(smallIcon)
-      .setContentTitle(title)
-      .setContentText(body)
-      .setColor(NOTIFICATION_ACCENT_COLOR)
-      .setCategory(notifCategory)
-      .setPriority(priority)
-      .setWhen(sentAtMs)
-      .setShowWhen(true)
-      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-      .setAutoCancel(true)
-      .setContentIntent(pendingIntent)
-
-    if (category != "message" && category != "group_message") {
-      builder.setSubText(resolveSubText(category)).setGroup(groupKey)
-    }
-
-    applyNotificationStyle(
-      context = applicationContext,
-      builder = builder,
-      category = category,
-      title = title,
-      body = body,
-      senderName = senderName,
-      target = safeTarget,
-      sentAtMs = sentAtMs,
-      avatarBmp = avatarBmp,
-      openIntent = openIntent
-    )
+    val debugBuild = isDebugBuild(applicationContext)
+    val ackRecipientUid = (data["recipientUid"] ?: "").trim()
+    val ackToken = (data["deliveryAckToken"] ?: "").trim().lowercase()
+    val shouldAck = category == "message" &&
+      ackRecipientUid.isNotEmpty() &&
+      ackToken.length == 64 &&
+      messageId.isNotEmpty()
 
     try {
-      val manager = NotificationManagerCompat.from(applicationContext)
-      manager.notify(notificationId, builder.build())
+      if (!shouldDisplayNotification(applicationContext, category, safeTarget)) {
+        Log.i(TAG, "Skipped push by user prefs (category=$category)")
+        return
+      }
+
+      if (!hasNotificationPermission(applicationContext)) {
+        Log.w(TAG, "POST_NOTIFICATIONS not granted; dropping push alert")
+        return
+      }
+
+      // Record immediately (including friend-request events without a messageId) so opening
+      // the app never fires a duplicate notification in the Android notification centre.
+      val dedupeTarget = conversationId.ifEmpty { safeTarget }
+      if (dedupeTarget.isNotEmpty()) {
+        recordDeliveredNotifId(applicationContext, dedupeTarget, messageId, sentAtMs, category)
+      }
+
+      // If the app is actively foregrounded & viewing that exact conversation/group, let the in-app UI handle it
+      if (
+        (category == "message" || category == "group_message") &&
+        safeTarget.isNotEmpty() &&
+        MainActivity.isForegroundOnConversation(safeTarget)
+      ) {
+        return
+      }
+
+      ensureChannels(applicationContext)
+
+      val cachedDisplayName = if (category == "message") {
+        loadConversationDisplayName(applicationContext, conversationId.ifEmpty { safeTarget })
+      } else {
+        null
+      }
+      val title = cachedDisplayName
+        ?: (data["title"] ?: "Nexus").trim().take(120).ifEmpty { "Nexus" }
+      val rawSenderName = cachedDisplayName
+        ?: (data["senderName"] ?: title).trim()
+      var body = (data["body"] ?: "New notification").trim().take(500)
+
+      if (category == "message" && shouldShowPreview(applicationContext)) {
+        val encIv = (data["encIv"] ?: "").trim()
+        val encCt = (data["encCt"] ?: "").trim()
+        val decrypted = decryptPreviewLocally(applicationContext, conversationId, encIv, encCt)
+        if (!decrypted.isNullOrEmpty()) {
+          body = decrypted.take(500)
+        }
+      }
+
+      val (resolvedSender, resolvedBody) = if (category == "group_message") {
+        normalizeGroupNotificationText(body, rawSenderName, title)
+      } else {
+        Pair(rawSenderName, body)
+      }
+
+      val channelId = when (category) {
+        "friend_request_received" -> CHANNEL_REQUESTS
+        "friend_request_accepted", "friend_request_sent", "friend_request_declined", "system" -> CHANNEL_SOCIAL
+        "message", "group_message" -> getOrCreateConversationChannel(
+          applicationContext,
+          conversationId.ifEmpty { safeTarget },
+          if (category == "group_message") title else resolvedSender
+        )
+        else -> CHANNEL_MESSAGES
+      }
+      val notifCategory = when (category) {
+        "friend_request_received", "friend_request_accepted", "friend_request_sent", "friend_request_declined" ->
+          NotificationCompat.CATEGORY_SOCIAL
+        "system" -> NotificationCompat.CATEGORY_STATUS
+        else -> NotificationCompat.CATEGORY_MESSAGE
+      }
+      val priority = if (channelId == CHANNEL_SOCIAL) {
+        NotificationCompat.PRIORITY_DEFAULT
+      } else {
+        NotificationCompat.PRIORITY_HIGH
+      }
+      val smallIcon = R.drawable.ic_stat_nexus
+
+      val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
+      val groupKey = "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
+
+      val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+        action = ACTION_OPEN_CONVERSATION
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+        if (safeTarget.isNotEmpty()) {
+          putExtra(EXTRA_CONVERSATION_ID, safeTarget)
+        }
+      }
+
+      val pendingIntent = PendingIntent.getActivity(
+        applicationContext,
+        notificationId,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+
+      val avatarBmp = renderAvatarBitmap(
+        resolvedSender,
+        category,
+        loadConversationAvatar(applicationContext, conversationId)
+      )
+      val builder = NotificationCompat.Builder(applicationContext, channelId)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(title)
+        .setContentText(resolvedBody)
+        .setColor(NOTIFICATION_ACCENT_COLOR)
+        .setCategory(notifCategory)
+        .setPriority(priority)
+        .setWhen(sentAtMs)
+        .setShowWhen(true)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setAutoCancel(true)
+        .setContentIntent(pendingIntent)
+
       if (category != "message" && category != "group_message") {
-        postGroupSummary(
-          context = applicationContext,
-          manager = manager,
-          channelId = channelId,
-          groupKey = groupKey,
-          safeTarget = safeTarget,
-          notifCategory = notifCategory,
-          smallIcon = smallIcon,
-          title = title,
-          timestampMs = sentAtMs
+        builder.setSubText(resolveSubText(category)).setGroup(groupKey)
+      }
+
+      applyNotificationStyle(
+        context = applicationContext,
+        builder = builder,
+        category = category,
+        title = title,
+        body = resolvedBody,
+        senderName = resolvedSender,
+        target = safeTarget,
+        sentAtMs = sentAtMs,
+        avatarBmp = avatarBmp,
+        openIntent = openIntent
+      )
+
+      try {
+        val manager = NotificationManagerCompat.from(applicationContext)
+        manager.notify(notificationId, builder.build())
+        if (shouldPostGroupSummary(applicationContext, category, groupKey)) {
+          postGroupSummary(
+            context = applicationContext,
+            manager = manager,
+            channelId = channelId,
+            groupKey = groupKey,
+            safeTarget = safeTarget,
+            notifCategory = notifCategory,
+            smallIcon = smallIcon,
+            title = title,
+            timestampMs = sentAtMs
+          )
+        }
+        if (debugBuild) {
+          Log.i(TAG, "Posted background FCM notification (category=$category, id=$notificationId)")
+        } else {
+          Log.i(TAG, "Posted background FCM notification (category=$category)")
+        }
+      } catch (e: SecurityException) {
+        Log.w(TAG, "FCM notify denied: ${e.message}")
+      } catch (e: Exception) {
+        Log.w(TAG, "FCM notify failed: ${e.message}")
+      }
+    } finally {
+      // Post the notification first for instant alerts, then send delivery ack synchronously
+      // on the FCM worker thread (bounded <=4.5s) before onMessageReceived returns so Doze
+      // never kills the process mid-request and drops double grey ticks.
+      if (shouldAck) {
+        postDeliveryAck(
+          ackRecipientUid,
+          conversationId,
+          messageId,
+          sentAtMs,
+          ackToken,
+          debugBuild
         )
       }
-      Log.i(TAG, "Posted background FCM notification (category=$category, id=$notificationId)")
-    } catch (e: SecurityException) {
-      Log.w(TAG, "FCM notify denied: ${e.message}")
-    } catch (e: Exception) {
-      Log.w(TAG, "FCM notify failed: ${e.message}")
     }
   }
 }

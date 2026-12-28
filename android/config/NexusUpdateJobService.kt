@@ -54,7 +54,7 @@ class NexusUpdateJobService : JobService() {
         if (manager.getNotificationChannel(CHANNEL_UPDATES) == null) {
           manager.createNotificationChannel(
             NotificationChannel(CHANNEL_UPDATES, "App Updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
-              description = "Alerts when a new Nexus APK release is available"
+              description = "Alerts when a new Nexus app update is available"
               enableLights(true)
               lightColor = Color.WHITE
               setShowBadge(true)
@@ -94,25 +94,42 @@ class NexusUpdateJobService : JobService() {
       }
     }
 
-    private fun parseSemver(v: String): List<Int> {
-      return v.trim()
-        .removePrefix("v")
-        .removePrefix("V")
-        .split('-', '+')[0]
-        .split('.')
-        .map { it.toIntOrNull() ?: 0 }
+    private fun parseSemverParts(v: String): Pair<List<Int>, List<String>> {
+      val withoutMeta = v.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+      val coreStr = withoutMeta.substringBefore('-')
+      val preStr = if (withoutMeta.contains('-')) withoutMeta.substringAfter('-') else ""
+      val core = coreStr.split('.').map { it.toIntOrNull() ?: 0 }
+      val pre = if (preStr.isEmpty()) emptyList() else preStr.split('.').filter { it.isNotEmpty() }
+      return Pair(core, pre)
     }
 
     private fun isNewer(remote: String, current: String): Boolean {
-      val a = parseSemver(remote)
-      val b = parseSemver(current)
-      val len = maxOf(a.size, b.size)
-      for (i in 0 until len) {
-        val av = a.getOrElse(i) { 0 }
-        val bv = b.getOrElse(i) { 0 }
+      val (aCore, aPre) = parseSemverParts(remote)
+      val (bCore, bPre) = parseSemverParts(current)
+      val coreLen = maxOf(aCore.size, bCore.size)
+      for (i in 0 until coreLen) {
+        val av = aCore.getOrElse(i) { 0 }
+        val bv = bCore.getOrElse(i) { 0 }
         if (av != bv) return av > bv
       }
-      return false
+      if (aPre.isEmpty() && bPre.isEmpty()) return false
+      if (aPre.isEmpty()) return true
+      if (bPre.isEmpty()) return false
+      val preLen = minOf(aPre.size, bPre.size)
+      for (i in 0 until preLen) {
+        val ap = aPre[i]
+        val bp = bPre[i]
+        if (ap == bp) continue
+        val aNum = ap.toLongOrNull()
+        val bNum = bp.toLongOrNull()
+        return when {
+          aNum != null && bNum != null -> aNum > bNum
+          aNum != null -> false
+          bNum != null -> true
+          else -> ap > bp
+        }
+      }
+      return aPre.size > bPre.size
     }
   }
 
@@ -212,7 +229,7 @@ class NexusUpdateJobService : JobService() {
     val androidAsset = manifest.optJSONObject("platforms")?.optJSONObject("android-universal")
     val assetUrl = androidAsset?.optString("url", "")?.trim() ?: ""
     val assetHash = androidAsset?.optString("sha256", "")?.trim() ?: ""
-    if (assetUrl.isEmpty() || assetHash.isEmpty()) return
+    if (assetUrl.isEmpty() || !isAllowedUrl(assetUrl) || !Regex("^[a-fA-F0-9]{64}$").matches(assetHash)) return
 
     val currentVer = try {
       packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"

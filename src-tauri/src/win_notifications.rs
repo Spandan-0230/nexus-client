@@ -44,8 +44,10 @@ fn notif_root_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Nexus").join("notifications");
-    fs::create_dir_all(dir.join("badges"))
-        .map_err(|e| format!("Failed to create notification cache dir: {e}"))?;
+    fs::create_dir_all(dir.join("badges")).map_err(|e| {
+        eprintln!("[NexusNotifications] Failed to create notification cache dir: {e}");
+        "Could not prepare notification assets.".to_string()
+    })?;
     Ok(dir)
 }
 
@@ -141,12 +143,14 @@ fn render_nexus_icon_png(size: u32) -> Result<Vec<u8>, String> {
         let mut encoder = png::Encoder::new(&mut out, size, size);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("PNG header error: {e}"))?;
-        writer
-            .write_image_data(&pixels)
-            .map_err(|e| format!("PNG write error: {e}"))?;
+        let mut writer = encoder.write_header().map_err(|e| {
+            eprintln!("[NexusNotifications] PNG header error: {e}");
+            "Could not prepare notification icon.".to_string()
+        })?;
+        writer.write_image_data(&pixels).map_err(|e| {
+            eprintln!("[NexusNotifications] PNG write error: {e}");
+            "Could not prepare notification icon.".to_string()
+        })?;
     }
     Ok(out)
 }
@@ -173,7 +177,7 @@ fn write_hkcu_aumid(app_icon_path: &Path) -> Result<(), String> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(format!("RegCreateKeyExW failed: {:?}", status));
+        return Err("Could not register desktop notifications.".to_string());
     }
 
     let set_sz = |name: &str, value: &str| -> Result<(), String> {
@@ -192,7 +196,7 @@ fn write_hkcu_aumid(app_icon_path: &Path) -> Result<(), String> {
             )
         };
         if st != ERROR_SUCCESS {
-            return Err(format!("RegSetValueExW({name}) failed: {:?}", st));
+            return Err("Could not register desktop notifications.".to_string());
         }
         Ok(())
     };
@@ -222,8 +226,10 @@ pub fn ensure_identity() -> Result<PathBuf, String> {
                     .unwrap_or(true)
             {
                 let png_bytes = render_nexus_icon_png(256)?;
-                fs::write(&icon_path, png_bytes)
-                    .map_err(|e| format!("Failed to write app icon PNG: {e}"))?;
+                fs::write(&icon_path, png_bytes).map_err(|e| {
+                    eprintln!("[NexusNotifications] Failed to write app icon PNG: {e}");
+                    "Could not prepare notification icon.".to_string()
+                })?;
             }
 
             unsafe {
@@ -412,11 +418,25 @@ fn resolve_toast_metadata(payload: &DesktopNotificationPayload) -> (String, Stri
             });
             let line2 = match sender {
                 Some(s) => {
-                    let handle = if s.starts_with('@') { s } else { format!("@{s}") };
-                    if raw_body.is_empty() {
+                    let clean_sender = s.trim_start_matches('@').trim();
+                    let handle = format!("@{clean_sender}");
+                    let prefix = format!("{handle}:");
+                    let lower_body = raw_body.to_ascii_lowercase();
+                    let stripped_body = if !clean_sender.is_empty()
+                        && lower_body.starts_with(&prefix.to_ascii_lowercase())
+                    {
+                        raw_body[prefix.len()..].trim().to_string()
+                    } else if !clean_sender.is_empty()
+                        && lower_body.starts_with(&format!("{}:", clean_sender.to_ascii_lowercase()))
+                    {
+                        raw_body[clean_sender.len() + 1..].trim().to_string()
+                    } else {
+                        raw_body
+                    };
+                    if stripped_body.is_empty() {
                         handle
                     } else {
-                        format!("{handle}: {raw_body}")
+                        format!("{handle}: {stripped_body}")
                     }
                 }
                 None => raw_body,
@@ -522,13 +542,19 @@ pub fn show_windows_toast(
 
     let xml = build_toast_xml(&line1, &line2, attribution, &target, &logo_uri, sent_at_ms, silent);
 
-    let xml_doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
-    xml_doc
-        .LoadXml(&HSTRING::from(xml))
-        .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
+    let xml_doc = XmlDocument::new().map_err(|e| {
+        eprintln!("[NexusNotifications] XmlDocument::new failed: {e}");
+        "Could not display desktop notification.".to_string()
+    })?;
+    xml_doc.LoadXml(&HSTRING::from(xml)).map_err(|e| {
+        eprintln!("[NexusNotifications] XmlDocument::LoadXml failed: {e}");
+        "Could not display desktop notification.".to_string()
+    })?;
 
-    let toast = ToastNotification::CreateToastNotification(&xml_doc)
-        .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+    let toast = ToastNotification::CreateToastNotification(&xml_doc).map_err(|e| {
+        eprintln!("[NexusNotifications] CreateToastNotification failed: {e}");
+        "Could not display desktop notification.".to_string()
+    })?;
 
     let _ = toast.SetGroup(&HSTRING::from(group_id));
     let raw_tag = payload
@@ -567,10 +593,14 @@ pub fn show_windows_toast(
     let _ = toast.Activated(&handler);
 
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
-        .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
-    notifier
-        .Show(&toast)
-        .map_err(|e| format!("Toast Show failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[NexusNotifications] CreateToastNotifierWithId failed: {e}");
+            "Could not display desktop notification.".to_string()
+        })?;
+    notifier.Show(&toast).map_err(|e| {
+        eprintln!("[NexusNotifications] Toast Show failed: {e}");
+        "Could not display desktop notification.".to_string()
+    })?;
 
     Ok(())
 }

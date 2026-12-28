@@ -14,14 +14,16 @@ import {
   writeBatch,
   type Unsubscribe,
 } from "firebase/firestore";
-import { auth, db } from "../lib/firebase";
+import { auth, db, isFirestoreAssertionError } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
+import { clearOutboxForUser } from "./offlineOutbox";
 import {
   base64ToBytes,
   buildKeyWrap,
   bytesToBase64,
   cacheEncryptedMediaBlob,
   cacheIdentityKeyPair,
+  clearMediaCache,
   clearSharedKeyCache,
   clearTrustedDeviceKeys,
   decryptBytes,
@@ -61,6 +63,32 @@ const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
 ).replace(/\/+$/, "");
 
+function formatSyncError(err: unknown, fallback: string): string {
+  const code =
+    typeof err === "object" && err !== null && "code" in err
+      ? String((err as { code?: unknown }).code || "")
+      : "";
+  if (code === "resource-exhausted") {
+    return "Service is temporarily busy due to daily usage limits. Please try again later.";
+  }
+  if (code === "permission-denied") {
+    return fallback;
+  }
+  if (code === "unavailable" || code === "deadline-exceeded") {
+    return "Network connection is temporarily unavailable. Please try again.";
+  }
+  if (code === "unauthenticated") {
+    return "Your session expired. Please sign in again.";
+  }
+  if (isFirestoreAssertionError(err)) {
+    return "Secure sync connection was interrupted. Tap Reconnect to restore messaging.";
+  }
+  if (err instanceof Error && !code && err.name !== "FirebaseError") {
+    return err.message || fallback;
+  }
+  return fallback;
+}
+
 export interface ReplyRef {
   id: string;
   snippet: string;
@@ -82,7 +110,7 @@ export interface AttachmentMeta {
 export const EDIT_WINDOW_MS = 15 * 60 * 1000;
 export const MAX_SELF_TEXT_LENGTH = 16_000;
 
-export type MessageDeliveryStatus = "sending" | "synced" | "error";
+export type MessageDeliveryStatus = "sending" | "synced" | "error" | "queued";
 
 export interface SelfMessage {
   id: string;
@@ -609,7 +637,7 @@ export async function inspectSyncVault(uid: string): Promise<
   } catch (err) {
     return {
       status: "error",
-      message: err instanceof Error ? err.message : "Could not connect to encrypted sync.",
+      message: formatSyncError(err, "Could not connect to encrypted sync."),
     };
   }
 }
@@ -874,6 +902,7 @@ export async function purgeAndResetVault(uid: string): Promise<void> {
   await vaultBatch.commit();
 
   await clearTrustedDeviceKeys(uid);
+  await Promise.allSettled([clearMediaCache(uid), clearOutboxForUser(uid)]);
   try {
     localStorage.removeItem(`nexus_self_dm_${uid}`);
   } catch {
@@ -984,17 +1013,7 @@ export function subscribeSelfMessages(
     },
     (err) => {
       if (disposed) return;
-      const code =
-        typeof err === "object" && err !== null && "code" in err
-          ? String((err as { code?: unknown }).code || "")
-          : "";
-      onError(
-        code === "resource-exhausted"
-          ? "Firebase daily free-tier quota exceeded — writes are temporarily paused until quota resets (midnight PT)."
-          : err instanceof Error
-            ? err.message
-            : "Failed to sync encrypted messages."
-      );
+      onError(formatSyncError(err, "Failed to sync encrypted messages."));
     }
   );
 
@@ -1197,7 +1216,7 @@ export async function downloadEncryptedMedia(
   );
 
   if (chunksSnap.empty) {
-    throw new Error("Encrypted media chunks are still syncing or unavailable.");
+    throw new Error("This file is still uploading or unavailable.");
   }
 
   const decryptedParts: Uint8Array[] = [];
@@ -1208,7 +1227,7 @@ export async function downloadEncryptedMedia(
     const iv = typeof data.iv === "string" ? data.iv : "";
     const ct = typeof data.ct === "string" ? data.ct : "";
     if (!iv || !ct) {
-      throw new Error("Encrypted media chunk is corrupted.");
+      throw new Error("This file appears corrupted and could not be opened.");
     }
     const plain = new Uint8Array(await decryptBytes(vaultKey, iv, ct));
     decryptedParts.push(plain);

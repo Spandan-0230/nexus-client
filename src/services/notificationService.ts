@@ -18,7 +18,10 @@
  *   API fallback, and native multi-channel Android notifications.
  */
 
+import { onAuthStateChanged } from "firebase/auth";
 import { invoke } from "@tauri-apps/api/core";
+import { auth } from "../lib/firebase";
+import { registerLogoutHook } from "./authBridge";
 import { generateNotificationBadge, generateNotificationBadgeWithAvatar } from "./badgeGenerator";
 
 export type NotificationCategory =
@@ -102,6 +105,7 @@ export interface NotificationEventInput {
 }
 
 interface AndroidNotificationBridge {
+  isAvailable?: () => boolean;
   showNotification?: (title: string, body: string, conversationId: string) => void;
   showNotificationEx?: (
     title: string,
@@ -118,6 +122,15 @@ interface AndroidNotificationBridge {
     timestampMs: number,
     messageId: string
   ) => void;
+  showNotificationWithSender?: (
+    title: string,
+    body: string,
+    target: string,
+    category: string,
+    timestampMs: number,
+    messageId: string,
+    senderName: string
+  ) => void;
   requestNotificationPermission?: () => void;
   hasNotificationPermission?: () => boolean;
   setActiveConversation?: (conversationId: string) => void;
@@ -129,7 +142,9 @@ const isTauriDesktop = (): boolean =>
   "__TAURI_INTERNALS__" in window &&
   !getAndroidBridge()?.showNotificationEx;
 
-const PREFS_STORAGE_KEY = "nexus_notification_prefs_v1";
+const LEGACY_PREFS_STORAGE_KEY = "nexus_notification_prefs_v1";
+const PREFS_STORAGE_KEY_PREFIX = "nexus_notification_prefs_v2:";
+const CACHED_PROFILE_KEY = "nexus_cached_profile_v1";
 const MAX_VISIBLE_TOASTS = 5;
 const MAX_DEDUPE_IDS = 400;
 const MAX_PREVIEW_LEN = 120;
@@ -150,6 +165,29 @@ type PrefsListener = (prefs: NotificationPreferences) => void;
 const toastListeners = new Set<ToastListener>();
 const prefsListeners = new Set<PrefsListener>();
 
+function resolveInitialUid(): string | null {
+  try {
+    if (auth.currentUser?.uid) return auth.currentUser.uid;
+  } catch {
+    // ignore auth init errors
+  }
+  try {
+    const raw =
+      (typeof sessionStorage !== "undefined" ? sessionStorage.getItem(CACHED_PROFILE_KEY) : null) ??
+      (typeof localStorage !== "undefined" ? localStorage.getItem(CACHED_PROFILE_KEY) : null);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { uid?: unknown };
+    return typeof parsed?.uid === "string" && parsed.uid.trim() ? parsed.uid.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function scopedPrefsKey(uid: string): string {
+  return `${PREFS_STORAGE_KEY_PREFIX}${uid}`;
+}
+
+let activeUid: string | null = resolveInitialUid();
 let activeConversationId: string | null = null;
 let cachedPrefs: NotificationPreferences | null = null;
 let toasts: ToastNotification[] = [];
@@ -189,31 +227,7 @@ function sanitizePrefs(raw: unknown): NotificationPreferences {
   };
 }
 
-function loadPrefsFromStorage(): NotificationPreferences {
-  if (cachedPrefs) return cachedPrefs;
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(PREFS_STORAGE_KEY) : null;
-    cachedPrefs = raw ? sanitizePrefs(JSON.parse(raw)) : { ...DEFAULT_PREFS, mutedConversationIds: [] };
-  } catch {
-    cachedPrefs = { ...DEFAULT_PREFS, mutedConversationIds: [] };
-  }
-  return cachedPrefs;
-}
-
-function persistPrefs(next: NotificationPreferences): void {
-  cachedPrefs = next;
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
-  try {
-    getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(next));
-  } catch {
-    // ignore native sync errors
-  }
+function notifyPrefsListeners(next: NotificationPreferences): void {
   const snapshot: NotificationPreferences = {
     ...next,
     mutedConversationIds: [...next.mutedConversationIds],
@@ -226,6 +240,132 @@ function persistPrefs(next: NotificationPreferences): void {
     }
   }
 }
+
+function syncActiveUid(uid: string | null, forceReload = false): void {
+  const normalized = uid && uid.trim() ? uid.trim() : null;
+  if (!forceReload && normalized === activeUid) return;
+  activeUid = normalized;
+  cachedPrefs = null;
+  const loaded = loadPrefsFromStorage();
+  try {
+    getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(loaded));
+  } catch {
+    // ignore native sync errors
+  }
+  notifyPrefsListeners(loaded);
+}
+
+if (typeof window !== "undefined") {
+  try {
+    onAuthStateChanged(auth, (user) => {
+      syncActiveUid(user?.uid ?? null);
+    });
+  } catch {
+    // ignore if auth is unavailable in non-app environments
+  }
+}
+
+function loadPrefsFromStorage(): NotificationPreferences {
+  try {
+    const liveUid = auth.currentUser?.uid ?? null;
+    if (liveUid && liveUid !== activeUid) {
+      activeUid = liveUid;
+      cachedPrefs = null;
+    }
+  } catch {
+    // ignore auth init errors
+  }
+  if (cachedPrefs) return cachedPrefs;
+  if (!activeUid) {
+    cachedPrefs = { ...DEFAULT_PREFS, mutedConversationIds: [] };
+    return cachedPrefs;
+  }
+  try {
+    if (typeof localStorage !== "undefined") {
+      const scopedRaw = localStorage.getItem(scopedPrefsKey(activeUid));
+      if (scopedRaw) {
+        cachedPrefs = sanitizePrefs(JSON.parse(scopedRaw));
+        return cachedPrefs;
+      }
+      // One-time migration from legacy global key into this user's scoped key.
+      const legacyRaw = localStorage.getItem(LEGACY_PREFS_STORAGE_KEY);
+      if (legacyRaw) {
+        const migrated = sanitizePrefs(JSON.parse(legacyRaw));
+        try {
+          localStorage.setItem(scopedPrefsKey(activeUid), JSON.stringify(migrated));
+          localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+        } catch {
+          // ignore storage quota errors
+        }
+        cachedPrefs = migrated;
+        return cachedPrefs;
+      }
+    }
+    cachedPrefs = { ...DEFAULT_PREFS, mutedConversationIds: [] };
+  } catch {
+    cachedPrefs = { ...DEFAULT_PREFS, mutedConversationIds: [] };
+  }
+  return cachedPrefs;
+}
+
+function persistPrefs(next: NotificationPreferences): void {
+  try {
+    const liveUid = auth.currentUser?.uid ?? activeUid;
+    if (liveUid && liveUid !== activeUid) {
+      activeUid = liveUid;
+    }
+  } catch {
+    // ignore auth init errors
+  }
+  cachedPrefs = next;
+  if (activeUid) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(scopedPrefsKey(activeUid), JSON.stringify(next));
+        localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  try {
+    getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(next));
+  } catch {
+    // ignore native sync errors
+  }
+  notifyPrefsListeners(next);
+}
+
+registerLogoutHook(() => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  activeUid = null;
+  activeConversationId = null;
+  cachedPrefs = null;
+  notifiedIdsQueue.length = 0;
+  notifiedIdSet.clear();
+  try {
+    getAndroidBridge()?.setActiveConversation?.("");
+  } catch {
+    // ignore native sync errors
+  }
+  if (toasts.length > 0) {
+    toasts = [];
+    emitToasts();
+  }
+  const defaults: NotificationPreferences = { ...DEFAULT_PREFS, mutedConversationIds: [] };
+  try {
+    getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(defaults));
+  } catch {
+    // ignore native sync errors
+  }
+  notifyPrefsListeners(defaults);
+});
 
 function emitToasts(): void {
   const snapshot = [...toasts];
@@ -258,7 +398,12 @@ function truncatePreview(text: string): string {
 
 function isAppHiddenOrUnfocused(): boolean {
   if (typeof document === "undefined") return false;
-  if (document.hidden) return true;
+  if (document.hidden || document.visibilityState === "hidden") return true;
+  // On Android WebView, document.hasFocus() can briefly report false during cold start
+  // or opening from the notification shade; trust visibilityState to prevent duplicate OS alerts.
+  if (getAndroidBridge()?.isAvailable?.()) {
+    return false;
+  }
   if (typeof document.hasFocus === "function") {
     return !document.hasFocus();
   }
@@ -642,17 +787,38 @@ function dispatchOsNotification(
   senderAvatarUrl?: string | null
 ): void {
   const androidBridge = getAndroidBridge();
+  const cleanSenderName = (senderName || "").replace(/^@+/, "").trim();
   const androidTitle =
     category === "group_message" && groupName ? `${groupName}` : title;
-  const androidBody =
-    category === "group_message" && senderName
-      ? `@${senderName.replace(/^@+/, "")}: ${body}`
+  const androidCleanBody =
+    category === "group_message" && cleanSenderName && body.startsWith(`@${cleanSenderName}: `)
+      ? body.slice(cleanSenderName.length + 3)
       : body;
+  const androidLegacyBody =
+    category === "group_message" && cleanSenderName
+      ? `@${cleanSenderName}: ${androidCleanBody}`
+      : androidCleanBody;
+  if (androidBridge?.showNotificationWithSender) {
+    try {
+      androidBridge.showNotificationWithSender(
+        androidTitle,
+        androidCleanBody,
+        target,
+        category,
+        sentAtMs,
+        messageId || "",
+        cleanSenderName || androidTitle
+      );
+      return;
+    } catch {
+      // Fallback to 6-arg bridge
+    }
+  }
   if (androidBridge?.showNotificationWithId) {
     try {
       androidBridge.showNotificationWithId(
         androidTitle,
-        androidBody,
+        androidLegacyBody,
         target,
         category,
         sentAtMs,
@@ -665,7 +831,7 @@ function dispatchOsNotification(
   }
   if (androidBridge?.showNotificationEx) {
     try {
-      androidBridge.showNotificationEx(androidTitle, androidBody, target, category, sentAtMs);
+      androidBridge.showNotificationEx(androidTitle, androidLegacyBody, target, category, sentAtMs);
       return;
     } catch {
       // Fallback to 3-arg bridge
@@ -878,7 +1044,7 @@ export function notifyIncomingGroupMessage(
     title: cleanGroup,
     body: input.previewText || "New encrypted message",
     conversationId: input.groupId,
-    actionTarget: `group:${input.groupId}`,
+    actionTarget: input.groupId,
     senderUid: input.senderUid,
     senderUsername: cleanUsername,
     groupName: cleanGroup,

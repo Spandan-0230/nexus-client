@@ -39,6 +39,10 @@ function DesktopCameraModal({
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const onCloseRef = useRef(onClose);
+  const onErrorRef = useRef(onError);
+  onCloseRef.current = onClose;
+  onErrorRef.current = onError;
   const [ready, setReady] = useState(false);
   const [shotUrl, setShotUrl] = useState<string | null>(null);
   const [shotBlob, setShotBlob] = useState<Blob | null>(null);
@@ -53,15 +57,18 @@ function DesktopCameraModal({
   useEffect(() => {
     let cancelled = false;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      onError?.("Camera is not available on this device.");
-      onClose();
+      onErrorRef.current?.("Camera is not available on this device.");
+      onCloseRef.current();
       return () => {
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
       };
     }
 
@@ -85,13 +92,13 @@ function DesktopCameraModal({
           err instanceof DOMException && err.name === "NotAllowedError"
             ? "Camera permission was denied."
             : "Could not access camera.";
-        onError?.(msg);
-        onClose();
+        onErrorRef.current?.(msg);
+        onCloseRef.current();
       });
 
     return () => {
       cancelled = true;
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       stopStream();
     };
   }, []);
@@ -220,13 +227,16 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMenuOpen(false);
+      }
     };
     window.addEventListener("pointerdown", onOutside);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("pointerdown", onOutside);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [menuOpen]);
 

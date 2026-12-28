@@ -56,12 +56,17 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [speed, setSpeed] = useState<number>(1);
+  const [loadError, setLoadError] = useState(false);
 
   const bars = useMemo(() => buildDeterministicBars(name), [name]);
   const isVoiceNote = /^voice[-_ ]?(message|note)/i.test(name);
 
   useEffect(() => {
     const audio = audioRef.current;
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setLoadError(false);
     if (!audio) return;
     let probingInfinity = false;
     let disposed = false;
@@ -104,7 +109,15 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
         activeVoiceAudio.pause();
       }
       activeVoiceAudio = audio;
+      setLoadError(false);
       setPlaying(true);
+    };
+    const onError = () => {
+      if (disposed) return;
+      probingInfinity = false;
+      setPlaying(false);
+      setLoadError(true);
+      if (activeVoiceAudio === audio) activeVoiceAudio = null;
     };
 
     audio.addEventListener("timeupdate", onTime);
@@ -113,8 +126,10 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     audio.addEventListener("ended", onEnd);
     audio.addEventListener("pause", onPause);
     audio.addEventListener("play", onPlay);
+    audio.addEventListener("error", onError);
     return () => {
       disposed = true;
+      audio.pause();
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       audio.removeEventListener("timeupdate", onTime);
       audio.removeEventListener("loadedmetadata", onMeta);
@@ -122,6 +137,7 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
       audio.removeEventListener("ended", onEnd);
       audio.removeEventListener("pause", onPause);
       audio.removeEventListener("play", onPlay);
+      audio.removeEventListener("error", onError);
     };
   }, [src]);
 
@@ -139,12 +155,15 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
 
   const togglePlay = () => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || loadError) return;
     if (playing) {
       audio.pause();
     } else {
       audio.playbackRate = speed;
-      void audio.play().catch(() => setPlaying(false));
+      void audio.play().catch(() => {
+        setPlaying(false);
+        setLoadError(true);
+      });
     }
   };
 
@@ -194,6 +213,18 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     seekToClientX(e.clientX);
   };
 
+  const handleWavePointerCancel = (e: PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const audio = audioRef.current;
     if (!audio || !duration) return;
@@ -209,8 +240,9 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
   const progress = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
   const dashOffset = RING_CIRCUMFERENCE * (1 - progress);
   const displayTitle = isVoiceNote ? "Voice note" : name;
-  const displayTime =
-    playing || currentTime > 0
+  const displayTime = loadError
+    ? "Unavailable"
+    : playing || currentTime > 0
       ? formatSecs(currentTime)
       : duration > 0
         ? formatSecs(duration)
@@ -224,7 +256,8 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
       <button
         type="button"
         className="nx-voice-play-ring"
-        aria-label={playing ? "Pause audio" : "Play audio"}
+        disabled={loadError}
+        aria-label={loadError ? "Audio could not be played" : playing ? "Pause audio" : "Play audio"}
         onClick={togglePlay}
       >
         <svg className="nx-voice-ring-svg" viewBox="0 0 40 40" aria-hidden="true">
@@ -260,7 +293,7 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
       <div className="nx-voice-body">
         <div className="nx-voice-head">
           <span className="nx-voice-label" title={displayTitle}>
-            {displayTitle}
+            {loadError ? "Could not play audio" : displayTitle}
           </span>
           <div className="nx-voice-controls-right">
             <span className="nx-voice-time">{displayTime}</span>
@@ -285,11 +318,11 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
           aria-valuemax={Math.round(duration)}
           aria-valuenow={Math.round(currentTime)}
           tabIndex={0}
-          onPointerDown={handleWavePointerDown}
-          onPointerMove={handleWavePointerMove}
-          onPointerUp={handleWavePointerUp}
-          onPointerCancel={handleWavePointerUp}
-          onKeyDown={handleKeyDown}
+          onPointerDown={loadError ? undefined : handleWavePointerDown}
+          onPointerMove={loadError ? undefined : handleWavePointerMove}
+          onPointerUp={loadError ? undefined : handleWavePointerUp}
+          onPointerCancel={handleWavePointerCancel}
+          onKeyDown={loadError ? undefined : handleKeyDown}
         >
           {bars.map((height, i) => {
             const barPct = (i + 0.5) / bars.length;

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertCircle, Check, Download, FolderOpen, Trash2 } from "lucide-react";
+import { AlertCircle, Check, Download, FolderOpen, Trash2, X } from "lucide-react";
 import { formatFileSize } from "../services/chatSync";
 import { isAndroidClient } from "../services/deviceSessionService";
 import {
+  cancelDownloadItem,
   clearFinishedDownloads,
   formatEta,
   formatSpeed,
@@ -178,14 +179,23 @@ export function DownloadsHeaderButton() {
                 items.map((item) => {
                   const isDone = item.status === "completed";
                   const isFail = item.status === "failed";
+                  const isCancelled = item.status === "cancelled";
                   const isActive = item.status === "downloading";
                   return (
                     <div
                       key={item.id}
                       className={`nx-dl-row ${isDone ? "is-clickable" : ""} ${isFail ? "is-failed" : ""}`}
+                      role={isDone ? "button" : undefined}
+                      tabIndex={isDone ? 0 : undefined}
                       title={item.path || item.error || item.name}
                       onClick={() => {
                         if (isDone) void openDownloadItem(item);
+                      }}
+                      onKeyDown={(e) => {
+                        if (isDone && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          void openDownloadItem(item);
+                        }
                       }}
                     >
                       <div className="nx-dl-row-icon">
@@ -193,6 +203,8 @@ export function DownloadsHeaderButton() {
                           <Check size={13} strokeWidth={2.4} />
                         ) : isFail ? (
                           <AlertCircle size={13} strokeWidth={2.2} />
+                        ) : isCancelled ? (
+                          <X size={13} strokeWidth={2.2} />
                         ) : (
                           <Download size={13} strokeWidth={2.1} />
                         )}
@@ -216,6 +228,8 @@ export function DownloadsHeaderButton() {
                           <span className="nx-dl-row-meta is-error">
                             {item.error || "Download failed"}
                           </span>
+                        ) : isCancelled ? (
+                          <span className="nx-dl-row-meta">Cancelled</span>
                         ) : (
                           <span className="nx-dl-row-meta">
                             {formatFileSize(item.size)}
@@ -223,6 +237,21 @@ export function DownloadsHeaderButton() {
                           </span>
                         )}
                       </div>
+
+                      {isActive && (
+                        <button
+                          type="button"
+                          className="nx-dl-folder-btn"
+                          title="Cancel download"
+                          aria-label={`Cancel ${item.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cancelDownloadItem(item.id);
+                          }}
+                        >
+                          <X size={13.5} strokeWidth={2} />
+                        </button>
+                      )}
 
                       {isDone && (item.path || item.uri) && (
                         <button

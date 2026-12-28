@@ -8,6 +8,63 @@ export const repoRoot = resolve(androidDir, "..");
 
 const GRADLE_MARKER_START = "// NEXUS_ANDROID_NATIVE_AUTH_DEPS_START";
 const GRADLE_MARKER_END = "// NEXUS_ANDROID_NATIVE_AUTH_DEPS_END";
+const SIGNING_MARKER_START = "// NEXUS_ANDROID_RELEASE_SIGNING_START";
+const SIGNING_MARKER_END = "// NEXUS_ANDROID_RELEASE_SIGNING_END";
+const GRADLE_RELEASE_SIGNING_BLOCK = `    ${SIGNING_MARKER_START}
+    val nexusKeystorePropertiesFile = rootProject.file("keystore.properties")
+    val nexusKeystoreProperties = Properties().apply {
+        if (nexusKeystorePropertiesFile.exists()) {
+            nexusKeystorePropertiesFile.inputStream().use { load(it) }
+        }
+    }
+    signingConfigs {
+        create("release") {
+            val sf = nexusKeystoreProperties.getProperty("storeFile")?.trim()
+            if (!sf.isNullOrEmpty()) {
+                storeFile = rootProject.file(sf)
+                storePassword = nexusKeystoreProperties.getProperty("password") ?: ""
+                keyAlias = nexusKeystoreProperties.getProperty("keyAlias") ?: ""
+                keyPassword = nexusKeystoreProperties.getProperty("keyPassword") ?: ""
+            }
+        }
+    }
+    ${SIGNING_MARKER_END}`;
+
+function removeMarkedBlock(content, startMarker, endMarker) {
+  const startIdx = content.indexOf(startMarker);
+  const endIdx = content.indexOf(endMarker);
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return content;
+  let lineStart = content.lastIndexOf("\n", startIdx);
+  if (lineStart === -1) lineStart = 0;
+  const afterEnd = endIdx + endMarker.length;
+  return `${content.slice(0, lineStart)}${content.slice(afterEnd)}`;
+}
+
+function updateReleaseBuildTypeSigning(content, desiredSigning) {
+  const match = /getByName\("release"\)\s*\{/.exec(content);
+  if (!match) return content;
+  const bodyStart = match.index + match[0].length;
+  let depth = 1;
+  let i = bodyStart;
+  while (i < content.length && depth > 0) {
+    if (content[i] === "{") depth += 1;
+    else if (content[i] === "}") depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0) return content;
+  const bodyEnd = i - 1;
+  const cleanedBody = content
+    .slice(bodyStart, bodyEnd)
+    .replace(
+      /\r?\n[ \t]*signingConfig\s*=\s*signingConfigs\.getByName\("(?:debug|release)"\)/g,
+      ""
+    );
+  const nextBody =
+    desiredSigning === "release" || desiredSigning === "debug"
+      ? `\n            signingConfig = signingConfigs.getByName("${desiredSigning}")${cleanedBody}`
+      : cleanedBody;
+  return `${content.slice(0, bodyStart)}${nextBody}${content.slice(bodyEnd)}`;
+}
 const GRADLE_NATIVE_AUTH_BLOCK = `    ${GRADLE_MARKER_START}
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.credentials:credentials:1.5.0")
@@ -56,14 +113,42 @@ function syncGradleDependencies() {
     .replace(/JavaVersion\.VERSION_1_8/g, "JavaVersion.VERSION_17")
     .replace(/JvmTarget\.JVM_1_8/g, "JvmTarget.JVM_17");
 
-  // Sign local release builds with debug keystore when no custom keystore.properties exists
-  // so developers can test full AOT/R8 release speed with the registered debug SHA-1.
+  // Wire release signingConfig from src-tauri/gen/android/keystore.properties when present.
+  // Never silently debug-sign release builds unless NEXUS_ALLOW_DEBUG_RELEASE_SIGNING=1.
   const keystoreProps = join(repoRoot, "src-tauri", "gen", "android", "keystore.properties");
-  if (!existsSync(keystoreProps) && !content.includes('signingConfig = signingConfigs.getByName("debug")')) {
-    content = content.replace(
-      /(getByName\("release"\)\s*\{)/,
-      `$1\n            signingConfig = signingConfigs.getByName("debug")`
-    );
+  const hasKeystoreProps = existsSync(keystoreProps);
+  content = removeMarkedBlock(content, SIGNING_MARKER_START, SIGNING_MARKER_END);
+
+  if (hasKeystoreProps) {
+    const buildTypesIdx = content.indexOf("buildTypes {");
+    if (buildTypesIdx === -1) {
+      console.error(`Could not find 'buildTypes {' in ${gradlePath}`);
+      return false;
+    }
+    const lineStart = content.lastIndexOf("\n", buildTypesIdx);
+    const insertAt = lineStart === -1 ? buildTypesIdx : lineStart;
+    content = `${content.slice(0, insertAt)}\n${GRADLE_RELEASE_SIGNING_BLOCK}${content.slice(insertAt)}`;
+    content = updateReleaseBuildTypeSigning(content, "release");
+    console.log(`Configured release signing from ${keystoreProps}`);
+  } else {
+    if (process.env.NEXUS_REQUIRE_RELEASE_KEYSTORE === "1") {
+      console.error(
+        `[NexusAndroid] Missing required release keystore config: ${keystoreProps}`
+      );
+      return false;
+    }
+    const allowDebugRelease = process.env.NEXUS_ALLOW_DEBUG_RELEASE_SIGNING === "1";
+    if (allowDebugRelease) {
+      content = updateReleaseBuildTypeSigning(content, "debug");
+      console.warn(
+        `[NexusAndroid][WARN] Missing ${keystoreProps} — release build will be signed with the DEBUG keystore (NEXUS_ALLOW_DEBUG_RELEASE_SIGNING=1).`
+      );
+    } else {
+      content = updateReleaseBuildTypeSigning(content, null);
+      console.warn(
+        `[NexusAndroid][WARN] Missing ${keystoreProps} — stripped any stale debug release signingConfig. Provide keystore.properties or set NEXUS_ALLOW_DEBUG_RELEASE_SIGNING=1 for local release-speed testing.`
+      );
+    }
   }
 
   // Skip release lintVital download/analysis (keeps local release builds fast & offline-safe)
@@ -159,7 +244,16 @@ export function syncAndroidConfig() {
     console.log(`Synced ${from} -> ${to}`);
   }
 
-  // Copy custom Android resources (desktop-matching launcher icon drawables & mipmaps)
+  // Validate required res/xml configs before recursively copying res/ (including res/xml/*)
+  for (const requiredXml of ["data_extraction_rules.xml", "file_paths.xml"]) {
+    const xmlPath = join(src, "res", "xml", requiredXml);
+    if (!existsSync(xmlPath)) {
+      console.error(`Missing required Android XML config: ${xmlPath}`);
+      return false;
+    }
+  }
+
+  // Copy custom Android resources (launcher icons, notification icon, res/xml configs)
   const customResDir = join(src, "res");
   if (existsSync(customResDir)) {
     const copyTree = (fromDir, toDir) => {

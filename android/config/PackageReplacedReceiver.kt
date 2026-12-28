@@ -41,7 +41,8 @@ class PackageReplacedReceiver : BroadcastReceiver() {
         } catch (_: Exception) {
           "latest"
         }
-        val notif = NotificationCompat.Builder(context, "nexus_social")
+        NexusUpdateJobService.ensureChannel(context)
+        val notif = NotificationCompat.Builder(context, NexusUpdateJobService.CHANNEL_UPDATES)
           .setSmallIcon(R.drawable.ic_stat_nexus)
           .setContentTitle("Nexus updated to v$versionName")
           .setContentText("Tap to open the updated app.")

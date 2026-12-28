@@ -28,6 +28,16 @@ function pickAudioMime(): { mimeType: string; ext: string } {
   return { mimeType: "", ext: "webm" };
 }
 
+function inferAudioExt(mimeType: string, fallbackExt: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes("mp4") || lower.includes("m4a") || lower.includes("aac")) return "m4a";
+  if (lower.includes("ogg") || lower.includes("opus")) return "ogg";
+  if (lower.includes("wav")) return "wav";
+  if (lower.includes("mpeg") || lower.includes("mp3")) return "mp3";
+  if (lower.includes("webm")) return "webm";
+  return fallbackExt;
+}
+
 function formatTimer(ms: number): string {
   const totalSecs = Math.floor(ms / 1000);
   const mins = Math.floor(totalSecs / 60);
@@ -48,6 +58,12 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
   const mimeRef = useRef<{ mimeType: string; ext: string }>({ mimeType: "audio/webm", ext: "webm" });
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+  const onSendRef = useRef(onSend);
+  const onCancelRef = useRef(onCancel);
+  const onErrorRef = useRef(onError);
+  onSendRef.current = onSend;
+  onCancelRef.current = onCancel;
+  onErrorRef.current = onError;
 
   const cleanupMedia = () => {
     if (rafRef.current !== null) {
@@ -73,8 +89,8 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
         !navigator.mediaDevices?.getUserMedia ||
         typeof MediaRecorder === "undefined"
       ) {
-        onError("Voice recording is not supported on this device.");
-        onCancel();
+        onErrorRef.current("Voice recording is not supported on this device.");
+        onCancelRef.current();
         return;
       }
 
@@ -102,18 +118,20 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
           const action = actionRef.current;
           const rawType = chosen.mimeType || recorder.mimeType || "audio/webm";
           const recordedType = rawType.startsWith("video/") ? rawType.replace(/^video\//, "audio/") : rawType;
+          const ext = inferAudioExt(recordedType, chosen.ext);
           const blob = new Blob(chunksRef.current, { type: recordedType });
           chunksRef.current = [];
           cleanupMedia();
+          if (cancelled) return;
           if (action === "send" && blob.size > 0) {
             const file = new File(
               [blob],
-              `voice-message-${Date.now()}.${chosen.ext}`,
+              `voice-message-${Date.now()}.${ext}`,
               { type: recordedType }
             );
-            onSend(file);
+            onSendRef.current(file);
           } else {
-            onCancel();
+            onCancelRef.current();
           }
         };
 
@@ -150,12 +168,13 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
         setReady(true);
       } catch (err) {
         cleanupMedia();
+        if (cancelled) return;
         const msg =
           err instanceof DOMException && err.name === "NotAllowedError"
             ? "Microphone permission was denied."
             : "Could not access microphone.";
-        onError(msg);
-        onCancel();
+        onErrorRef.current(msg);
+        onCancelRef.current();
       }
     };
 
@@ -193,7 +212,7 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
       recorderRef.current.stop();
     } else {
       cleanupMedia();
-      onCancel();
+      onCancelRef.current();
     }
   };
 

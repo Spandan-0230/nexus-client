@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import jsQR from "jsqr";
-import { Check, Image as ImageIcon, Loader2, Settings, X, Zap, ZapOff } from "lucide-react";
-import { approveQrSession } from "../services/authBridge";
+import { Check, Image as ImageIcon, Keyboard, Loader2, RefreshCw, X, Zap, ZapOff } from "lucide-react";
+import { approveQrSession, toUserErrorMessage } from "../services/authBridge";
 
 interface QrScannerModalProps {
   onClose: () => void;
@@ -106,7 +106,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
       } catch (err) {
         if (closedRef.current) return;
         setStatus("error");
-        setStatusText(err instanceof Error ? err.message : "Could not verify QR code");
+        setStatusText(toUserErrorMessage(err, "Could not verify QR code"));
         window.setTimeout(() => {
           if (!closedRef.current) {
             handlingRef.current = false;
@@ -118,6 +118,17 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
     },
     [onApproved, stopStream]
   );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   useEffect(() => {
     closedRef.current = false;
@@ -295,6 +306,14 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
+      setStatus("error");
+      setStatusText("Could not read that image");
+      window.setTimeout(() => {
+        if (!closedRef.current) {
+          setStatus("scanning");
+          setStatusText("Scan QR code");
+        }
+      }, 1800);
     };
     img.src = url;
   };
@@ -323,13 +342,14 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
           <button
             type="button"
             className="qrscan-icon-btn"
-            aria-label="Scanner options"
+            aria-label={camUnavailable ? "Toggle manual code entry" : "Switch camera"}
+            title={camUnavailable ? "Enter code manually" : "Switch camera"}
             onClick={() => {
               if (camUnavailable) setManualInputOpen((p) => !p);
               else setFacingMode((m) => (m === "environment" ? "user" : "environment"));
             }}
           >
-            <Settings size={20} strokeWidth={2} />
+            <RefreshCw size={20} strokeWidth={2} />
           </button>
         </div>
       </div>
@@ -378,7 +398,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         )}
       </div>
 
-      <div className="qrscan-bottom">
+      <div className="qrscan-bottom" style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
         <input
           ref={fileRef}
           type="file"
@@ -393,6 +413,14 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         >
           <ImageIcon size={17} strokeWidth={2} />
           <span>Scan from photo</span>
+        </button>
+        <button
+          type="button"
+          className="qrscan-photo-pill"
+          onClick={() => setManualInputOpen((p) => !p)}
+        >
+          <Keyboard size={17} strokeWidth={2} />
+          <span>{manualInputOpen ? "Hide manual input" : "Enter code manually"}</span>
         </button>
       </div>
     </div>

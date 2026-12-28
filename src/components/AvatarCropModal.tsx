@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import { Loader2, Pencil, Upload, ZoomIn, ZoomOut } from "lucide-react";
+import { Loader2, Pencil, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
+import { isAndroidClient } from "../services/deviceSessionService";
 
 interface AvatarCropModalProps {
   currentAvatarUrl?: string | null;
@@ -49,7 +51,10 @@ export function AvatarCropModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!saving) onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -210,7 +215,7 @@ export function AvatarCropModal({
       await onSave(dataUrl);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save profile picture.");
+      setError(toUserErrorMessage(err, "Could not save profile picture."));
     } finally {
       setSaving(false);
     }
@@ -235,7 +240,7 @@ export function AvatarCropModal({
       await onSave(null);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not remove profile picture.");
+      setError(toUserErrorMessage(err, "Could not remove profile picture."));
     } finally {
       setSaving(false);
     }
@@ -269,7 +274,7 @@ export function AvatarCropModal({
             disabled={saving}
             onClick={onClose}
           >
-            ESC
+            {isAndroidClient() ? <X size={14} strokeWidth={2} /> : "ESC"}
           </button>
         </div>
 

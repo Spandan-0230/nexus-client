@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, ChevronUp, Code2, Copy, FileText } from "lucide-react";
+import { LinkPreviewCard } from "./LinkPreviewCard";
 
 interface RichMessageBodyProps {
   text: string;
@@ -151,6 +152,14 @@ export function CodeBlockCard({
   const isLong = lines.length > 14;
   const [expanded, setExpanded] = useState(!isLong);
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const visibleLines = expanded ? lines : lines.slice(0, 12);
 
@@ -463,7 +472,15 @@ function renderMarkdownBlocks(rawText: string, keyPrefix: string): ReactNode[] {
 export function RichMessageBody({ text, forceRaw = false }: RichMessageBodyProps) {
   const [preferPlain, setPreferPlain] = useState(forceRaw);
 
+  useEffect(() => {
+    setPreferPlain(forceRaw);
+  }, [forceRaw]);
+
   const hasFence = useMemo(() => /```[\s\S]*?```/.test(text), [text]);
+  const previewText = useMemo(
+    () => (hasFence ? text.replace(/```[\s\S]*?```/g, " ") : text),
+    [hasFence, text]
+  );
   const detectedLang = useMemo(
     () => (!hasFence && !preferPlain ? detectCodeLanguage(text) : null),
     [hasFence, preferPlain, text]
@@ -477,7 +494,7 @@ export function RichMessageBody({ text, forceRaw = false }: RichMessageBodyProps
         <CodeBlockCard
           code={text}
           language={detectedLang}
-          label={`${detectedLang} · auto-detected`}
+          label={detectedLang}
           autoDetected
           onTogglePlain={() => setPreferPlain(true)}
         />
@@ -524,5 +541,10 @@ export function RichMessageBody({ text, forceRaw = false }: RichMessageBodyProps
     segments.push(...renderMarkdownBlocks(text.slice(lastIndex), `seg-${segIdx++}`));
   }
 
-  return <div className="rich-body">{segments}</div>;
+  return (
+    <div className="rich-body">
+      {segments}
+      <LinkPreviewCard text={previewText} />
+    </div>
+  );
 }

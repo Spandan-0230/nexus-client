@@ -78,6 +78,27 @@ service cloud.firestore {
     //   - msgId: string (required, 1..128 chars)
     //   - updatedAt: timestamp (required)
     //
+    // Subcollection: users/{uid}/group_prefs
+    // Document ID: {groupId} (4..64 chars, not '.' or '..', no '/')
+    // Fields:
+    //   - muted: bool (required)
+    //   - mutedUntilMs: int | null (optional, >= 0 when non-null)
+    //   - pinned: bool (required)
+    //   - hidden: bool (required)
+    //   - nickname: string | null (optional, <= 32 chars when non-null)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: users/{uid}/group_notes
+    // Document ID: {noteKey} (1..400 chars)
+    // Fields:
+    //   - v: int (required, must equal 1)
+    //   - alg: string (required, must equal 'AES-GCM-256')
+    //   - iv: string (required, 12..32 chars)
+    //   - ct: string (required, 16..16384 chars)
+    //   - convId: string (required, 3..257 chars; stores groupId)
+    //   - msgId: string (required, 1..128 chars)
+    //   - updatedAt: timestamp (required)
+    //
     // Subcollection: users/{uid}/self_messages
     // Document ID: {msgId} (1..128 chars)
     // Fields:
@@ -127,6 +148,7 @@ service cloud.firestore {
     //   - usernameLower: string (required, matches ^[a-z0-9_]{3,20}$ and equals username.lower())
     //   - identityPubKey: map (optional, { kty: 'EC', crv: 'P-256', x: 32..128, y: 32..128 })
     //   - avatarDataUrl: string | null (optional, 32..80000 chars, data:image/(webp|jpeg|png);base64,...)
+    //   - allowNonFriendMessages: bool (optional, defaults to false when omitted)
     //   - updatedAt: timestamp (required)
     //
     // Collection: presence
@@ -141,9 +163,9 @@ service cloud.firestore {
     // Fields:
     //   - id: string (required, immutable, must equal {convId})
     //   - participants: list<string> (required, immutable, size 2, sorted, matches {convId})
-    //   - initiatorUid: string (required, immutable, must equal request.auth.uid on create)
-    //   - recipientUid: string (required, immutable, other participant)
-    //   - status: string (required, 'pending' | 'accepted' | 'declined' | 'blocked')
+    //   - initiatorUid: string (required, immutable except on declined -> pending reopen where caller becomes initiatorUid)
+    //   - recipientUid: string (required, immutable except on declined -> pending reopen where peer becomes recipientUid)
+    //   - status: string (required, 'pending' | 'accepted' | 'declined' | 'blocked'; unblock transitions strictly blocked -> declined)
     //   - blockedBy: string | null (required, blocker UID when status == 'blocked', else null)
     //   - lastMessageAt: int (required, >= 0)
     //   - lastMessageId: string | null (required, 1..128 chars when non-null)
@@ -170,6 +192,12 @@ service cloud.firestore {
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
     //
+    // Subcollection: conversations/{convId}/messages/{msgId}/reactions
+    // Document ID: {reactUid} (must equal request.auth.uid on write)
+    // Fields:
+    //   - emojis: list<string> (required, 0..6 items, each item 1..16 chars)
+    //   - updatedAt: timestamp (required)
+    //
     // Subcollection: conversations/{convId}/media
     // Document ID: {mediaId} (1..128 chars, not '.' or '..', no '/')
     // Fields:
@@ -194,7 +222,7 @@ service cloud.firestore {
     //   - id: string (required, immutable, must equal {groupId}, 4..64 chars)
     //   - name: string (required, 1..48 chars)
     //   - creatorUid: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
-    //   - memberUids: list<string> (required, 2..20 unique UIDs 1..128 chars; creator in memberUids on create;
+    //   - memberUids: list<string> (required, 2..5 unique UIDs 1..128 chars; creator in memberUids on create;
     //       creator may add/remove members while staying in memberUids; non-creator may remove only self)
     //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly; caller's entry validated
     //       as { v: 1, alg: 'AES-GCM-256', iv: 12..32, ct: 16..512, fromUid: string 1..128 } when in memberUids)
@@ -202,8 +230,13 @@ service cloud.firestore {
     //   - lastMessageId: string | null (required, valid msgId when non-null)
     //   - lastMessageSenderUid: string | null (required, in memberUids on create/meta update, 1..128 chars otherwise)
     //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
+    //   - typing: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
+    //   - lastReadAt: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
+    //   - lastDeliveredAt: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
+    //   - lastMessage* rollback/clear allowed when prev.lastMessageId no longer exists (cleared to null/0 or rolled back to existing message's authorUid)
+    //   - Creator may delete group messages, media, chunks, and reactions for clean deleteGroup(); message author may delete reactions only when deleting parent message atomically.
     //
     // Subcollection: groups/{groupId}/messages
     // Document ID: {msgId} (1..128 chars, not '.' or '..', no '/')
@@ -219,9 +252,35 @@ service cloud.firestore {
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
     //
+    // Subcollection: groups/{groupId}/messages/{msgId}/reactions
+    // Document ID: {reactUid} (must equal request.auth.uid on write)
+    // Fields:
+    //   - emojis: list<string> (required, 0..6 items, each item 1..16 chars)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: groups/{groupId}/media
+    // Document ID: {mediaId} (1..128 chars, not '.' or '..', no '/')
+    // Fields:
+    //   - uploaderUid: string (required, 1..128 chars, immutable on update, must equal request.auth.uid on create)
+    //   - chunkCount: int (required, 1..25, immutable on update)
+    //   - byteSize: int (required, 1..12000000, immutable on update)
+    //   - complete: bool (required)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - updatedAt: timestamp (required)
+    //
+    // Subcollection: groups/{groupId}/media/{mediaId}/chunks
+    // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
+    // Fields:
+    //   - index: int (required, 0..24 and < parent chunkCount, immutable — updates disabled)
+    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
+    //   - createdAt: timestamp (required, immutable — updates disabled)
+    //
     // Server-only collections (default-denied):
     //   - email_otps
     //   - pending_deletions
+    //   - _rate_limits
+    //   - qr_login_sessions
     //
     // ===============================================================
 
@@ -317,13 +376,33 @@ service cloud.firestore {
              request.auth.uid in get(convPath).data.participants;
     }
 
+    // Return true only when the peer's public profile explicitly opts in to non-friend messages.
+    function isPeerAllowingNonFriendMessages(participants) {
+      let peerUid = participants[0] == request.auth.uid ? participants[1] : participants[0];
+      let peerProfPath = /databases/$(database)/documents/public_profiles/$(peerUid);
+      return isValidMsgId(peerUid) &&
+             exists(peerProfPath) &&
+             ('allowNonFriendMessages' in get(peerProfPath).data) &&
+             get(peerProfPath).data.allowNonFriendMessages == true;
+    }
+
+    // Check participant membership AND conversation data allows new messages
+    function isConvDataOpenForMessages(conv) {
+      let parts = conv.participants;
+      return parts is list &&
+             parts.size() == 2 &&
+             request.auth.uid in parts &&
+             (conv.status == 'accepted' ||
+              (conv.status == 'pending' &&
+               isPeerAllowingNonFriendMessages(parts)));
+    }
+
     // Check participant membership AND conversation is open for new messages
     function isConvOpenForMessages(convId) {
       let convPath = /databases/$(database)/documents/conversations/$(convId);
       return isAuthenticated() &&
              exists(convPath) &&
-             request.auth.uid in get(convPath).data.participants &&
-             get(convPath).data.status in ['pending', 'accepted'];
+             isConvDataOpenForMessages(get(convPath).data);
     }
 
     // Validate a single message document ID path segment (safe for path interpolation)
@@ -363,32 +442,36 @@ service cloud.firestore {
              request.auth.uid in get(groupPath).data.memberUids;
     }
 
-    // Validate group memberUids list: 2..20 unique bounded UID strings
+    // Check that authenticated user is the creator of an existing group
+    function isGroupCreator(groupId) {
+      let groupPath = /databases/$(database)/documents/groups/$(groupId);
+      return isAuthenticated() &&
+             isValidGroupId(groupId) &&
+             exists(groupPath) &&
+             get(groupPath).data.creatorUid == request.auth.uid;
+    }
+
+    // Allow message author to clean up other members' reactions only while deleting the parent message atomically
+    function isDeletingOwnGroupMessage(groupId, msgId) {
+      let msgPath = /databases/$(database)/documents/groups/$(groupId)/messages/$(msgId);
+      return isValidMsgId(msgId) &&
+             exists(msgPath) &&
+             get(msgPath).data.authorUid == request.auth.uid &&
+             !existsAfter(msgPath);
+    }
+
+    // Validate group memberUids list: 2..5 unique bounded UID strings (compact to stay well under 1,000-expr limit)
     function isValidGroupMemberUids(uids) {
+      let n = uids.size();
       return uids is list &&
-             uids.size() >= 2 &&
-             uids.size() <= 20 &&
-             isValidUidStr(uids[0]) &&
-             isValidUidStr(uids[1]) &&
-             (uids.size() < 3 || isValidUidStr(uids[2])) &&
-             (uids.size() < 4 || isValidUidStr(uids[3])) &&
-             (uids.size() < 5 || isValidUidStr(uids[4])) &&
-             (uids.size() < 6 || isValidUidStr(uids[5])) &&
-             (uids.size() < 7 || isValidUidStr(uids[6])) &&
-             (uids.size() < 8 || isValidUidStr(uids[7])) &&
-             (uids.size() < 9 || isValidUidStr(uids[8])) &&
-             (uids.size() < 10 || isValidUidStr(uids[9])) &&
-             (uids.size() < 11 || isValidUidStr(uids[10])) &&
-             (uids.size() < 12 || isValidUidStr(uids[11])) &&
-             (uids.size() < 13 || isValidUidStr(uids[12])) &&
-             (uids.size() < 14 || isValidUidStr(uids[13])) &&
-             (uids.size() < 15 || isValidUidStr(uids[14])) &&
-             (uids.size() < 16 || isValidUidStr(uids[15])) &&
-             (uids.size() < 17 || isValidUidStr(uids[16])) &&
-             (uids.size() < 18 || isValidUidStr(uids[17])) &&
-             (uids.size() < 19 || isValidUidStr(uids[18])) &&
-             (uids.size() < 20 || isValidUidStr(uids[19])) &&
-             uids.toSet().size() == uids.size();
+             n >= 2 &&
+             n <= 5 &&
+             uids[0] is string && uids[0].matches('^[\\s\\S]{1,128}$') &&
+             uids[1] is string && uids[1].matches('^[\\s\\S]{1,128}$') &&
+             (n < 3 || (uids[2] is string && uids[2].matches('^[\\s\\S]{1,128}$'))) &&
+             (n < 4 || (uids[3] is string && uids[3].matches('^[\\s\\S]{1,128}$'))) &&
+             (n < 5 || (uids[4] is string && uids[4].matches('^[\\s\\S]{1,128}$'))) &&
+             uids.toSet().size() == n;
     }
 
     // Verify referenced latest message is newly created in this write/batch and belongs to caller.
@@ -615,6 +698,7 @@ service cloud.firestore {
         'usernameLower',
         'identityPubKey',
         'avatarDataUrl',
+        'allowNonFriendMessages',
         'updatedAt'
       ];
       let requiredFields = [
@@ -640,6 +724,7 @@ service cloud.firestore {
                data.avatarDataUrl.size() >= 32 &&
                data.avatarDataUrl.size() <= 80000 &&
                data.avatarDataUrl.matches('^data:image/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$'))) &&
+             (!('allowNonFriendMessages' in data) || data.allowNonFriendMessages is bool) &&
              data.updatedAt is timestamp;
     }
 
@@ -836,7 +921,7 @@ service cloud.firestore {
              data.typing[data.recipientUid] == 0;
     }
 
-    function isValidConversationStatusTransition(data, prev, uid) {
+    function isValidConversationStatusTransition(data, prev, uid, isReopenToPending) {
       let oldStatus = prev.status;
       let newStatus = data.status;
       let oldBlockedBy = prev.blockedBy;
@@ -846,7 +931,7 @@ service cloud.firestore {
               newStatus == 'blocked' &&
               newBlockedBy == uid) ||
              (oldStatus == 'blocked' &&
-              newStatus in ['pending', 'accepted', 'declined'] &&
+              newStatus == 'declined' &&
               uid == oldBlockedBy &&
               newBlockedBy == null) ||
              (oldStatus == 'pending' &&
@@ -856,9 +941,7 @@ service cloud.firestore {
              (oldStatus == 'accepted' &&
               newStatus == 'declined' &&
               newBlockedBy == null) ||
-             (oldStatus == 'declined' &&
-              newStatus == 'pending' &&
-              newBlockedBy == null);
+             (isReopenToPending && newBlockedBy == null);
     }
 
     function isValidRollbackMessage(convId, newId, senderUid, parts) {
@@ -970,50 +1053,41 @@ service cloud.firestore {
              (!('lastMessagePreview' in affected) || data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview));
     }
 
-    function isValidConversationUpdateBody(convId, data, prev, parts, uid) {
-      let allFields = [
-        'id',
-        'participants',
-        'initiatorUid',
-        'recipientUid',
-        'status',
-        'blockedBy',
-        'lastMessageAt',
-        'lastMessageId',
-        'lastMessageSenderUid',
-        'lastMessagePreview',
-        'lastReadAt',
-        'lastDeliveredAt',
-        'unreadCounts',
-        'typing',
-        'createdAt',
-        'updatedAt'
-      ];
-      let mutableFields = [
-        'status',
-        'blockedBy',
-        'lastMessageAt',
-        'lastMessageId',
-        'lastMessageSenderUid',
-        'lastMessagePreview',
-        'lastReadAt',
-        'lastDeliveredAt',
-        'unreadCounts',
-        'typing',
-        'updatedAt'
-      ];
-      let affected = data.diff(prev).affectedKeys();
+    function isValidConversationUpdateBody(convId, data, prev, parts, uid, affected) {
       let peerUid = parts[0] == uid ? parts[1] : parts[0];
+      let roleChanged = affected.hasAny(['initiatorUid', 'recipientUid']);
+      let isReopenToPending = prev.status == 'declined' && data.status == 'pending';
       let statusChanged = affected.hasAny(['status', 'blockedBy']);
       let metaChanged = affected.hasAny(['lastMessageAt', 'lastMessageId', 'lastMessageSenderUid', 'lastMessagePreview']);
       let unreadChanged = 'unreadCounts' in affected;
       return ((data.size() == 15 && !('lastDeliveredAt' in data)) ||
               (data.size() == 16 && 'lastDeliveredAt' in data)) &&
-             data.keys().hasOnly(allFields) &&
-             affected.hasOnly(mutableFields) &&
+             affected.hasOnly([
+               'initiatorUid',
+               'recipientUid',
+               'status',
+               'blockedBy',
+               'lastMessageAt',
+               'lastMessageId',
+               'lastMessageSenderUid',
+               'lastMessagePreview',
+               'lastReadAt',
+               'lastDeliveredAt',
+               'unreadCounts',
+               'typing',
+               'updatedAt'
+             ]) &&
              data.createdAt == prev.createdAt &&
              data.updatedAt is timestamp &&
-             (!statusChanged || isValidConversationStatusTransition(data, prev, uid)) &&
+             (!roleChanged || isReopenToPending) &&
+             (!isReopenToPending ||
+              (data.initiatorUid is string &&
+               data.initiatorUid == uid &&
+               data.recipientUid is string &&
+               data.recipientUid == peerUid &&
+               data.recipientUid != uid &&
+               data.blockedBy == null)) &&
+             (!statusChanged || isValidConversationStatusTransition(data, prev, uid, isReopenToPending)) &&
              isValidConversationFieldsUpdate(data, parts, affected) &&
              (!metaChanged || isValidConversationMetaCheck(convId, data, prev, parts, uid, unreadChanged)) &&
              (!('lastReadAt' in affected) || isValidParticipantMapSelfUpdate(data.lastReadAt, prev.lastReadAt, uid)) &&
@@ -1030,7 +1104,7 @@ service cloud.firestore {
       return parts is list &&
              parts.size() == 2 &&
              uid in parts &&
-             isValidConversationUpdateBody(convId, data, prev, parts, uid);
+             isValidConversationUpdateBody(convId, data, prev, parts, uid, data.diff(prev).affectedKeys());
     }
 
     function isValidDmMessage(data) {
@@ -1133,6 +1207,49 @@ service cloud.firestore {
              data.index < get(mediaPath).data.chunkCount;
     }
 
+    function isGroupMediaUploader(groupId, mediaId) {
+      let mediaPath = /databases/$(database)/documents/groups/$(groupId)/media/$(mediaId);
+      return isValidGroupId(groupId) &&
+             isValidMsgId(mediaId) &&
+             exists(mediaPath) &&
+             get(mediaPath).data.uploaderUid == request.auth.uid;
+    }
+
+    function isValidGroupMediaChunkCreate(groupId, mediaId, chunkId, data) {
+      let mediaPath = /databases/$(database)/documents/groups/$(groupId)/media/$(mediaId);
+      return isValidGroupId(groupId) &&
+             isValidMsgId(mediaId) &&
+             chunkId.matches('^[0-9]{1,2}$') &&
+             exists(mediaPath) &&
+             get(mediaPath).data.uploaderUid == request.auth.uid &&
+             isValidSelfMediaChunk(data) &&
+             chunkId == string(data.index) &&
+             data.index < get(mediaPath).data.chunkCount;
+    }
+
+    function isValidReactionEmoji(emoji) {
+      return emoji is string &&
+             emoji.size() >= 1 &&
+             emoji.size() <= 16;
+    }
+
+    function isValidReactionDoc(data) {
+      let allowedFields = ['emojis', 'updatedAt'];
+      let emojis = data.emojis;
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             emojis is list &&
+             emojis.size() >= 0 &&
+             emojis.size() <= 6 &&
+             (emojis.size() < 1 || isValidReactionEmoji(emojis[0])) &&
+             (emojis.size() < 2 || isValidReactionEmoji(emojis[1])) &&
+             (emojis.size() < 3 || isValidReactionEmoji(emojis[2])) &&
+             (emojis.size() < 4 || isValidReactionEmoji(emojis[3])) &&
+             (emojis.size() < 5 || isValidReactionEmoji(emojis[4])) &&
+             (emojis.size() < 6 || isValidReactionEmoji(emojis[5])) &&
+             data.updatedAt is timestamp;
+    }
+
     function isValidDevice(data) {
       let allowedFields = ['token', 'platform', 'updatedAt'];
       return hasOnlyAllowedFields(allowedFields) &&
@@ -1163,8 +1280,53 @@ service cloud.firestore {
              isValidUidStr(env.fromUid);
     }
 
+    function isValidOptionalGroupStateMap(data, field) {
+      return !(field in data) ||
+             (data[field] is map && data[field].size() <= 20);
+    }
+
+    function isValidGroupOptionalMapCreate(data, field) {
+      let uid = request.auth.uid;
+      return !(field in data) ||
+             (data[field] is map &&
+              data[field].size() <= 1 &&
+              data[field].keys().hasOnly([uid]) &&
+              (!(uid in data[field]) || (data[field][uid] is int && data[field][uid] >= 0)));
+    }
+
+    function isValidGroupOptionalMapSelfUpdate(data, prev, field, uid) {
+      return (field in data) &&
+             ((field in prev)
+               ? (prev[field] is map &&
+                  data[field] is map &&
+                  data[field].size() <= 20 &&
+                  isValidParticipantMapSelfDiff(data[field], prev[field], uid))
+               : (data[field] is map &&
+                  data[field].size() == 1 &&
+                  data[field].keys().hasOnly([uid]) &&
+                  uid in data[field] &&
+                  data[field][uid] is int &&
+                  data[field][uid] >= 0));
+    }
+
     function isValidGroup(data, groupId) {
       let allowedFields = [
+        'id',
+        'name',
+        'creatorUid',
+        'memberUids',
+        'memberKeys',
+        'lastMessageAt',
+        'lastMessageId',
+        'lastMessageSenderUid',
+        'lastMessagePreview',
+        'typing',
+        'lastReadAt',
+        'lastDeliveredAt',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredFields = [
         'id',
         'name',
         'creatorUid',
@@ -1179,7 +1341,7 @@ service cloud.firestore {
       ];
       return isValidGroupId(groupId) &&
              data.keys().hasOnly(allowedFields) &&
-             data.keys().hasAll(allowedFields) &&
+             data.keys().hasAll(requiredFields) &&
              data.id is string &&
              data.id == groupId &&
              data.name is string &&
@@ -1197,24 +1359,93 @@ service cloud.firestore {
              (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
              (data.lastMessageSenderUid == null || isValidUidStr(data.lastMessageSenderUid)) &&
              (data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview)) &&
+             isValidOptionalGroupStateMap(data, 'typing') &&
+             isValidOptionalGroupStateMap(data, 'lastReadAt') &&
+             isValidOptionalGroupStateMap(data, 'lastDeliveredAt') &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
 
-    function isValidGroupUpdate(groupId) {
-      let data = request.resource.data;
-      let prev = resource.data;
-      let uid = request.auth.uid;
-      let affected = data.diff(prev).affectedKeys();
-      return prev.memberUids is list &&
+    function isValidGroupRollbackMessage(groupId, newId, senderUid) {
+      let newMsgPath = /databases/$(database)/documents/groups/$(groupId)/messages/$(newId);
+      return isValidUidStr(senderUid) &&
+             existsAfter(newMsgPath) &&
+             senderUid == getAfter(newMsgPath).data.authorUid;
+    }
+
+    function isValidGroupMissingLastMessageUpdate(groupId, data, prev) {
+      let oldId = prev.lastMessageId;
+      let newId = data.lastMessageId;
+      let oldMsgMissing = isValidMsgId(oldId) &&
+                          !existsAfter(/databases/$(database)/documents/groups/$(groupId)/messages/$(oldId));
+      let cleared = newId == null &&
+                    data.lastMessageSenderUid == null &&
+                    data.lastMessagePreview == null &&
+                    data.lastMessageAt == 0;
+      let rolledBack = isValidMsgId(newId) &&
+                       newId != oldId &&
+                       isValidGroupRollbackMessage(groupId, newId, data.lastMessageSenderUid);
+      return oldMsgMissing && (cleared || rolledBack);
+    }
+
+    function hasAuthoredGroupMessageAfter(groupId, msgId, uid) {
+      let msgPath = /databases/$(database)/documents/groups/$(groupId)/messages/$(msgId);
+      return !exists(msgPath) &&
+             getAfter(msgPath).data.authorUid == uid;
+    }
+
+    function isValidGroupMetaCheck(groupId, data, prev, uid) {
+      let newId = data.lastMessageId;
+      let isNewMsg = newId is string && newId != prev.lastMessageId;
+      let normalUpdate = data.lastMessageSenderUid == uid &&
+                         newId is string &&
+                         (isNewMsg
+                           ? hasAuthoredGroupMessageAfter(groupId, newId, uid)
+                           : (prev.lastMessageSenderUid == uid &&
+                              data.lastMessageAt == prev.lastMessageAt));
+      return normalUpdate ||
+             isValidGroupMissingLastMessageUpdate(groupId, data, prev);
+    }
+
+    function isValidGroupMapPruneKeys(newMap, oldMap, isSelf, uid, keepUids) {
+      let md = newMap.diff(oldMap);
+      return md.addedKeys().size() == 0 &&
+             md.changedKeys().size() == 0 &&
+             (isSelf
+               ? md.removedKeys().hasOnly([uid])
+               : !md.removedKeys().hasAny(keepUids));
+    }
+
+    function isValidGroupMapPrune(data, prev, field, affected, isSelf, uid) {
+      return !(field in affected) || (
+               (field in prev) &&
+               (field in data) &&
+               prev[field] is map &&
+               data[field] is map &&
+               data[field].size() <= 20 &&
+               isValidGroupMapPruneKeys(data[field], prev[field], isSelf, uid, data.memberUids)
+             );
+    }
+
+    function isValidGroupStateMapsPruned(data, prev, affected, isSelf, uid) {
+      return isValidGroupMapPrune(data, prev, 'typing', affected, isSelf, uid) &&
+             isValidGroupMapPrune(data, prev, 'lastReadAt', affected, isSelf, uid) &&
+             isValidGroupMapPrune(data, prev, 'lastDeliveredAt', affected, isSelf, uid);
+    }
+
+    function isValidGroupUpdate(groupId, data, prev, uid, affected) {
+      return isValidGroupId(groupId) &&
+             prev.memberUids is list &&
              uid in prev.memberUids &&
-             areImmutableFieldsUnchanged(['id', 'creatorUid', 'createdAt']) &&
-             data.id == prev.id &&
-             data.creatorUid == prev.creatorUid &&
-             data.createdAt == prev.createdAt &&
-             isValidGroup(data, groupId) &&
+             !affected.hasAny(['id', 'creatorUid', 'createdAt']) &&
+             data.updatedAt is timestamp &&
              (
-               // Case A: Message metadata update (any current member, attributed to self)
+               // Case E (highest frequency): Self-only typing / read / delivered receipt update
+               (affected.hasOnly(['typing', 'lastReadAt', 'lastDeliveredAt', 'updatedAt']) &&
+                (!('typing' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'typing', uid)) &&
+                (!('lastReadAt' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'lastReadAt', uid)) &&
+                (!('lastDeliveredAt' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'lastDeliveredAt', uid))) ||
+               // Case A: Message metadata update (attributed to self) or rollback/clear when prev.lastMessageId is missing
                (affected.hasOnly([
                   'lastMessageAt',
                   'lastMessageId',
@@ -1222,23 +1453,50 @@ service cloud.firestore {
                   'lastMessagePreview',
                   'updatedAt'
                 ]) &&
-                data.lastMessageSenderUid == uid) ||
+                data.lastMessageAt is int &&
+                data.lastMessageAt >= 0 &&
+                (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
+                (data.lastMessageSenderUid == null || isValidUidStr(data.lastMessageSenderUid)) &&
+                (data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview)) &&
+                isValidGroupMetaCheck(groupId, data, prev, uid)) ||
                // Case B: Rename group (any current member)
-               affected.hasOnly(['name', 'updatedAt']) ||
-               // Case C: Creator adds/removes members & memberKeys (creator remains a member)
-               (prev.creatorUid == uid &&
-                affected.hasOnly(['memberUids', 'memberKeys', 'updatedAt']) &&
-                prev.creatorUid in data.memberUids) ||
+               (affected.hasOnly(['name', 'updatedAt']) &&
+                data.name is string &&
+                data.name.size() >= 1 &&
+                data.name.size() <= 48) ||
                // Case D: Non-creator member removes only themselves (leave group; preserves >= 2 members)
+               // and may prune only their own UID from state maps
                (prev.creatorUid != uid &&
-                affected.hasOnly(['memberUids', 'memberKeys', 'updatedAt']) &&
+                affected.hasOnly(['memberUids', 'memberKeys', 'typing', 'lastReadAt', 'lastDeliveredAt', 'updatedAt']) &&
+                affected.hasAny(['memberUids', 'memberKeys']) &&
+                data.memberUids is list &&
+                data.memberUids.size() >= 2 &&
                 data.memberUids.size() == prev.memberUids.size() - 1 &&
                 !(uid in data.memberUids) &&
                 prev.memberUids.hasAll(data.memberUids) &&
                 prev.memberKeys is map &&
+                data.memberKeys is map &&
                 data.memberKeys.size() == prev.memberKeys.size() - 1 &&
                 !(uid in data.memberKeys) &&
-                prev.memberKeys.diff(data.memberKeys).affectedKeys().hasOnly([uid]))
+                prev.memberKeys.diff(data.memberKeys).affectedKeys().hasOnly([uid]) &&
+                isValidGroupStateMapsPruned(data, prev, affected, true, uid)) ||
+               // Case C: Creator adds/removes members & memberKeys (creator remains a member)
+               // and may prune departing/already-departed UIDs from state maps (no adds/edits)
+               (prev.creatorUid == uid &&
+                affected.hasOnly(['memberUids', 'memberKeys', 'typing', 'lastReadAt', 'lastDeliveredAt', 'updatedAt']) &&
+                data.memberUids is list &&
+                prev.creatorUid in data.memberUids &&
+                (!affected.hasAny(['memberUids', 'memberKeys']) ||
+                 (((data.memberUids.size() < prev.memberUids.size() &&
+                    prev.memberUids.hasAll(data.memberUids) &&
+                    data.memberUids.size() >= 2 &&
+                    data.memberUids.toSet().size() == data.memberUids.size()) ||
+                   isValidGroupMemberUids(data.memberUids)) &&
+                  data.memberKeys is map &&
+                  data.memberKeys.size() == data.memberUids.size() &&
+                  data.memberKeys.keys().hasAll(data.memberUids) &&
+                  isValidGroupKeyEnvelope(data.memberKeys[uid]))) &&
+                isValidGroupStateMapsPruned(data, prev, affected, false, uid))
              );
     }
 
@@ -1307,7 +1565,28 @@ service cloud.firestore {
       allow create, update: if isOwner(uid) &&
                               noteKey.size() >= 1 &&
                               noteKey.size() <= 400 &&
-                              isValidDmNote(request.resource.data);
+                              isValidDmNote(request.resource.data) &&
+                              isValidMsgId(request.resource.data.msgId);
+    }
+
+    // Owner-only per-group preferences (muted/pinned/hidden/nickname)
+    match /users/{uid}/group_prefs/{groupId} {
+      allow get, list, delete: if isOwner(uid);
+
+      allow create, update: if isOwner(uid) &&
+                              isValidGroupId(groupId) &&
+                              isValidDmPrefs(request.resource.data);
+    }
+
+    // Owner-only vault-encrypted personal notes attached to Group DM messages
+    match /users/{uid}/group_notes/{noteKey} {
+      allow get, list, delete: if isOwner(uid);
+
+      allow create, update: if isOwner(uid) &&
+                              noteKey.size() >= 1 &&
+                              noteKey.size() <= 400 &&
+                              isValidDmNote(request.resource.data) &&
+                              isValidMsgId(request.resource.data.msgId);
     }
 
     // Owner-only E2EE synced self-DM messages
@@ -1477,6 +1756,19 @@ service cloud.firestore {
 
         allow delete: if isConvParticipant(convId) &&
                         resource.data.authorUid == request.auth.uid;
+
+        // Per-user emoji reactions on a message
+        match /reactions/{reactUid} {
+          allow get, list: if isConvParticipant(convId);
+
+          allow create, update: if isConvOpenForMessages(convId) &&
+                                  isValidMsgId(msgId) &&
+                                  reactUid == request.auth.uid &&
+                                  isValidReactionDoc(request.resource.data);
+
+          allow delete: if isConvParticipant(convId) &&
+                          reactUid == request.auth.uid;
+        }
       }
 
       // E2EE chunked media attachments within a conversation (ciphertext only; metadata in message ct)
@@ -1531,10 +1823,19 @@ service cloud.firestore {
                       request.auth.uid in request.resource.data.memberUids &&
                       (request.resource.data.lastMessageSenderUid == null ||
                        request.resource.data.lastMessageSenderUid in request.resource.data.memberUids) &&
-                      isValidGroup(request.resource.data, groupId);
+                      isValidGroup(request.resource.data, groupId) &&
+                      isValidGroupOptionalMapCreate(request.resource.data, 'typing') &&
+                      isValidGroupOptionalMapCreate(request.resource.data, 'lastReadAt') &&
+                      isValidGroupOptionalMapCreate(request.resource.data, 'lastDeliveredAt');
 
       allow update: if isAuthenticated() &&
-                      isValidGroupUpdate(groupId);
+                      isValidGroupUpdate(
+                        groupId,
+                        request.resource.data,
+                        resource.data,
+                        request.auth.uid,
+                        request.resource.data.diff(resource.data).affectedKeys()
+                      );
 
       allow delete: if isAuthenticated() &&
                       resource.data.creatorUid == request.auth.uid;
@@ -1571,7 +1872,72 @@ service cloud.firestore {
 
         allow delete: if isAuthenticated() &&
                         isGroupMember(groupId) &&
-                        resource.data.authorUid == request.auth.uid;
+                        (resource.data.authorUid == request.auth.uid ||
+                         isGroupCreator(groupId));
+
+        // Per-user emoji reactions on a message
+        match /reactions/{reactUid} {
+          allow get, list: if isAuthenticated() &&
+                            isGroupMember(groupId);
+
+          allow create, update: if isAuthenticated() &&
+                                  isGroupMember(groupId) &&
+                                  isValidMsgId(msgId) &&
+                                  reactUid == request.auth.uid &&
+                                  isValidReactionDoc(request.resource.data);
+
+          allow delete: if isAuthenticated() &&
+                          isGroupMember(groupId) &&
+                          (reactUid == request.auth.uid ||
+                           isGroupCreator(groupId) ||
+                           isDeletingOwnGroupMessage(groupId, msgId));
+        }
+      }
+
+      // E2EE chunked media attachments within a group (ciphertext only; metadata in message ct)
+      match /media/{mediaId} {
+        allow get, list: if isAuthenticated() &&
+                          isGroupMember(groupId);
+
+        allow create: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        isValidMsgId(mediaId) &&
+                        request.resource.data.uploaderUid == request.auth.uid &&
+                        isValidDmMedia(request.resource.data);
+
+        allow update: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        isValidMsgId(mediaId) &&
+                        resource.data.uploaderUid == request.auth.uid &&
+                        areImmutableFieldsUnchanged(['uploaderUid', 'chunkCount', 'byteSize', 'createdAt']) &&
+                        request.resource.data.uploaderUid == resource.data.uploaderUid &&
+                        request.resource.data.chunkCount == resource.data.chunkCount &&
+                        request.resource.data.byteSize == resource.data.byteSize &&
+                        request.resource.data.createdAt == resource.data.createdAt &&
+                        isValidDmMedia(request.resource.data);
+
+        allow delete: if isAuthenticated() &&
+                        isGroupMember(groupId) &&
+                        isValidMsgId(mediaId) &&
+                        (resource.data.uploaderUid == request.auth.uid ||
+                         isGroupCreator(groupId));
+
+        // Immutable encrypted media chunks belonging to the parent media document
+        match /chunks/{chunkId} {
+          allow get, list: if isAuthenticated() &&
+                            isGroupMember(groupId);
+
+          allow create: if isAuthenticated() &&
+                          isGroupMember(groupId) &&
+                          isValidGroupMediaChunkCreate(groupId, mediaId, chunkId, request.resource.data);
+
+          allow update: if false;
+
+          allow delete: if isAuthenticated() &&
+                          isGroupMember(groupId) &&
+                          (isGroupMediaUploader(groupId, mediaId) ||
+                           isGroupCreator(groupId));
+        }
       }
     }
 

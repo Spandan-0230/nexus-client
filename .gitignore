@@ -31,3 +31,8 @@ service-account*.json
 *.log
 .DS_Store
 Thumbs.db
+
+# Local QA docs & checklists (kept out of git)
+FEATURES_CHECKLIST.txt
+NEXUS_FULL_SPEC_AND_TEST_GUIDE*.docx
+HANDOFF_*.md

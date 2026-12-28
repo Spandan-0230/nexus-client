@@ -1,5 +1,7 @@
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,8 +24,10 @@ import {
   File as FileIcon,
   FileText,
   Film,
+  Forward,
   Image as ImageIcon,
   KeyRound,
+  ListChecks,
   Loader2,
   Lock,
   MessageSquare,
@@ -51,10 +55,12 @@ import {
   describeAttachmentListPreview,
   formatFileSize,
   getEditRemainingMs,
+  MAX_SELF_TEXT_LENGTH,
   type ReplyRef,
   type SelfMessage,
   type VaultStatus,
 } from "../services/chatSync";
+import { toUserErrorMessage } from "../services/authBridge";
 import { startBatchDownload } from "../services/downloadManager";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import { MessageAttachments } from "./AttachmentPreview";
@@ -63,6 +69,7 @@ import { ImageUploadModal, type ImageUploadDraftItem } from "./ImageUploadModal"
 import { Avatar } from "./Avatar";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
+import { MultiSelectBar } from "./MultiSelectBar";
 import { emitUiHint } from "./NotificationToast";
 import { RichMessageBody } from "./RichMessageBody";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
@@ -113,6 +120,7 @@ interface SelfDmViewProps {
   onTogglePin: (id: string) => Promise<void>;
   focusMessageId: string | null;
   onFocusHandled: () => void;
+  onForward?: (text: string) => void;
 }
 
 interface SelfDmInfoPanelProps {
@@ -244,7 +252,12 @@ export function SelfDmView({
   onTogglePin,
   focusMessageId,
   onFocusHandled,
+  onForward,
 }: SelfDmViewProps) {
+  const [visibleLimit, setVisibleLimit] = useState(120);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const [imageModal, setImageModal] = useState<{
@@ -289,7 +302,21 @@ export function SelfDmView({
   const [vaultSubmitting, setVaultSubmitting] = useState(false);
   const [vaultFormError, setVaultFormError] = useState<string | null>(null);
 
+  const switchUnlockMode = (next: "unlock" | "recover" | "reset") => {
+    setUnlockMode(next);
+    setPassInput("");
+    setPassConfirm("");
+    setRecoveryInput("");
+    setResetConfirmText("");
+    setShowPass(false);
+    setVaultFormError(null);
+  };
+
+  const handleCloseEmoji = useCallback(() => setEmojiOpen(false), []);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const loadEarlierAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
@@ -323,6 +350,77 @@ export function SelfDmView({
   }, [messages, searchQuery]);
 
   const isFiltered = searchQuery.trim().length > 0;
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedMessages = selectMode
+    ? filteredMessages.filter((m) => selectedIds.has(m.id))
+    : [];
+
+  const buildSelectedSelfText = () => {
+    if (selectedMessages.length === 1) {
+      return selectedMessages[0].text.trim() || (selectedMessages[0].attachments?.map((a) => a.name).join("\n") ?? "");
+    }
+    return selectedMessages
+      .map((m) => `[${m.timestamp}] ${m.text.trim() || (m.attachments?.map((a) => a.name).join(", ") ?? "")}`)
+      .join("\n");
+  };
+
+  const handleBulkCopy = () => {
+    const text = buildSelectedSelfText().trim();
+    if (!text) return;
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        emitUiHint("Copied", `Copied ${selectedMessages.length} message${selectedMessages.length === 1 ? "" : "s"}.`);
+        exitSelectMode();
+      },
+      () => emitUiHint("Copy failed", "Could not access clipboard.", "warning")
+    );
+  };
+
+  const handleBulkForward = () => {
+    if (!onForward) return;
+    const text = buildSelectedSelfText().trim();
+    if (!text) return;
+    onForward(text);
+    exitSelectMode();
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedMessages.length === 0) return;
+    setBulkBusy(true);
+    let ok = 0;
+    try {
+      for (const m of selectedMessages) {
+        try {
+          await onDeleteMessage(m);
+          ok += 1;
+        } catch {
+          // continue deleting remaining selected items
+        }
+      }
+      if (ok > 0) {
+        emitUiHint("Deleted", `Deleted ${ok} message${ok === 1 ? "" : "s"}.`);
+      } else {
+        emitUiHint("Delete failed", "Could not delete selected messages.", "warning");
+      }
+      exitSelectMode();
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (messages.length > prevCountRef.current && !isFiltered) {
@@ -390,6 +488,17 @@ export function SelfDmView({
     setPendingScrollId(id);
   };
 
+  useLayoutEffect(() => {
+    const anchor = loadEarlierAnchorRef.current;
+    const el = timelineRef.current;
+    if (!anchor || !el) return;
+    loadEarlierAnchorRef.current = null;
+    const delta = el.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [visibleLimit]);
+
   useEffect(() => {
     if (!pendingScrollId) return;
     if (searchQuery !== "") return;
@@ -400,10 +509,20 @@ export function SelfDmView({
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
       setPendingScrollId(null);
-    } else if (vaultStatus === "unlocked" && !messages.some((m) => m.id === pendingScrollId)) {
-      setPendingScrollId(null);
+    } else if (vaultStatus === "unlocked") {
+      const targetIdx = messages.findIndex((m) => m.id === pendingScrollId);
+      if (targetIdx === -1) {
+        setPendingScrollId(null);
+      } else {
+        const needed = messages.length - targetIdx;
+        if (needed > visibleLimit) {
+          setVisibleLimit(needed + 20);
+        } else {
+          setPendingScrollId(null);
+        }
+      }
     }
-  }, [pendingScrollId, searchQuery, messages, vaultStatus]);
+  }, [pendingScrollId, searchQuery, messages, vaultStatus, visibleLimit]);
 
   useEffect(() => {
     if (!focusMessageId) return;
@@ -530,6 +649,10 @@ export function SelfDmView({
     if (vaultStatus !== "unlocked") return;
     const trimmed = draft.trim();
     if (!trimmed && list.length === 0) return;
+    if (trimmed.length > MAX_SELF_TEXT_LENGTH) {
+      setComposerError(`Message exceeds ${MAX_SELF_TEXT_LENGTH.toLocaleString()} characters.`);
+      return;
+    }
     const filesToSend = list.map((p) => p.file);
     const wasTextOnly = filesToSend.length === 0;
     if (sending && !wasTextOnly) return;
@@ -572,13 +695,13 @@ export function SelfDmView({
         if (outcome.status === "timeout") {
           emitUiHint(
             "Still syncing",
-            "Message queued locally while waiting for Firestore.",
+            "Message saved offline — it will send automatically when you reconnect.",
             "warning"
           );
           void sendPromise.catch((err) => {
             emitUiHint(
               "Send failed",
-              err instanceof Error ? err.message : "Failed to send encrypted message.",
+              toUserErrorMessage(err, "Failed to send encrypted message."),
               "warning"
             );
           });
@@ -586,9 +709,7 @@ export function SelfDmView({
           setDraft((prev) => (prev ? prev : prevDraft));
           setReplyTarget((prev) => prev ?? prevReply);
           setComposerError(
-            outcome.err instanceof Error
-              ? outcome.err.message
-              : "Failed to send encrypted message."
+            toUserErrorMessage(outcome.err, "Failed to send encrypted message.")
           );
         } else if (isFiltered) {
           setSearchQuery("");
@@ -608,7 +729,7 @@ export function SelfDmView({
         }
       }
     } catch (err) {
-      setComposerError(err instanceof Error ? err.message : "Failed to send encrypted message.");
+      setComposerError(toUserErrorMessage(err, "Failed to send encrypted message."));
     } finally {
       setSending(false);
       setUploadState(null);
@@ -673,7 +794,7 @@ export function SelfDmView({
       setUploadState({ label, pct });
     })
       .catch((err) => {
-        setComposerError(err instanceof Error ? err.message : "Could not send voice message.");
+        setComposerError(toUserErrorMessage(err, "Could not send voice message."));
       })
       .finally(() => {
         setSending(false);
@@ -693,7 +814,7 @@ export function SelfDmView({
     try {
       await onSaveNote(id, trimmed || undefined);
     } catch (err) {
-      emitUiHint("Note error", err instanceof Error ? err.message : "Could not save note.", "warning");
+      emitUiHint("Note error", toUserErrorMessage(err, "Could not save note."), "warning");
     }
   };
 
@@ -710,6 +831,12 @@ export function SelfDmView({
   const saveEdit = async (msg: SelfMessage) => {
     const trimmed = editDraft.trim();
     if (!trimmed) return;
+    if (trimmed === msg.text.trim()) {
+      setEditingId(null);
+      setEditDraft("");
+      setEditError(null);
+      return;
+    }
     if (!canEditMessage(msg, Date.now())) {
       setEditError("Edit window expired (15 minutes). Copy your text to send a new message.");
       return;
@@ -720,14 +847,14 @@ export function SelfDmView({
       setEditDraft("");
       setEditError(null);
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : "Could not save edit.");
+      setEditError(toUserErrorMessage(err, "Could not save edit."));
     }
   };
 
   const handleRequestDelete = (msg: SelfMessage) => {
     if (skipDeleteConfirm) {
       void onDeleteMessage(msg).catch((err) => {
-        emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
+        emitUiHint("Delete failed", toUserErrorMessage(err, "Could not delete message."), "warning");
       });
       return;
     }
@@ -744,7 +871,7 @@ export function SelfDmView({
     try {
       await onDeleteMessage(target);
     } catch (err) {
-      emitUiHint("Delete failed", err instanceof Error ? err.message : "Could not delete message.", "warning");
+      emitUiHint("Delete failed", toUserErrorMessage(err, "Could not delete message."), "warning");
     }
   };
 
@@ -788,7 +915,7 @@ export function SelfDmView({
         setPassInput("");
         setPassConfirm("");
       } catch (err) {
-        setVaultFormError(err instanceof Error ? err.message : "Could not initialize encrypted vault.");
+        setVaultFormError(toUserErrorMessage(err, "Could not initialize encrypted vault."));
       } finally {
         setVaultSubmitting(false);
       }
@@ -814,7 +941,7 @@ export function SelfDmView({
           setPassConfirm("");
           setUnlockMode("unlock");
         } catch (err) {
-          setVaultFormError(err instanceof Error ? err.message : "Could not recover vault.");
+          setVaultFormError(toUserErrorMessage(err, "Could not recover vault."));
         } finally {
           setVaultSubmitting(false);
         }
@@ -832,7 +959,7 @@ export function SelfDmView({
           setResetConfirmText("");
           setUnlockMode("unlock");
         } catch (err) {
-          setVaultFormError(err instanceof Error ? err.message : "Could not reset vault.");
+          setVaultFormError(toUserErrorMessage(err, "Could not reset vault."));
         } finally {
           setVaultSubmitting(false);
         }
@@ -848,7 +975,7 @@ export function SelfDmView({
         await onUnlockVault(passInput);
         setPassInput("");
       } catch (err) {
-        setVaultFormError(err instanceof Error ? err.message : "Incorrect sync passphrase.");
+        setVaultFormError(toUserErrorMessage(err, "Incorrect sync passphrase."));
       } finally {
         setVaultSubmitting(false);
       }
@@ -918,7 +1045,7 @@ export function SelfDmView({
           className={itemCls}
           onClick={() => {
             void onTogglePin(msg.id).catch((err) => {
-              emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+              emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
             });
             setMenuState(null);
           }}
@@ -959,6 +1086,33 @@ export function SelfDmView({
         >
           <Copy size={isSheet ? 16 : 13.5} strokeWidth={2} />
           <span>Copy</span>
+        </button>
+        {onForward && msg.text.trim() && (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemCls}
+            onClick={() => {
+              onForward(msg.text);
+              setMenuState(null);
+            }}
+          >
+            <Forward size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            <span>Forward</span>
+          </button>
+        )}
+        <button
+          type="button"
+          role="menuitem"
+          className={itemCls}
+          onClick={() => {
+            setSelectMode(true);
+            setSelectedIds(new Set([msg.id]));
+            setMenuState(null);
+          }}
+        >
+          <ListChecks size={isSheet ? 16 : 13.5} strokeWidth={2} />
+          <span>Select</span>
         </button>
         <div className="dash-popover-divider" />
         <button
@@ -1104,7 +1258,12 @@ export function SelfDmView({
               <AlertCircle size={18} strokeWidth={1.9} />
             </div>
             <h2>Could not connect to encrypted sync</h2>
-            <p>{vaultError || "Check your connection or Firestore rules and try again."}</p>
+            <p>
+              {toUserErrorMessage(
+                vaultError,
+                "Check your internet connection and try again."
+              )}
+            </p>
             <button type="button" className="dash-primary-pill" onClick={onRetryVault}>
               <RefreshCw size={13} strokeWidth={2} />
               <span>Retry</span>
@@ -1130,18 +1289,18 @@ export function SelfDmView({
                   ? "Unlock with Recovery Key"
                   : unlockMode === "reset"
                     ? "Reset Encrypted Vault"
-                    : "New device verification"}
+                    : "One-time device unlock"}
             </h2>
             <p>
               {vaultStatus === "needs_setup"
-                ? "Set a Sync Passphrase once to encrypt your chats, notes, and files end-to-end. This device stays unlocked silently on restart, and you can email yourself a Recovery Key right after."
+                ? "Create a Sync Passphrase once to encrypt your chats, notes, and files end-to-end. This device stays unlocked silently on restart."
                 : unlockMode === "recover"
                   ? hasRecoveryKey
-                    ? "Paste your Emergency Recovery Key (NX-XXXX-...) to unlock this device and set a new Sync Passphrase with zero data loss."
-                    : "No Recovery Key was saved for this vault yet. Unlock with your original passphrase or reset the vault below."
+                    ? "Paste your Emergency Recovery Key (NX-XXXX-...) to unlock this device and set a new Sync Passphrase."
+                    : "No Recovery Key was saved yet. Unlock with your original passphrase or reset the vault below."
                   : unlockMode === "reset"
-                    ? "Permanently deletes all encrypted messages, notes, and media chunks on Firestore and starts fresh. This cannot be undone."
-                    : "Enter your Sync Passphrase once on this device. Once unlocked, Nexus remembers this device automatically so you won't be asked again."}
+                    ? "Permanently deletes all your encrypted messages, notes, and files and starts fresh."
+                    : "Enter your Sync Passphrase once on this device. Nexus remembers this device automatically so you won't be asked again."}
             </p>
 
             <div className="dash-vault-fields">
@@ -1281,13 +1440,10 @@ export function SelfDmView({
               <button
                 type="button"
                 className="dash-rec-email-btn dash-vault-alt-btn"
-                onClick={() => {
-                  setUnlockMode("recover");
-                  setVaultFormError(null);
-                }}
+                onClick={() => switchUnlockMode("recover")}
               >
                 <KeyRound size={13} strokeWidth={2} />
-                <span>Unlock with Recovery Key (NX-XXXX-...)</span>
+                <span>Unlock with Recovery Key</span>
               </button>
             )}
 
@@ -1303,10 +1459,7 @@ export function SelfDmView({
                     <button
                       type="button"
                       className="dash-vault-link"
-                      onClick={() => {
-                        setUnlockMode("recover");
-                        setVaultFormError(null);
-                      }}
+                      onClick={() => switchUnlockMode("recover")}
                     >
                       Forgot passphrase?
                     </button>
@@ -1317,10 +1470,7 @@ export function SelfDmView({
                   <button
                     type="button"
                     className="dash-vault-link"
-                    onClick={() => {
-                      setUnlockMode("unlock");
-                      setVaultFormError(null);
-                    }}
+                    onClick={() => switchUnlockMode("unlock")}
                   >
                     Back to passphrase unlock
                   </button>
@@ -1330,10 +1480,7 @@ export function SelfDmView({
                   <button
                     type="button"
                     className="dash-vault-link dash-vault-link--danger"
-                    onClick={() => {
-                      setUnlockMode("reset");
-                      setVaultFormError(null);
-                    }}
+                    onClick={() => switchUnlockMode("reset")}
                   >
                     Reset vault
                   </button>
@@ -1344,7 +1491,7 @@ export function SelfDmView({
         </div>
       ) : (
         <>
-          <div className="dash-dm-timeline" role="log" aria-label="Encrypted messages timeline">
+          <div ref={timelineRef} className="dash-dm-timeline" role="log" aria-label="Encrypted messages timeline">
             {decryptFailures > 0 && (
               <div className="dash-inline-notice" role="alert">
                 {decryptFailures} synced message{decryptFailures === 1 ? "" : "s"} could not be
@@ -1376,8 +1523,27 @@ export function SelfDmView({
               </div>
             ) : (
               <div className="dash-dm-list">
-                {filteredMessages.map((msg, idx) => {
-                  const prev = idx > 0 ? filteredMessages[idx - 1] : null;
+                {filteredMessages.length > visibleLimit && (
+                  <button
+                    type="button"
+                    className="nx-load-earlier-btn"
+                    onClick={() => {
+                      const el = timelineRef.current;
+                      loadEarlierAnchorRef.current = {
+                        prevScrollHeight: el?.scrollHeight ?? 0,
+                        prevScrollTop: el?.scrollTop ?? 0,
+                      };
+                      setVisibleLimit((n) => n + 120);
+                    }}
+                  >
+                    Show earlier messages ({filteredMessages.length - visibleLimit} more)
+                  </button>
+                )}
+                {(filteredMessages.length > visibleLimit
+                  ? filteredMessages.slice(filteredMessages.length - visibleLimit)
+                  : filteredMessages
+                ).map((msg, idx, visibleArr) => {
+                  const prev = idx > 0 ? visibleArr[idx - 1] : null;
                   const currentDateKey = getDateKey(msg.createdAt, msg.createdAtMs);
                   const prevDateKey = prev ? getDateKey(prev.createdAt, prev.createdAtMs) : null;
                   const showDateDivider =
@@ -1418,7 +1584,21 @@ export function SelfDmView({
                   const status = msg.deliveryStatus ?? "synced";
 
                   return (
-                    <div key={msg.id} className="dash-dm-entry-wrap">
+                    <div
+                      key={msg.id}
+                      className={`dash-dm-entry-wrap ${selectMode ? "is-select-mode" : ""} ${selectedIds.has(msg.id) ? "is-selected" : ""}`}
+                      onClickCapture={
+                        selectMode
+                          ? (e) => {
+                              const target = e.target as Element | null;
+                              if (target?.closest(".nx-select-check, .dash-inline-delete-bar")) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              toggleSelectId(msg.id);
+                            }
+                          : undefined
+                      }
+                    >
                       {dateLabel && (
                         <div className="dash-dm-date-divider" role="separator">
                           <span>· {dateLabel} ·</span>
@@ -1429,7 +1609,7 @@ export function SelfDmView({
                         id={`dm-msg-${msg.id}`}
                         isOwn={true}
                         canEdit={editable}
-                        disabled={isEditing || isEditingNote}
+                        disabled={isEditing || isEditingNote || selectMode}
                         ariaLabel={`${displayName}: ${msg.text || "Attachment"}`}
                         className={`dash-dm-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""} ${status === "sending" ? "is-sending" : ""} ${status === "error" ? "is-error" : ""}`}
                         onReply={() => handleReplyAction(msg)}
@@ -1446,7 +1626,7 @@ export function SelfDmView({
                         {msg.replyTo && (
                           <button
                             type="button"
-                            className="dash-reply-row"
+                            className={`dash-reply-row ${selectMode ? "nx-select-locked" : ""}`}
                             onClick={() => scrollToMessage(msg.replyTo!.id)}
                           >
                             <span className="dash-reply-spline" aria-hidden="true" />
@@ -1460,6 +1640,20 @@ export function SelfDmView({
                         )}
 
                         <div className="dash-dm-row-main">
+                          {selectMode && (
+                            <button
+                              type="button"
+                              className={`nx-select-check ${selectedIds.has(msg.id) ? "is-checked" : ""}`}
+                              aria-label={selectedIds.has(msg.id) ? "Deselect message" : "Select message"}
+                              aria-pressed={selectedIds.has(msg.id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSelectId(msg.id);
+                              }}
+                            >
+                              {selectedIds.has(msg.id) && <Check size={11} strokeWidth={3} />}
+                            </button>
+                          )}
                           {isGrouped ? (
                             <span className="dash-dm-avatar-spacer" aria-hidden="true" />
                           ) : (
@@ -1470,7 +1664,7 @@ export function SelfDmView({
                             />
                           )}
 
-                          <div className="dash-dm-content">
+                          <div className={`dash-dm-content ${selectMode ? "nx-select-locked" : ""}`}>
                             {!isGrouped && (
                               <div className="dash-dm-meta-line">
                                 <span className="dash-dm-author">{displayName}</span>
@@ -1659,7 +1853,7 @@ export function SelfDmView({
                                           setNoteEditingId(null);
                                           setNoteDraft("");
                                           void onSaveNote(msg.id, undefined).catch((err) => {
-                                            emitUiHint("Note error", err instanceof Error ? err.message : "Could not remove note.", "warning");
+                                            emitUiHint("Note error", toUserErrorMessage(err, "Could not remove note."), "warning");
                                           });
                                         }}
                                       >
@@ -1703,7 +1897,7 @@ export function SelfDmView({
                         </div>
 
                         {/* Two-Island Floating Action Keyblock (Desktop) */}
-                        {!isEditing && (
+                        {!isEditing && !selectMode && (
                           <div className="dash-kb-toolbar" role="toolbar" aria-label="Message actions">
                             <div className="dash-kb-island">
                               <button
@@ -1763,7 +1957,7 @@ export function SelfDmView({
                                 aria-label={msg.pinned ? "Unpin message" : "Pin message"}
                                 onClick={() =>
                                   void onTogglePin(msg.id).catch((err) => {
-                                    emitUiHint("Pin failed", err instanceof Error ? err.message : "Could not update pin.", "warning");
+                                    emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
                                   })
                                 }
                               >
@@ -1777,6 +1971,29 @@ export function SelfDmView({
                                 onClick={() => void handleCopy(msg)}
                               >
                                 {copiedId === msg.id ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={1.9} />}
+                              </button>
+                              {onForward && msg.text.trim() && (
+                                <button
+                                  type="button"
+                                  className="dash-kb-btn"
+                                  title="Forward"
+                                  aria-label="Forward message"
+                                  onClick={() => onForward(msg.text)}
+                                >
+                                  <Forward size={13} strokeWidth={1.9} />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="dash-kb-btn"
+                                title="Select"
+                                aria-label="Select messages"
+                                onClick={() => {
+                                  setSelectMode(true);
+                                  setSelectedIds(new Set([msg.id]));
+                                }}
+                              >
+                                <ListChecks size={13} strokeWidth={1.9} />
                               </button>
                             </div>
                             <button
@@ -1803,6 +2020,22 @@ export function SelfDmView({
                             </span>
                           </span>
                           <div className="dash-inline-delete-actions">
+                            <label
+                              className="checkbox-row"
+                              htmlFor={`self-skip-del-${msg.id}`}
+                              style={{ marginTop: 0, gap: 6, whiteSpace: "nowrap" }}
+                            >
+                              <input
+                                id={`self-skip-del-${msg.id}`}
+                                type="checkbox"
+                                checked={dontShowAgain}
+                                onChange={(e) => setDontShowAgain(e.target.checked)}
+                              />
+                              <span className={`checkbox-box ${dontShowAgain ? "is-checked" : ""}`}>
+                                {dontShowAgain && <Check size={11} strokeWidth={3} />}
+                              </span>
+                              <span className="checkbox-text">Don&apos;t ask again</span>
+                            </label>
                             <button
                               type="button"
                               className="dash-inline-delete-keep"
@@ -1832,8 +2065,20 @@ export function SelfDmView({
             )}
           </div>
 
-          {/* Elevated Bento Composer + Reply Bar + Pending Files + E2EE Caption */}
+          {/* Elevated Bento Composer / Multi-Select Bar */}
           <div className="dash-dm-composer-wrap">
+            {selectMode ? (
+              <MultiSelectBar
+                selectedCount={selectedIds.size}
+                deletableCount={selectedMessages.length}
+                busy={bulkBusy}
+                onCopy={handleBulkCopy}
+                onForward={onForward ? handleBulkForward : undefined}
+                onDelete={handleBulkDelete}
+                onCancel={exitSelectMode}
+              />
+            ) : (
+              <>
             {replyTarget && (
               <div className="dash-composer-reply-bar">
                 <div className="dash-composer-reply-info">
@@ -1937,8 +2182,9 @@ export function SelfDmView({
             <div className="nx-composer-anchor">
               {emojiOpen && (
                 <EmojiPicker
+                  uid={uid}
                   onSelect={insertEmoji}
-                  onClose={() => setEmojiOpen(false)}
+                  onClose={handleCloseEmoji}
                 />
               )}
 
@@ -1958,6 +2204,7 @@ export function SelfDmView({
                   <textarea
                     ref={composerRef}
                     rows={1}
+                    maxLength={MAX_SELF_TEXT_LENGTH}
                     className="dash-dm-composer-input"
                     placeholder={`Message @${displayName} (Me)`}
                     aria-label={`Message ${displayName} (Me)`}
@@ -2013,6 +2260,8 @@ export function SelfDmView({
               <Lock size={11} strokeWidth={2.1} aria-hidden="true" />
               <span>End-to-end encrypted · Saved space</span>
             </div>
+              </>
+            )}
           </div>
         </>
       )}
@@ -2249,7 +2498,7 @@ export function SelfDmInfoPanel({
               <span>RECOVERY KEY</span>
             </span>
             <span className="dash-ci-verified">
-              {hasRecoveryKey ? "AUTO-UNLOCK" : "NOT SET"}
+              {hasRecoveryKey ? "SET" : "NOT SET"}
             </span>
           </div>
           <div className="dash-saved-key-box">

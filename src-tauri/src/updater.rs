@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -104,12 +104,16 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => {
             let parsed = p.parse::<u16>().map_err(|_| "Invalid port in update URL.".to_string())?;
+            if parsed != 443 {
+                return Err("Update URL must use HTTPS port 443.".to_string());
+            }
             (h.to_ascii_lowercase(), parsed)
         }
         None => (authority.to_ascii_lowercase(), 443),
     };
     if !ALLOWED_HOSTS.contains(&host.as_str()) {
-        return Err(format!("Blocked untrusted update host: {host}"));
+        eprintln!("[NexusUpdater] Blocked untrusted update host: {host}");
+        return Err("Update source could not be verified.".to_string());
     }
     Ok((host, port, path_and_query.to_string()))
 }
@@ -118,29 +122,68 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_semver(v: &str) -> Vec<u64> {
-    v.trim()
+fn parse_semver_parts(v: &str) -> (Vec<u64>, Vec<String>) {
+    let without_meta = v
+        .trim()
         .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
+        .split('+')
         .next()
-        .unwrap_or("0")
+        .unwrap_or("0");
+    let (core_str, pre_str) = match without_meta.split_once('-') {
+        Some((c, p)) => (c, p),
+        None => (without_meta, ""),
+    };
+    let core = core_str
         .split('.')
         .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
+        .collect();
+    let pre = if pre_str.is_empty() {
+        Vec::new()
+    } else {
+        pre_str
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect()
+    };
+    (core, pre)
 }
 
 fn is_newer_version(remote: &str, current: &str) -> bool {
-    let a = parse_semver(remote);
-    let b = parse_semver(current);
-    let len = a.len().max(b.len());
+    let (a_core, a_pre) = parse_semver_parts(remote);
+    let (b_core, b_pre) = parse_semver_parts(current);
+    let len = a_core.len().max(b_core.len());
     for i in 0..len {
-        let av = *a.get(i).unwrap_or(&0);
-        let bv = *b.get(i).unwrap_or(&0);
+        let av = *a_core.get(i).unwrap_or(&0);
+        let bv = *b_core.get(i).unwrap_or(&0);
         if av != bv {
             return av > bv;
         }
     }
-    false
+    if a_pre.is_empty() && b_pre.is_empty() {
+        return false;
+    }
+    if a_pre.is_empty() {
+        return true;
+    }
+    if b_pre.is_empty() {
+        return false;
+    }
+    let pre_len = a_pre.len().min(b_pre.len());
+    for i in 0..pre_len {
+        let ap = &a_pre[i];
+        let bp = &b_pre[i];
+        if ap == bp {
+            continue;
+        }
+        return match (ap.parse::<u64>(), bp.parse::<u64>()) {
+            (Ok(an), Ok(bn)) => an > bn,
+            (Ok(_), Err(_)) => false,
+            (Err(_), Ok(_)) => true,
+            (Err(_), Err(_)) => ap > bp,
+        };
+    }
+    a_pre.len() > b_pre.len()
 }
 
 fn query_status_code(hrequest: *mut c_void) -> Result<u32, String> {
@@ -155,7 +198,10 @@ fn query_status_code(hrequest: *mut c_void) -> Result<u32, String> {
             &mut size,
             std::ptr::null_mut(),
         )
-        .map_err(|e| format!("Failed to read HTTP status: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[NexusUpdater] WinHttpQueryHeaders status failed: {e}");
+            "Could not reach the update server. Please try again.".to_string()
+        })?;
     }
     Ok(status)
 }
@@ -197,7 +243,10 @@ fn query_location_header(hrequest: *mut c_void) -> Result<String, String> {
             &mut size,
             std::ptr::null_mut(),
         )
-        .map_err(|e| format!("Missing redirect Location header: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[NexusUpdater] Missing redirect Location header: {e}");
+            "Update server returned an invalid redirect.".to_string()
+        })?;
     }
     let chars = (size as usize) / 2;
     Ok(String::from_utf16_lossy(&buf[..chars])
@@ -220,7 +269,8 @@ fn open_get_stream(
         )
     };
     if session_ptr.is_null() {
-        return Err("Failed to initialize Windows HTTP session.".to_string());
+        eprintln!("[NexusUpdater] WinHttpOpen returned null");
+        return Err("Could not connect to the update server. Please try again.".to_string());
     }
     let session = WinHttpHandle(session_ptr);
 
@@ -233,7 +283,8 @@ fn open_get_stream(
 
         let connect_ptr = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0) };
         if connect_ptr.is_null() {
-            return Err(format!("Failed to connect to {host}."));
+            eprintln!("[NexusUpdater] WinHttpConnect failed for {host}");
+            return Err("Could not connect to the update server. Please try again.".to_string());
         }
         let connect = WinHttpHandle(connect_ptr);
 
@@ -249,7 +300,8 @@ fn open_get_stream(
             )
         };
         if req_ptr.is_null() {
-            return Err("Failed to open update HTTP request.".to_string());
+            eprintln!("[NexusUpdater] WinHttpOpenRequest returned null");
+            return Err("Could not connect to the update server. Please try again.".to_string());
         }
         let request = WinHttpHandle(req_ptr);
 
@@ -262,10 +314,15 @@ fn open_get_stream(
         let headers = to_wide_null("Cache-Control: no-cache\r\n");
         let headers_slice = &headers[..headers.len() - 1];
         unsafe {
-            WinHttpSendRequest(request.0, Some(headers_slice), None, 0, 0, 0)
-                .map_err(|e| format!("Network request failed: {e}"))?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-                .map_err(|e| format!("No response from update server: {e}"))?;
+            WinHttpSendRequest(request.0, Some(headers_slice), None, 0, 0, 0).map_err(|e| {
+                eprintln!("[NexusUpdater] WinHttpSendRequest failed: {e}");
+                "Could not reach the update server. Check your internet connection and try again."
+                    .to_string()
+            })?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| {
+                eprintln!("[NexusUpdater] WinHttpReceiveResponse failed: {e}");
+                "No response from the update server. Please try again.".to_string()
+            })?;
         }
 
         let status = query_status_code(request.0)?;
@@ -286,7 +343,10 @@ fn open_get_stream(
             return Err("No published release found yet.".to_string());
         }
         if status < 200 || status >= 300 {
-            return Err(format!("Update server returned HTTP {status}."));
+            eprintln!("[NexusUpdater] Update server returned HTTP {status}");
+            return Err(
+                "Update server is temporarily unavailable. Please try again later.".to_string(),
+            );
         }
 
         let content_len = query_content_length(request.0);
@@ -299,7 +359,7 @@ fn open_get_stream(
 fn fetch_manifest_bytes() -> Result<Vec<u8>, String> {
     let (_session, _connect, request, content_len) = open_get_stream(MANIFEST_URL)?;
     if content_len > MAX_MANIFEST_BYTES as u64 {
-        return Err("Update manifest exceeds size limit.".to_string());
+        return Err("Update information exceeded allowed size.".to_string());
     }
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
@@ -312,13 +372,16 @@ fn fetch_manifest_bytes() -> Result<Vec<u8>, String> {
                 buf.len() as u32,
                 &mut read,
             )
-            .map_err(|e| format!("Failed reading update manifest: {e}"))?;
+            .map_err(|e| {
+                eprintln!("[NexusUpdater] Failed reading update manifest: {e}");
+                "Could not download update details. Please try again.".to_string()
+            })?;
         }
         if read == 0 {
             break;
         }
         if data.len() + read as usize > MAX_MANIFEST_BYTES {
-            return Err("Update manifest exceeds size limit.".to_string());
+            return Err("Update information exceeded allowed size.".to_string());
         }
         data.extend_from_slice(&buf[..read as usize]);
     }
@@ -327,8 +390,10 @@ fn fetch_manifest_bytes() -> Result<Vec<u8>, String> {
 
 pub fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, String> {
     let bytes = fetch_manifest_bytes()?;
-    let manifest: ReleaseManifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid update manifest: {e}"))?;
+    let manifest: ReleaseManifest = serde_json::from_slice(&bytes).map_err(|e| {
+        eprintln!("[NexusUpdater] Invalid update manifest JSON: {e}");
+        "Update details could not be read. Please try again later.".to_string()
+    })?;
     let entry = manifest.platforms.get("windows-x86_64");
     let update_available = is_newer_version(&manifest.version, current_version) && entry.is_some();
     Ok(UpdateCheckResult {
@@ -348,13 +413,19 @@ fn updates_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Nexus").join("updates");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create updates dir: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        eprintln!("[NexusUpdater] Failed to create updates dir: {e}");
+        "Could not prepare update folder. Please try again.".to_string()
+    })?;
     Ok(dir)
 }
 
 fn escape_cmd_path(path: &str) -> Result<String, String> {
     if path.contains('"') || path.contains('\r') || path.contains('\n') {
-        return Err("Executable path contains unsupported characters for self-update.".to_string());
+        return Err(
+            "Nexus cannot update automatically from this folder. Please download the latest version manually."
+                .to_string(),
+        );
     }
     Ok(path.replace('%', "%%"))
 }
@@ -367,18 +438,20 @@ pub fn download_and_install(
 ) -> Result<(), String> {
     let clean_hash = expected_sha256.trim().to_ascii_lowercase();
     if !is_valid_sha256_hex(&clean_hash) {
-        return Err("Invalid SHA-256 digest in update manifest.".to_string());
+        return Err("Update information could not be verified.".to_string());
     }
     parse_https_url(url)?;
 
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Could not locate running executable: {e}"))?;
+    let current_exe = std::env::current_exe().map_err(|e| {
+        eprintln!("[NexusUpdater] Could not locate running executable: {e}");
+        "Could not locate the Nexus app. Please download the latest version manually.".to_string()
+    })?;
     let exe_dir = current_exe
         .parent()
-        .ok_or_else(|| "Invalid executable directory.".to_string())?;
+        .ok_or_else(|| "Could not locate the Nexus app folder.".to_string())?;
 
     // Fail fast if installed in a read-only folder (e.g. Program Files without elevation).
-    let probe_path = exe_dir.join(".nexus-update-probe");
+    let probe_path = exe_dir.join(format!(".nexus-update-probe-{}", std::process::id()));
     if File::create(&probe_path).is_err() {
         return Err(
             "Nexus is in a protected folder. Move Nexus to a writable folder or download the latest release manually."
@@ -407,8 +480,10 @@ pub fn download_and_install(
         return Err("Update package exceeds allowed size limit.".to_string());
     }
 
-    let mut file =
-        File::create(&staged_exe).map_err(|e| format!("Failed creating staged update: {e}"))?;
+    let mut file = File::create(&staged_exe).map_err(|e| {
+        eprintln!("[NexusUpdater] Failed creating staged update: {e}");
+        "Could not prepare update file. Please try again.".to_string()
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 32 * 1024];
     let mut downloaded: u64 = 0;
@@ -425,7 +500,8 @@ pub fn download_and_install(
             )
             .map_err(|e| {
                 let _ = fs::remove_file(&staged_exe);
-                format!("Download interrupted: {e}")
+                eprintln!("[NexusUpdater] Download interrupted: {e}");
+                "Update download was interrupted. Please try again.".to_string()
             })?;
         }
         if read == 0 {
@@ -440,7 +516,8 @@ pub fn download_and_install(
         hasher.update(slice);
         file.write_all(slice).map_err(|e| {
             let _ = fs::remove_file(&staged_exe);
-            format!("Failed writing update file: {e}")
+            eprintln!("[NexusUpdater] Failed writing update file: {e}");
+            "Could not save the update file. Check available disk space and try again.".to_string()
         })?;
 
         let pct = if total_bytes > 0 {
@@ -461,8 +538,11 @@ pub fn download_and_install(
             );
         }
     }
-    file.flush()
-        .map_err(|e| format!("Failed flushing update file: {e}"))?;
+    file.flush().map_err(|e| {
+        let _ = fs::remove_file(&staged_exe);
+        eprintln!("[NexusUpdater] Failed flushing update file: {e}");
+        "Could not finish saving the update file. Please try again.".to_string()
+    })?;
     drop(file);
 
     let _ = app.emit(
@@ -477,13 +557,19 @@ pub fn download_and_install(
 
     if downloaded < MIN_EXE_BYTES {
         let _ = fs::remove_file(&staged_exe);
-        return Err("Downloaded file is unexpectedly small — update aborted.".to_string());
+        return Err("Downloaded update is incomplete. Please try again.".to_string());
     }
 
-    // Verify Windows PE signature ("MZ").
-    let first_bytes = fs::read(&staged_exe)
-        .map_err(|e| format!("Failed reading staged update: {e}"))?;
-    if first_bytes.len() < 2 || first_bytes[0] != b'M' || first_bytes[1] != b'Z' {
+    // Verify Windows PE signature ("MZ") without loading the entire binary into RAM.
+    let mut magic = [0u8; 2];
+    File::open(&staged_exe)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged_exe);
+            eprintln!("[NexusUpdater] Failed reading staged update header: {e}");
+            "Could not verify downloaded update. Please try again.".to_string()
+        })?;
+    if magic != *b"MZ" {
         let _ = fs::remove_file(&staged_exe);
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
@@ -495,7 +581,7 @@ pub fn download_and_install(
     }
     if actual_hash != clean_hash {
         let _ = fs::remove_file(&staged_exe);
-        return Err("SHA-256 verification failed — update file discarded.".to_string());
+        return Err("Update verification failed — download discarded for safety.".to_string());
     }
 
     let _ = app.emit(
@@ -520,7 +606,7 @@ pub fn download_and_install(
          set \"DST={dst}\"\r\n\
          set /a TRIES=0\r\n\
          :waitpid\r\n\
-         tasklist /FI \"PID eq {pid}\" 2>NUL | find \"{pid}\" >NUL\r\n\
+         tasklist /FI \"PID eq {pid}\" /FO TABLE /NH 2>NUL | find \"{pid}\" >NUL\r\n\
          if \"%ERRORLEVEL%\"==\"0\" (\r\n\
            set /a TRIES+=1\r\n\
            if %TRIES% GEQ 40 goto copyfile\r\n\
@@ -533,11 +619,16 @@ pub fn download_and_install(
          copy /Y \"%SRC%\" \"%DST%\" >NUL 2>NUL\r\n\
          if errorlevel 1 (\r\n\
            set /a CTRIES+=1\r\n\
-           if %CTRIES% GEQ 12 goto launch\r\n\
+           if %CTRIES% GEQ 12 goto copyfailed\r\n\
            ping 127.0.0.1 -n 1 -w 400 >NUL\r\n\
            goto copyloop\r\n\
          )\r\n\
+         del /Q \"%SRC%\" >NUL 2>NUL\r\n\
          :launch\r\n\
+         start \"\" \"%DST%\"\r\n\
+         del /Q \"%~f0\" >NUL 2>NUL\r\n\
+         exit /b 0\r\n\
+         :copyfailed\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
          start \"\" \"%DST%\"\r\n\
          del /Q \"%~f0\" >NUL 2>NUL\r\n",
@@ -546,14 +637,19 @@ pub fn download_and_install(
         pid = pid,
     );
 
-    fs::write(&script_path, script)
-        .map_err(|e| format!("Failed creating update launcher: {e}"))?;
+    fs::write(&script_path, script).map_err(|e| {
+        eprintln!("[NexusUpdater] Failed creating update launcher: {e}");
+        "Could not start the updater. Please try again.".to_string()
+    })?;
 
     Command::new("cmd.exe")
         .args(["/C", &script_path.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
-        .map_err(|e| format!("Failed starting updater helper: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[NexusUpdater] Failed starting updater helper: {e}");
+            "Could not start the updater. Please try again.".to_string()
+        })?;
 
     app.exit(0);
     Ok(())

@@ -10,9 +10,10 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { toUserErrorMessage } from "./authBridge";
 import { generateNotificationBadge } from "./badgeGenerator";
 
-export const APP_VERSION_FALLBACK = "0.2.0";
+export const APP_VERSION_FALLBACK = "0.2.8";
 export const RELEASES_PAGE_URL = "https://github.com/Spandan-0230/nexus-client/releases/latest";
 const NOTIFIED_UPDATE_VERSION_KEY = "nexus_notified_update_ver_v1";
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
@@ -117,6 +118,27 @@ export async function getCurrentAppVersion(): Promise<string> {
   return APP_VERSION_FALLBACK;
 }
 
+const pendingUpdaterCallbacks = new Map<string, (payload: unknown) => void>();
+let updaterDispatcherInstalled = false;
+
+function ensureUpdaterCallbackHook(): void {
+  if (typeof window === "undefined" || updaterDispatcherInstalled) return;
+  const win = window as unknown as {
+    __nexusAndroidAuthCallback?: (id: string, payload: unknown) => void;
+  };
+  const existing = win.__nexusAndroidAuthCallback;
+  win.__nexusAndroidAuthCallback = (id: string, payload: unknown) => {
+    const handler = pendingUpdaterCallbacks.get(id);
+    if (handler) {
+      pendingUpdaterCallbacks.delete(id);
+      handler(payload);
+      return;
+    }
+    existing?.(id, payload);
+  };
+  updaterDispatcherInstalled = true;
+}
+
 export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   if (isTauriDesktopUpdater()) {
     return invoke<UpdateCheckResult>("check_app_update");
@@ -124,36 +146,22 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
 
   const android = getAndroidBridge();
   if (android?.checkAppUpdate) {
+    ensureUpdaterCallbackHook();
     return new Promise((resolve, reject) => {
       const callbackId = `upd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const win = window as unknown as {
-        __nexusAndroidAuthCallback?: (id: string, payload: unknown) => void;
-      };
-      const prevHandler = win.__nexusAndroidAuthCallback;
       let settled = false;
-
-      const cleanup = () => {
-        if (win.__nexusAndroidAuthCallback === router) {
-          win.__nexusAndroidAuthCallback = prevHandler;
-        }
-      };
 
       const timer = window.setTimeout(() => {
         if (settled) return;
         settled = true;
-        cleanup();
+        pendingUpdaterCallbacks.delete(callbackId);
         reject(new Error("Timed out checking for updates."));
       }, 20_000);
 
-      const router = (id: string, payload: unknown) => {
-        if (id !== callbackId) {
-          prevHandler?.(id, payload);
-          return;
-        }
+      pendingUpdaterCallbacks.set(callbackId, (payload: unknown) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
-        cleanup();
         const res = payload as {
           ok?: boolean;
           error?: string;
@@ -161,7 +169,14 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
           currentVersion?: string;
         };
         if (!res?.ok || !res.manifest?.version) {
-          reject(new Error(res?.error || "Could not check for updates."));
+          reject(
+            new Error(
+              toUserErrorMessage(
+                res?.error ? new Error(res.error) : null,
+                "Could not check for updates."
+              )
+            )
+          );
           return;
         }
         const currentVersion = res.currentVersion || APP_VERSION_FALLBACK;
@@ -178,17 +193,16 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
           notes: res.manifest.notes || "",
           publishedAt: res.manifest.publishedAt || "",
         });
-      };
+      });
 
-      win.__nexusAndroidAuthCallback = router;
       try {
         android.checkAppUpdate!(callbackId);
       } catch (err) {
         if (!settled) {
           settled = true;
           window.clearTimeout(timer);
-          cleanup();
-          reject(err instanceof Error ? err : new Error("Could not check for updates."));
+          pendingUpdaterCallbacks.delete(callbackId);
+          reject(new Error(toUserErrorMessage(err, "Could not check for updates.")));
         }
       }
     });
@@ -202,7 +216,9 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   );
   if (!resp.ok) {
     throw new Error(
-      resp.status === 404 ? "No published release found yet." : `Update server returned HTTP ${resp.status}.`
+      resp.status === 404
+        ? "No published release found yet."
+        : "Update server is temporarily unavailable. Please try again later."
     );
   }
   const manifest = (await resp.json()) as RawManifest;

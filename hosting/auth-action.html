@@ -351,14 +351,14 @@
           </svg>
         </div>
         <h1 class="auth-title">Verifying link...</h1>
-        <p class="auth-subtitle">Checking your Nexus security token.</p>
+        <p class="auth-subtitle">Checking your link. This will only take a moment.</p>
       </div>
 
       <!-- Password reset form -->
       <div id="resetView" class="hidden">
         <div class="auth-header">
           <h1 class="auth-title">Reset password</h1>
-          <p class="auth-subtitle">Choose a strong new password for your Nexus station account.</p>
+          <p class="auth-subtitle">Choose a strong new password for your Nexus account.</p>
         </div>
 
         <div class="verified-email-pill">
@@ -459,7 +459,7 @@
         </div>
         <h1 id="successTitle" class="auth-title">Password updated</h1>
         <p id="successText" class="auth-subtitle">
-          Your password has been saved. You can close this tab and sign in on the Nexus desktop app.
+          Your password has been saved. You can close this tab and sign in to Nexus.
         </p>
       </div>
 
@@ -495,7 +495,7 @@
     const AUTH_API_URL = "https://nexus-client-eta.vercel.app";
 
     const firebaseConfig = {
-      apiKey: params.get("apiKey") || "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
+      apiKey: "AIzaSyByGMjJ3MTxujVWxinoZUFgV_-Wtw5wt4Y",
       authDomain: "studio-9065238273-1cb46.firebaseapp.com",
       projectId: "studio-9065238273-1cb46",
       appId: "1:802314776330:web:57a919b4dce9cb8e3914f3"
@@ -602,20 +602,46 @@
       try {
         await confirmPasswordReset(auth, oobCode, nextPass);
         successTitle.textContent = "Password updated";
-        successText.textContent = "Your password has been saved. Return to the Nexus desktop app and sign in with your new password.";
+        successText.textContent = "Your password has been saved. Return to Nexus and sign in with your new password.";
         showOnly(successView);
       } catch (err) {
         submitBtn.disabled = false;
         submitBtn.querySelector("span").textContent = "Save New Password";
-        formError.textContent = err?.message || "Could not update password. Request a new reset link.";
+        const code = err?.code || "";
+        const friendly =
+          code === "auth/expired-action-code" || code === "auth/invalid-action-code"
+            ? "This reset link has expired or was already used. Request a new link from Nexus."
+            : code === "auth/weak-password"
+              ? "Choose a stronger password (at least 8 characters)."
+              : code === "auth/network-request-failed"
+                ? "Network error. Check your connection and try again."
+                : "Could not update password. Request a new reset link.";
+        formError.textContent = friendly;
         formError.classList.remove("hidden");
       }
     });
+
+    function mapRecoverError(status) {
+      if (status === 429) {
+        return "Too many recovery attempts. Please wait a few minutes and try again.";
+      }
+      if (status === 410) {
+        return "The 7-day recovery window has expired and this account has been permanently deleted.";
+      }
+      if (status === 404) {
+        return "This recovery link has already been used or no deletion is currently pending.";
+      }
+      if (status === 400 || status === 403) {
+        return "This recovery link is invalid or expired. Please open the full link from your deletion email.";
+      }
+      return "Could not recover account. Please try again.";
+    }
 
     recoverConfirmBtn.addEventListener("click", async () => {
       recoverError.classList.add("hidden");
       recoverConfirmBtn.disabled = true;
       recoverConfirmBtn.querySelector("span").textContent = "Recovering...";
+      let friendlyMsg = "Could not recover account. Please try again.";
       try {
         const resp = await fetch(`${AUTH_API_URL}/api/auth/account/recover-link`, {
           method: "POST",
@@ -624,16 +650,21 @@
         });
         const payload = await resp.json().catch(() => ({}));
         if (!resp.ok || !payload.ok) {
-          throw new Error(payload.error || "Could not recover account.");
+          friendlyMsg = mapRecoverError(resp.status);
+          throw new Error("recover-failed");
         }
+        const safeUsername =
+          typeof payload.username === "string" && /^[a-zA-Z0-9_]{3,20}$/.test(payload.username)
+            ? payload.username
+            : "";
         successTitle.textContent = "Account recovered";
         successText.textContent =
-          `Your account${payload.username ? " @" + payload.username : ""} has been recovered and the 7-day deletion timer is cancelled. Return to Nexus to sign in. If you did not request deletion, reset your password right away.`;
+          `Your account${safeUsername ? " @" + safeUsername : ""} has been recovered and the 7-day deletion timer is cancelled. Return to Nexus to sign in. If you did not request deletion, reset your password right away.`;
         showOnly(successView);
-      } catch (err) {
+      } catch {
         recoverConfirmBtn.disabled = false;
         recoverConfirmBtn.querySelector("span").textContent = "Recover Account Immediately";
-        recoverError.textContent = err?.message || "Could not recover account.";
+        recoverError.textContent = friendlyMsg;
         recoverError.classList.remove("hidden");
       }
     });
@@ -641,7 +672,7 @@
     async function init() {
       if (mode === "recoverDeletedAccount") {
         if (!recoveryUid || !recoveryToken) {
-          showError("Missing recovery credentials. Please open the full link from your deletion email.");
+          showError("This recovery link is incomplete. Please open the full link from your deletion email.");
           return;
         }
         showOnly(recoverView);
@@ -649,7 +680,7 @@
       }
 
       if (!oobCode || !mode) {
-        showError("Missing security action code. Please open the full link from your email.");
+        showError("This link is incomplete. Please open the full link from your email.");
         return;
       }
 
@@ -662,7 +693,7 @@
         } else if (mode === "verifyEmail") {
           await applyActionCode(auth, oobCode);
           successTitle.textContent = "Email verified";
-          successText.textContent = "Your Nexus email address has been verified. You can return to the desktop app.";
+          successText.textContent = "Your Nexus email address has been verified. You can return to Nexus.";
           showOnly(successView);
         } else if (mode === "recoverEmail") {
           await applyActionCode(auth, oobCode);
@@ -670,7 +701,7 @@
           successText.textContent = "Your original email address has been restored. Consider resetting your password as well.";
           showOnly(successView);
         } else {
-          showError("Unsupported email action mode.");
+          showError("This link type is not supported.");
         }
       } catch (err) {
         showError("This link is invalid or has already expired. Please request a new password reset from Nexus.");

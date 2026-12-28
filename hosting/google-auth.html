@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Nexus — OAuth Sign-In</title>
+  <title>Nexus — Sign In</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -144,12 +144,38 @@
       return gg;
     }
 
+    function mapOAuthError(err) {
+      const code = err?.code || "";
+      if (code === "auth/popup-closed-by-user") {
+        return "Sign-in was cancelled. Click Continue to try again.";
+      }
+      if (code === "auth/popup-blocked") {
+        return "Pop-up was blocked by your browser. Allow pop-ups and try again.";
+      }
+      if (code === "auth/cancelled-popup-request") {
+        return "Sign-in was interrupted. Please try again.";
+      }
+      if (code === "auth/network-request-failed") {
+        return "Network error. Check your connection and try again.";
+      }
+      if (code === "auth/too-many-requests") {
+        return "Too many attempts. Please wait a moment and try again.";
+      }
+      if (code === "auth/user-disabled") {
+        return "This account is currently disabled.";
+      }
+      if (code === "auth/operation-not-allowed") {
+        return "This sign-in method is currently unavailable.";
+      }
+      return `${providerLabel} sign-in failed. Please try again.`;
+    }
+
     continueBtn.addEventListener("click", async () => {
       if (!callbackPort || !oauthState) {
         statusEl.className = "status err";
         statusEl.textContent = !callbackPort
-          ? "Invalid or missing callback port. Reopen sign-in from Nexus."
-          : "Missing OAuth session state. Reopen sign-in from Nexus.";
+          ? "Reopen sign-in from Nexus."
+          : "Sign-in session expired. Please try again from Nexus.";
         return;
       }
 
@@ -166,7 +192,7 @@
         const idToken = credential?.idToken || "";
         const accessToken = credential?.accessToken || "";
 
-        descEl.textContent = `${providerLabel} verified! Returning to Nexus Desktop...`;
+        descEl.textContent = `${providerLabel} verified! Returning to Nexus...`;
         const target =
           `http://127.0.0.1:${encodeURIComponent(callbackPort)}/callback` +
           `?idToken=${encodeURIComponent(idToken)}` +
@@ -196,7 +222,7 @@
         }
         continueBtn.disabled = false;
         statusEl.className = "status err";
-        statusEl.textContent = err?.message || `${providerLabel} sign-in failed. Try again.`;
+        statusEl.textContent = mapOAuthError(err);
       }
     });
 

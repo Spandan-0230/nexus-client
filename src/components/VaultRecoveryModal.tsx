@@ -11,7 +11,23 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import { sendRecoveryKeyByEmail } from "../services/chatSync";
+import { isAndroidClient } from "../services/deviceSessionService";
+
+interface AndroidSaveBridge {
+  saveFileBase64?: (name: string, mime: string, b64: string) => boolean;
+  saveFileBase64WithUri?: (name: string, mime: string, b64: string) => string;
+}
+
+function encodeUtf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
 interface VaultRecoveryModalProps {
   username: string;
@@ -42,7 +58,10 @@ export function VaultRecoveryModal({
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !generating && !emailing) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!generating && !emailing) onClose();
+      }
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
@@ -62,12 +81,12 @@ export function VaultRecoveryModal({
       setPassphrase("");
       setFeedback({
         kind: "info",
-        text: "Recovery Key created and wrapped around your vault key. Save it somewhere safe now—it won't be shown again.",
+        text: "Recovery Key created and linked to your encrypted vault. Save it somewhere safe now — it won't be shown again.",
       });
     } catch (err) {
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : "Could not generate Recovery Key.",
+        text: toUserErrorMessage(err, "Could not generate Recovery Key."),
       });
     } finally {
       setGenerating(false);
@@ -87,8 +106,9 @@ export function VaultRecoveryModal({
 
   const handleDownload = () => {
     if (!issuedKey) return;
+    const fileName = `nexus-recovery-key-${issuedKey.keyId.toLowerCase()}.txt`;
     const text = [
-      "Nexus Zero-Knowledge E2EE Emergency Recovery Key",
+      "Nexus Private Encrypted Emergency Recovery Key",
       `Account: @${username} (${email})`,
       `Key ID: ${issuedKey.keyId}`,
       `Generated: ${new Date().toISOString()}`,
@@ -100,11 +120,67 @@ export function VaultRecoveryModal({
       "Keep this file offline and private—anyone with it can unlock your vault.",
     ].join("\n");
 
+    if (isAndroidClient()) {
+      const bridge = (window as unknown as { NexusAndroidAuth?: AndroidSaveBridge }).NexusAndroidAuth;
+      try {
+        const b64 = encodeUtf8ToBase64(text);
+        if (bridge?.saveFileBase64WithUri) {
+          const rawRes = bridge.saveFileBase64WithUri(fileName, "text/plain", b64);
+          if (!rawRes) {
+            setFeedback({
+              kind: "error",
+              text: "Could not save recovery key file. Copy it or email it to yourself.",
+            });
+            return;
+          }
+          let displayPath = `Downloads/Nexus/${fileName}`;
+          try {
+            const parsed = JSON.parse(rawRes) as { ok?: boolean; displayPath?: string };
+            if (!parsed.ok) {
+              setFeedback({
+                kind: "error",
+                text: "Could not save recovery key file. Copy it or email it to yourself.",
+              });
+              return;
+            }
+            if (parsed.displayPath) displayPath = parsed.displayPath;
+          } catch {
+            // Keep default path label if response was non-JSON
+          }
+          setFeedback({ kind: "info", text: `Saved recovery key to ${displayPath}.` });
+          return;
+        }
+        if (bridge?.saveFileBase64) {
+          const ok = bridge.saveFileBase64(fileName, "text/plain", b64);
+          setFeedback(
+            ok
+              ? { kind: "info", text: `Saved recovery key to Downloads/Nexus/${fileName}.` }
+              : {
+                  kind: "error",
+                  text: "Could not save recovery key file. Copy it or email it to yourself.",
+                }
+          );
+          return;
+        }
+      } catch {
+        setFeedback({
+          kind: "error",
+          text: "Could not save recovery key file. Copy it or email it to yourself.",
+        });
+        return;
+      }
+      setFeedback({
+        kind: "error",
+        text: "File saving is unavailable on this device. Copy the key or email it to yourself.",
+      });
+      return;
+    }
+
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `nexus-recovery-key-${issuedKey.keyId.toLowerCase()}.txt`;
+    a.download = fileName;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -121,7 +197,7 @@ export function VaultRecoveryModal({
     } catch (err) {
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : "Could not email Recovery Key.",
+        text: toUserErrorMessage(err, "Could not email Recovery Key."),
       });
     } finally {
       setEmailing(false);

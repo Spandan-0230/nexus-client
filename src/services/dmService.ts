@@ -33,6 +33,7 @@ import {
 } from "firebase/firestore";
 import { auth, db, isFirestoreAssertionError } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
+import { getPrivacyPrefs, subscribePrivacyPrefs } from "./privacyService";
 import {
   canEditMessage,
   classifyAttachment,
@@ -79,12 +80,12 @@ export const MAX_DM_TEXT_LENGTH = 4000;
 export const MAX_DM_NOTE_LENGTH = 1000;
 export const TYPING_STALE_MS = 6000;
 const TYPING_THROTTLE_MS = 1800;
-const PRESENCE_HEARTBEAT_MS = 4 * 60_000;
+const PRESENCE_HEARTBEAT_MS = 45_000;
 const PRESENCE_OFFLINE_DEBOUNCE_MS = 300;
 const PRESENCE_MIN_MOUNT_MS = 1_500;
 const PREVIEW_CHAR_LIMIT = 100;
 const QUOTA_EXCEEDED_MSG =
-  "Firebase daily free-tier quota exceeded — writes are temporarily paused until quota resets (midnight PT).";
+  "Service is temporarily busy due to daily usage limits. Please try again later.";
 
 function formatFirestoreError(err: unknown, fallback: string): string {
   const code =
@@ -94,10 +95,22 @@ function formatFirestoreError(err: unknown, fallback: string): string {
   if (code === "resource-exhausted") {
     return QUOTA_EXCEEDED_MSG;
   }
+  if (code === "permission-denied") {
+    return fallback;
+  }
+  if (code === "unavailable" || code === "deadline-exceeded") {
+    return "Network connection is temporarily unavailable. Please try again.";
+  }
+  if (code === "unauthenticated") {
+    return "Your session expired. Please sign in again.";
+  }
   if (isFirestoreAssertionError(err)) {
     return "Secure sync connection was interrupted. Tap Reconnect to restore messaging.";
   }
-  return err instanceof Error ? err.message : fallback;
+  if (err instanceof Error && !code && err.name !== "FirebaseError") {
+    return err.message || fallback;
+  }
+  return fallback;
 }
 
 export function formatLastSeen(lastSeenAt: number | null): string {
@@ -118,6 +131,7 @@ export interface PublicProfile {
   usernameLower: string;
   identityPubKey: IdentityPublicKeyJwk | null;
   avatarDataUrl?: string | null;
+  allowNonFriendMessages?: boolean;
   updatedAt?: number;
 }
 
@@ -212,6 +226,7 @@ interface RawConversationDoc {
   lastDeliveredAt?: unknown;
   unreadCounts?: unknown;
   typing?: unknown;
+  updatedAt?: unknown;
 }
 
 // Live in-memory cache of public profiles (including ECDH public keys) so send/receive
@@ -303,17 +318,31 @@ function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
   try {
     const raw = bridge.consumeDeliveredNotifIds();
     if (!raw || raw === "[]") return false;
-    const arr = JSON.parse(raw) as Array<{ k?: string; c?: string; t?: number }>;
+    const arr = JSON.parse(raw) as Array<{ k?: string; c?: string; cat?: string; t?: number }>;
     if (!Array.isArray(arr) || arr.length === 0) return false;
     let dirty = false;
     for (const item of arr) {
-      if (typeof item?.k === "string" && item.k) {
-        if (markNotifiedId(state, item.k)) dirty = true;
+      const k = typeof item?.k === "string" ? item.k : "";
+      const c = typeof item?.c === "string" ? item.c : "";
+      const t = typeof item?.t === "number" && item.t > 0 ? item.t : 0;
+      const isReqEvent =
+        k.startsWith("req-in:") || k.startsWith("req-acc:") || k.startsWith("req-dec:");
+      if (isReqEvent) {
+        const prevT = state.lastNotifiedAtByConv[k] ?? 0;
+        if (t > prevT) {
+          state.lastNotifiedAtByConv[k] = t;
+          dirty = true;
+        }
+        if (markNotifiedId(state, k)) dirty = true;
+        continue;
       }
-      if (typeof item?.c === "string" && item.c && typeof item?.t === "number" && item.t > 0) {
-        const prev = state.lastNotifiedAtByConv[item.c] ?? 0;
-        if (item.t > prev) {
-          state.lastNotifiedAtByConv[item.c] = item.t;
+      if (k) {
+        if (markNotifiedId(state, k)) dirty = true;
+      }
+      if (c && t > 0) {
+        const prev = state.lastNotifiedAtByConv[c] ?? 0;
+        if (t > prev) {
+          state.lastNotifiedAtByConv[c] = t;
           dirty = true;
         }
       }
@@ -325,6 +354,7 @@ function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
 }
 
 export function clearDmRuntimeCaches(): void {
+  dmCacheEpoch += 1;
   peerProfileCache.clear();
   safetyFpCache.clear();
   lastDeliveredWritten.clear();
@@ -332,6 +362,26 @@ export function clearDmRuntimeCaches(): void {
   lastDeliveredSentAt.clear();
   syncedAndroidNotifKeys.clear();
   syncedAndroidAvatars.clear();
+  syncedAndroidChannels.clear();
+  healedPreviewKeys.clear();
+  lastTypingWrite.clear();
+  for (const timer of pendingTypingTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pendingTypingTimers.clear();
+  for (const timer of idleTypingTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  idleTypingTimers.clear();
+  for (const state of presenceStates.values()) {
+    if (state.offlineTimer !== null) {
+      window.clearTimeout(state.offlineTimer);
+      state.offlineTimer = null;
+    }
+  }
+  presenceStates.clear();
+  reactionQueues.clear();
+  reactionStateCache.clear();
   for (const timer of pendingDeliveredTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -454,6 +504,7 @@ function parsePublicProfile(uid: string, raw: Record<string, unknown> | undefine
     usernameLower,
     identityPubKey: isValidIdentityPublicKeyJwk(raw.identityPubKey) ? raw.identityPubKey : null,
     avatarDataUrl: parseAvatarDataUrl(raw.avatarDataUrl),
+    allowNonFriendMessages: raw.allowNonFriendMessages === true,
     updatedAt: toEpochMs(raw.updatedAt) ?? undefined,
   };
 }
@@ -486,6 +537,44 @@ export async function updateMyAvatar(
       updatedAt: serverTimestamp(),
     },
     { merge: true }
+  );
+}
+
+export async function updateMyNonFriendSetting(
+  uid: string,
+  username: string,
+  usernameLower: string,
+  allowNonFriendMessages: boolean
+): Promise<void> {
+  const trimmedUsername = username.trim();
+  const normalizedLower = usernameLower.trim().toLowerCase();
+  if (!uid || !USERNAME_RE.test(trimmedUsername) || normalizedLower !== trimmedUsername.toLowerCase()) {
+    throw new Error("Invalid username metadata.");
+  }
+  await setDoc(
+    doc(db, "public_profiles", uid),
+    {
+      uid,
+      username: trimmedUsername,
+      usernameLower: normalizedLower,
+      allowNonFriendMessages: Boolean(allowNonFriendMessages),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+export function subscribeMyPublicPrivacy(
+  uid: string,
+  onPrivacy: (allowNonFriendMessages: boolean) => void
+): Unsubscribe {
+  if (!uid) return () => undefined;
+  return onSnapshot(
+    doc(db, "public_profiles", uid),
+    (snap) => {
+      onPrivacy(snap.exists() ? snap.data()?.allowNonFriendMessages === true : false);
+    },
+    () => undefined
   );
 }
 
@@ -653,7 +742,7 @@ export async function downloadEncryptedDmMedia(
     )
   );
   if (chunksSnap.empty) {
-    throw new Error("Encrypted attachment chunks are still syncing or unavailable.");
+    throw new Error("This attachment is still uploading or unavailable.");
   }
 
   const decryptedParts: Uint8Array[] = [];
@@ -663,7 +752,7 @@ export async function downloadEncryptedDmMedia(
     const iv = typeof data.iv === "string" ? data.iv : "";
     const ct = typeof data.ct === "string" ? data.ct : "";
     if (!iv || !ct) {
-      throw new Error("Encrypted attachment chunk is corrupted.");
+      throw new Error("This attachment appears corrupted and could not be opened.");
     }
     const plain = new Uint8Array(await decryptBytes(cryptoCtx.sharedKey, iv, ct));
     decryptedParts.push(plain);
@@ -719,7 +808,7 @@ export async function publishIdentityPublicKey(
     throw new Error("Invalid username metadata for public profile.");
   }
   if (!isValidIdentityPublicKeyJwk(publicJwk)) {
-    throw new Error("Invalid ECDH P-256 public key.");
+    throw new Error("Could not verify encryption key.");
   }
 
   await setDoc(
@@ -768,7 +857,9 @@ export async function lookupUserByUsername(rawUsername: string): Promise<PublicP
       }
     }
   } catch (err) {
-    console.warn("[NexusDM] Direct username lookup failed; falling back to API:", err);
+    if (import.meta.env.DEV) {
+      console.warn("[NexusDM] Direct username lookup failed; falling back to API:", err);
+    }
   }
 
   // Optional authenticated backend fallback (handles legacy accounts & filters pending deletion)
@@ -895,6 +986,9 @@ export function startPresenceHeartbeat(uid: string): () => void {
 
   const writePresence = (online: boolean) => {
     if (stopped && online) return;
+    if (online && !getPrivacyPrefs().shareLastSeen) {
+      online = false;
+    }
     const now = Date.now();
     if (state!.lastSentOnline === online && now - state!.lastSentAt < PRESENCE_HEARTBEAT_MS) {
       return;
@@ -937,8 +1031,17 @@ export function startPresenceHeartbeat(uid: string): () => void {
           if (document.visibilityState !== "visible") {
             writePresence(false);
           }
-        }, 4_000);
+        }, 1_500);
       }
+    }
+  };
+  const handleFocus = () => {
+    if (document.visibilityState === "visible") {
+      if (hideTimer !== null) {
+        window.clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      writePresence(true);
     }
   };
   const handleOffline = () => {
@@ -953,18 +1056,51 @@ export function startPresenceHeartbeat(uid: string): () => void {
     writePresence(false);
   };
 
+  let unlistenTrayHide: (() => void) | null = null;
+  let unlistenAppClose: (() => void) | null = null;
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    void import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        if (stopped) return;
+        const u1 = await listen("nexus-window-hidden", () => handleOffline());
+        const u2 = await listen("nexus-app-closing", () => handleOffline());
+        if (stopped) {
+          u1();
+          u2();
+        } else {
+          unlistenTrayHide = u1;
+          unlistenAppClose = u2;
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  const unsubPrivacy = subscribePrivacyPrefs(() => {
+    if (stopped) return;
+    const share = getPrivacyPrefs().shareLastSeen;
+    const visible = typeof document === "undefined" || document.visibilityState === "visible";
+    state!.lastSentOnline = null;
+    state!.lastSentAt = 0;
+    writePresence(share && visible);
+  });
+
   document.addEventListener("visibilitychange", handleVisibility);
+  window.addEventListener("focus", handleFocus);
   window.addEventListener("pagehide", handleOffline);
   window.addEventListener("beforeunload", handleOffline);
 
   return () => {
     stopped = true;
+    unsubPrivacy();
+    unlistenTrayHide?.();
+    unlistenAppClose?.();
     if (hideTimer !== null) {
       window.clearTimeout(hideTimer);
       hideTimer = null;
     }
     window.clearInterval(timer);
     document.removeEventListener("visibilitychange", handleVisibility);
+    window.removeEventListener("focus", handleFocus);
     window.removeEventListener("pagehide", handleOffline);
     window.removeEventListener("beforeunload", handleOffline);
     // Avoid spurious true -> false -> true spam from StrictMode or rapid remounts.
@@ -978,6 +1114,92 @@ export function startPresenceHeartbeat(uid: string): () => void {
       state!.offlineTimer = null;
       writePresence(false);
     }, PRESENCE_OFFLINE_DEBOUNCE_MS);
+  };
+}
+
+export interface UserPresenceSnapshot {
+  online: boolean;
+  lastSeenAt: number | null;
+}
+
+export function subscribeUsersPresence(
+  uids: string[],
+  onChange: (presenceByUid: Record<string, UserPresenceSnapshot>) => void
+): () => void {
+  const unique = Array.from(new Set(uids.filter((u) => typeof u === "string" && u.trim())));
+  if (unique.length === 0) {
+    onChange({});
+    return () => undefined;
+  }
+  let disposed = false;
+  const map: Record<string, UserPresenceSnapshot> = {};
+  const unsubs: Unsubscribe[] = [];
+  const timers = new Map<string, number>();
+
+  const emit = () => {
+    if (!disposed) onChange({ ...map });
+  };
+
+  const scheduleExpiry = (uid: string, lastSeenAt: number | null, online: boolean) => {
+    const existing = timers.get(uid);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      timers.delete(uid);
+    }
+    if (!online || lastSeenAt === null) return;
+    const remaining = PRESENCE_STALE_MS - Math.max(0, Date.now() - lastSeenAt);
+    if (remaining <= 0) {
+      map[uid] = { online: false, lastSeenAt };
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      timers.delete(uid);
+      if (disposed) return;
+      const cur = map[uid];
+      if (cur && cur.online && cur.lastSeenAt !== null && Date.now() - cur.lastSeenAt >= PRESENCE_STALE_MS) {
+        map[uid] = { online: false, lastSeenAt: cur.lastSeenAt };
+        emit();
+      }
+    }, remaining + 100);
+    timers.set(uid, timer);
+  };
+
+  for (const uid of unique) {
+    const unsub = onSnapshot(
+      doc(db, "presence", uid),
+      (snap) => {
+        if (disposed) return;
+        if (snap.exists()) {
+          const d = snap.data();
+          const lastSeenAt = toEpochMs(d.lastSeenAt);
+          const fresh = lastSeenAt !== null && Date.now() - lastSeenAt < PRESENCE_STALE_MS;
+          const online = Boolean(d.online) && fresh;
+          map[uid] = { online, lastSeenAt };
+          scheduleExpiry(uid, lastSeenAt, online);
+        } else {
+          const prev = map[uid];
+          const keep = snap.metadata.fromCache ? (prev?.lastSeenAt ?? null) : null;
+          map[uid] = { online: false, lastSeenAt: keep };
+          scheduleExpiry(uid, keep, false);
+        }
+        emit();
+      },
+      () => {
+        if (disposed) return;
+        const prev = map[uid];
+        map[uid] = { online: false, lastSeenAt: prev?.lastSeenAt ?? null };
+        scheduleExpiry(uid, prev?.lastSeenAt ?? null, false);
+        emit();
+      }
+    );
+    unsubs.push(unsub);
+  }
+
+  return () => {
+    disposed = true;
+    for (const u of unsubs) u();
+    for (const t of timers.values()) window.clearTimeout(t);
+    timers.clear();
   };
 }
 
@@ -1062,8 +1284,29 @@ export async function sendFriendRequest(
         stage = "reopen_conversation";
         await updateDoc(convRef, {
           status: "pending",
+          initiatorUid: myUid,
+          recipientUid: peer.uid,
           blockedBy: null,
           updatedAt: serverTimestamp(),
+        });
+        const reqTs = Date.now();
+        notifyEvent({
+          id: `req-sent:${convId}:${reqTs}`,
+          category: "friend_request_sent",
+          title: "Request Sent",
+          body: `Friend request sent to @${peer.username}.`,
+          conversationId: convId,
+          actionTarget: convId,
+          senderUid: myUid,
+          senderUsername: peer.username,
+          sentAtMs: reqTs,
+          skipOsAlert: true,
+        });
+        triggerRemotePush({
+          recipientUid: peer.uid,
+          category: "friend_request_received",
+          conversationId: convId,
+          sentAtMs: reqTs,
         });
       }
       return { conversationId: convId, peer };
@@ -1092,13 +1335,15 @@ export async function sendFriendRequest(
     });
     return { conversationId: convId, peer };
   } catch (err) {
-    console.error(`[NexusDM] sendFriendRequest failed at stage=${stage}`, err);
+    if (import.meta.env.DEV) {
+      console.error(`[NexusDM] sendFriendRequest failed at stage=${stage}`, err);
+    }
     if (err instanceof Error && /reading 'seconds'/.test(err.message)) {
       throw new Error(
         `Sync cache error (${stage}). Restart the app or clear local cache and try again.`
       );
     }
-    throw err;
+    throw new Error(formatFirestoreError(err, "Could not send friend request. Please try again."));
   }
 }
 
@@ -1126,15 +1371,8 @@ export async function declineRequest(myUid: string, conversationId: string): Pro
     status: "declined",
     updatedAt: serverTimestamp(),
   });
-  const peerUid = getPeerUidFromParticipants(myUid, conversationId.split("_"));
-  if (peerUid) {
-    triggerRemotePush({
-      recipientUid: peerUid,
-      category: "friend_request_declined",
-      conversationId,
-      sentAtMs: Date.now(),
-    });
-  }
+  // Intentional: JS suppresses OS alerts for `friend_request_declined` (in-app toast only),
+  // so skip remote FCM push to keep Android and Desktop notification behavior aligned.
 }
 
 export async function removeFriend(myUid: string, conversationId: string): Promise<void> {
@@ -1260,7 +1498,17 @@ interface StoredNotifState {
 const NOTIF_STATE_KEY_PREFIX = "nexus_notif_state_v2:";
 const MAX_STORED_NOTIFIED_IDS = 300;
 const MAX_CATCHUP_MESSAGES_PER_CONV = 25;
-const PRESENCE_STALE_MS = 6 * 60_000;
+const PRESENCE_STALE_MS = 75_000;
+const LIFECYCLE_PUSH_NEG_SKEW_MS = 5_000;
+const LIFECYCLE_PUSH_POS_SKEW_MS = 120_000;
+
+function isLifecycleAlreadyPushed(pushedAt: number, eventTs: number): boolean {
+  return (
+    pushedAt > 0 &&
+    pushedAt >= eventTs - LIFECYCLE_PUSH_NEG_SKEW_MS &&
+    pushedAt <= eventTs + LIFECYCLE_PUSH_POS_SKEW_MS
+  );
+}
 
 function readNotifState(myUid: string): StoredNotifState {
   const empty: StoredNotifState = {
@@ -1755,10 +2003,9 @@ export function subscribeConversations(
 
         const initiatorUid = typeof d.initiatorUid === "string" ? d.initiatorUid : "";
         const recipientUid = typeof d.recipientUid === "string" ? d.recipientUid : "";
-        const eventTs =
-          lastMessageAt > 0
-            ? lastMessageAt
-            : toEpochMs((d as Record<string, unknown>).updatedAt) ?? Date.now();
+        // Always derive lifecycle eventTs from updatedAt (never lastMessageAt) so
+        // unblock + re-request/accept on threads with older messages dedupes properly.
+        const eventTs = toEpochMs(d.updatedAt) ?? Date.now();
 
         return {
           notif: allowNotifications
@@ -1867,19 +2114,43 @@ export function subscribeConversations(
           continue;
         }
 
+        // Clear prior opposing lifecycle slot watermarks only when a later status change
+        // supersedes them, so rapid (<5s) decline + re-request cycles never suppress fresh alerts
+        // without wiping a newer FCM timestamp that arrived slightly before this snapshot.
+        if (item.status === "declined" || item.status === "blocked") {
+          const reqSlotKey = `req-in:${item.convId}`;
+          const prevReqTs = notifState.lastNotifiedAtByConv[reqSlotKey] ?? 0;
+          if (prevReqTs > 0 && item.eventTs > prevReqTs) {
+            delete notifState.lastNotifiedAtByConv[reqSlotKey];
+            stateDirty = true;
+          }
+        } else if (prevMeta?.status === "declined" && item.status === "pending") {
+          for (const slot of [`req-acc:${item.convId}`, `req-dec:${item.convId}`]) {
+            const prevTs = notifState.lastNotifiedAtByConv[slot] ?? 0;
+            if (prevTs > 0 && item.eventTs > prevTs) {
+              delete notifState.lastNotifiedAtByConv[slot];
+              stateDirty = true;
+            }
+          }
+        }
+
         // 1. Incoming friend/message request notification
         if (
           item.status === "pending" &&
           item.recipientUid === myUid &&
           (!prevMeta || prevMeta.status !== "pending")
         ) {
-          const reqKey = `req-in:${item.convId}:${item.eventTs}`;
-          if (markNotifiedId(notifState, reqKey)) {
+          const reqSlotKey = `req-in:${item.convId}`;
+          const pushedAt = notifState.lastNotifiedAtByConv[reqSlotKey] ?? 0;
+          const alreadyPushedByFcm = isLifecycleAlreadyPushed(pushedAt, item.eventTs);
+          const reqKey = `${reqSlotKey}:${item.eventTs}`;
+          if (!alreadyPushedByFcm && markNotifiedId(notifState, reqKey)) {
+            notifState.lastNotifiedAtByConv[reqSlotKey] = item.eventTs;
             stateDirty = true;
             const senderName = await ensurePeerName(item.peerUid, item.profile);
             if (disposed) return;
             notifyEvent({
-              id: reqKey,
+              id: reqSlotKey,
               category: "friend_request_received",
               title: "Friend Request",
               body: `@${senderName} sent you a friend request`,
@@ -1890,6 +2161,9 @@ export function subscribeConversations(
               senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
               sentAtMs: item.eventTs,
             });
+          } else if (alreadyPushedByFcm) {
+            markNotifiedId(notifState, reqKey);
+            stateDirty = true;
           }
         }
 
@@ -1900,13 +2174,17 @@ export function subscribeConversations(
           prevMeta.initiatorUid === myUid &&
           item.status === "accepted"
         ) {
-          const accKey = `req-acc:${item.convId}:${item.eventTs}`;
-          if (markNotifiedId(notifState, accKey)) {
+          const accSlotKey = `req-acc:${item.convId}`;
+          const pushedAt = notifState.lastNotifiedAtByConv[accSlotKey] ?? 0;
+          const alreadyPushedByFcm = isLifecycleAlreadyPushed(pushedAt, item.eventTs);
+          const accKey = `${accSlotKey}:${item.eventTs}`;
+          if (!alreadyPushedByFcm && markNotifiedId(notifState, accKey)) {
+            notifState.lastNotifiedAtByConv[accSlotKey] = item.eventTs;
             stateDirty = true;
             const peerName = await ensurePeerName(item.peerUid, item.profile);
             if (disposed) return;
             notifyEvent({
-              id: accKey,
+              id: accSlotKey,
               category: "friend_request_accepted",
               title: "Request Accepted",
               body: `@${peerName} accepted your friend request`,
@@ -1917,6 +2195,9 @@ export function subscribeConversations(
               senderAvatarUrl: item.profile?.avatarDataUrl ?? null,
               sentAtMs: item.eventTs,
             });
+          } else if (alreadyPushedByFcm) {
+            markNotifiedId(notifState, accKey);
+            stateDirty = true;
           }
         }
 
@@ -1927,13 +2208,17 @@ export function subscribeConversations(
           prevMeta.initiatorUid === myUid &&
           item.status === "declined"
         ) {
-          const decKey = `req-dec:${item.convId}:${item.eventTs}`;
-          if (markNotifiedId(notifState, decKey)) {
+          const decSlotKey = `req-dec:${item.convId}`;
+          const pushedAt = notifState.lastNotifiedAtByConv[decSlotKey] ?? 0;
+          const alreadyPushedByFcm = isLifecycleAlreadyPushed(pushedAt, item.eventTs);
+          const decKey = `${decSlotKey}:${item.eventTs}`;
+          if (!alreadyPushedByFcm && markNotifiedId(notifState, decKey)) {
+            notifState.lastNotifiedAtByConv[decSlotKey] = item.eventTs;
             stateDirty = true;
             const peerName = await ensurePeerName(item.peerUid, item.profile);
             if (disposed) return;
             notifyEvent({
-              id: decKey,
+              id: decSlotKey,
               category: "friend_request_declined",
               title: "Request Declined",
               body: `@${peerName} declined your friend request`,
@@ -1944,6 +2229,9 @@ export function subscribeConversations(
               sentAtMs: item.eventTs,
               skipOsAlert: true,
             });
+          } else if (alreadyPushedByFcm) {
+            markNotifiedId(notifState, decKey);
+            stateDirty = true;
           }
         }
 
@@ -2281,8 +2569,7 @@ export function subscribeConversationMessages(
       myKeySig = `${resolved.myPublicJwk.x}:${resolved.myPublicJwk.y}`;
     } catch (err) {
       if (disposed || seq !== decryptSeq) return;
-      const errMsg =
-        err instanceof Error ? err.message : "Could not initialize conversation encryption.";
+      const errMsg = formatFirestoreError(err, "Could not initialize conversation encryption.");
       safetyFingerprint = null;
       lastBaseMessages = [];
       lastPeerHasKey = true;
@@ -2592,7 +2879,7 @@ export async function sendDmMessage(
   );
   if (!cryptoCtx.sharedKey) {
     throw new Error(
-      "Cannot send encrypted message yet: this user hasn't enabled their Nexus E2EE vault on any device. Ask them to open Nexus once to publish their encryption key."
+      "Cannot send encrypted message yet: this user hasn't set up encrypted chat on any device. Ask them to open Nexus once to finish setup."
     );
   }
 
@@ -2605,6 +2892,13 @@ export async function sendDmMessage(
     if (!opts?.conversationKnownOpen) {
       const convSnap = await getDoc(convRef);
       if (!convSnap.exists()) {
+        stage = "check_peer_privacy";
+        const peerProfile = await getPublicProfile(peerUid);
+        if (!peerProfile?.allowNonFriendMessages) {
+          throw new Error(
+            "This user only accepts messages from friends. Send a friend request first."
+          );
+        }
         stage = "create_conversation";
         await createConversationDoc(myUid, peerUid, "pending");
       } else {
@@ -2704,6 +2998,13 @@ export async function sendDmMessage(
           ? String((batchErr as { code?: unknown }).code || "")
           : "";
       if (batchCode === "not-found") {
+        stage = "check_peer_privacy";
+        const peerProfile = await getPublicProfile(peerUid);
+        if (!peerProfile?.allowNonFriendMessages) {
+          throw new Error(
+            "This user only accepts messages from friends. Send a friend request first."
+          );
+        }
         stage = "create_conversation";
         await createConversationDoc(myUid, peerUid, "pending");
         stage = "batch_commit";
@@ -2728,19 +3029,12 @@ export async function sendDmMessage(
       typeof err === "object" && err !== null && "code" in err
         ? String((err as { code?: unknown }).code || "")
         : "";
-    console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code} ${diag}`, err);
-    if (code === "resource-exhausted") {
-      throw new Error(QUOTA_EXCEEDED_MSG);
+    if (import.meta.env.DEV) {
+      console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code} ${diag}`, err);
     }
-    if (code === "permission-denied") {
-      throw new Error(
-        `Send blocked by Firestore rules (stage=${stage}, code=${code}${diag ? `, ${diag}` : ""}).`
-      );
-    }
-    if (err instanceof Error && code && !err.message.includes(code)) {
-      throw new Error(`${err.message} (stage=${stage}, code=${code})`);
-    }
-    throw err;
+    throw new Error(
+      formatFirestoreError(err, "Could not send this message right now. Please try again.")
+    );
   }
 }
 
@@ -2921,7 +3215,9 @@ export async function healStaleConversationPreview(
     return true;
   } catch (err) {
     healedPreviewKeys.delete(dedupeKey);
-    console.warn("[NexusDM] Could not reconcile stale sidebar preview:", err);
+    if (import.meta.env.DEV) {
+      console.warn("[NexusDM] Could not reconcile stale sidebar preview:", err);
+    }
     return false;
   }
 }
@@ -3019,11 +3315,14 @@ export async function markConversationRead(
   // Cancel any queued delivery-only ack and preserve any earlier delivered timestamp.
   cancelPendingDeliveryAck(myUid, conversationId);
   const key = `${myUid}:${conversationId}`;
+  const sendReadReceipt = getPrivacyPrefs().readReceiptsEnabled;
   const patch: Record<string, unknown> = {
-    [`lastReadAt.${myUid}`]: safeReadAtMs,
     [`unreadCounts.${myUid}`]: 0,
     updatedAt: serverTimestamp(),
   };
+  if (sendReadReceipt) {
+    patch[`lastReadAt.${myUid}`] = safeReadAtMs;
+  }
   const alreadyDelivered =
     knownMyDeliveredAt >= safeMsgMs ||
     (lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs ||
@@ -3036,8 +3335,10 @@ export async function markConversationRead(
   await updateDoc(doc(db, "conversations", conversationId), patch);
 }
 
+const TYPING_IDLE_CLEAR_MS = 4_500;
 const lastTypingWrite = new Map<string, number>();
 const pendingTypingTimers = new Map<string, number>();
+const idleTypingTimers = new Map<string, number>();
 
 export function setTypingState(
   myUid: string,
@@ -3047,12 +3348,30 @@ export function setTypingState(
   if (!myUid || !conversationId) return;
   const key = `${myUid}:${conversationId}`;
 
+  const clearIdle = () => {
+    const idleTimer = idleTypingTimers.get(key);
+    if (idleTimer !== undefined) {
+      window.clearTimeout(idleTimer);
+      idleTypingTimers.delete(key);
+    }
+  };
+
   const flush = (active: boolean) => {
+    clearIdle();
     lastTypingWrite.set(key, active ? Date.now() : 0);
     void updateDoc(doc(db, "conversations", conversationId), {
       [`typing.${myUid}`]: active ? Date.now() : 0,
       updatedAt: serverTimestamp(),
     }).catch(() => undefined);
+    if (active) {
+      const idleTimer = window.setTimeout(() => {
+        idleTypingTimers.delete(key);
+        if ((lastTypingWrite.get(key) ?? 0) > 0) {
+          flush(false);
+        }
+      }, TYPING_IDLE_CLEAR_MS);
+      idleTypingTimers.set(key, idleTimer);
+    }
   };
 
   const existingTimer = pendingTypingTimers.get(key);
@@ -3061,7 +3380,8 @@ export function setTypingState(
     pendingTypingTimers.delete(key);
   }
 
-  if (!isTyping) {
+  if (!isTyping || !getPrivacyPrefs().typingIndicatorsEnabled) {
+    clearIdle();
     if ((lastTypingWrite.get(key) ?? 0) > 0) {
       flush(false);
     }
@@ -3080,4 +3400,107 @@ export function setTypingState(
     }, wait);
     pendingTypingTimers.set(key, timer);
   }
+}
+
+const MAX_REACTIONS_PER_USER = 6;
+const REACTION_STATE_HOLD_MS = 15_000;
+const MAX_REACTION_STATE_ENTRIES = 200;
+let dmCacheEpoch = 0;
+const reactionQueues = new Map<string, Promise<void>>();
+const reactionStateCache = new Map<
+  string,
+  { emojis: string[]; staleSigs: Set<string>; updatedAt: number }
+>();
+
+function emojiSetSig(emojis: string[]): string {
+  return [...new Set(emojis)].sort().join("\u0000");
+}
+
+function storeReactionState(key: string, prevEmojis: string[], nextEmojis: string[]): void {
+  const prevSig = emojiSetSig(prevEmojis);
+  const nextSig = emojiSetSig(nextEmojis);
+  const existing = reactionStateCache.get(key);
+  const staleSigs =
+    existing && Date.now() - existing.updatedAt < REACTION_STATE_HOLD_MS
+      ? new Set(existing.staleSigs)
+      : new Set<string>();
+  staleSigs.add(prevSig);
+  staleSigs.delete(nextSig);
+  if (staleSigs.size > 12) {
+    const first = staleSigs.values().next().value;
+    if (first !== undefined) staleSigs.delete(first);
+  }
+  reactionStateCache.delete(key);
+  reactionStateCache.set(key, { emojis: nextEmojis, staleSigs, updatedAt: Date.now() });
+  while (reactionStateCache.size > MAX_REACTION_STATE_ENTRIES) {
+    const oldest = reactionStateCache.keys().next().value;
+    if (oldest === undefined) break;
+    reactionStateCache.delete(oldest);
+  }
+}
+
+export async function toggleMessageReaction(
+  collectionRoot: "conversations" | "groups",
+  threadId: string,
+  messageId: string,
+  myUid: string,
+  emoji: string,
+  currentMyEmojis: string[]
+): Promise<string[]> {
+  const cleanEmoji = emoji.trim().slice(0, 16);
+  if (!cleanEmoji || !myUid || !threadId || !messageId) return currentMyEmojis;
+  const queueKey = `${collectionRoot}:${threadId}:${messageId}`;
+  const startEpoch = dmCacheEpoch;
+  const hasActiveQueue = reactionQueues.has(queueKey);
+
+  const execute = async (): Promise<string[]> => {
+    const incomingSig = emojiSetSig(currentMyEmojis);
+    const cached = startEpoch === dmCacheEpoch ? reactionStateCache.get(queueKey) : undefined;
+    const useCached =
+      Boolean(cached) &&
+      Date.now() - cached!.updatedAt < REACTION_STATE_HOLD_MS &&
+      (hasActiveQueue ||
+        reactionQueues.get(queueKey) !== tailPromise ||
+        cached!.staleSigs.has(incomingSig));
+    if (cached && !useCached) {
+      reactionStateCache.delete(queueKey);
+    }
+    const base = useCached ? cached!.emojis : currentMyEmojis;
+    const has = base.includes(cleanEmoji);
+    if (!has && base.length >= MAX_REACTIONS_PER_USER) {
+      throw new Error(`You can add up to ${MAX_REACTIONS_PER_USER} reactions per message.`);
+    }
+    const next = has ? base.filter((e) => e !== cleanEmoji) : [...base, cleanEmoji];
+    const ref = doc(db, collectionRoot, threadId, "messages", messageId, "reactions", myUid);
+    try {
+      if (next.length === 0) {
+        await deleteDoc(ref);
+      } else {
+        await setDoc(ref, {
+          emojis: next,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      throw new Error(formatFirestoreError(err, "Could not update reaction. Please try again."));
+    }
+    if (startEpoch === dmCacheEpoch) {
+      storeReactionState(queueKey, base, next);
+    }
+    return next;
+  };
+
+  const prev = reactionQueues.get(queueKey) ?? Promise.resolve();
+  const runPromise = prev.then(execute, execute);
+  const tailPromise = runPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  reactionQueues.set(queueKey, tailPromise);
+  void tailPromise.finally(() => {
+    if (reactionQueues.get(queueKey) === tailPromise) {
+      reactionQueues.delete(queueKey);
+    }
+  });
+  return runPromise;
 }

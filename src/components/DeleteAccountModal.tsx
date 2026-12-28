@@ -3,7 +3,10 @@ import { AlertTriangle, AtSign, Eye, EyeOff, RefreshCw, Trash2, X } from "lucide
 import {
   AuthApiError,
   confirmAccountDeletion,
+  currentUserHasPassword,
   requestAccountDeletionOtp,
+  sendPasswordReset,
+  toUserErrorMessage,
   type NexusUserProfile,
 } from "../services/authBridge";
 import { OtpCodeInput } from "./OtpCodeInput";
@@ -28,6 +31,7 @@ export function DeleteAccountModal({
   onClose,
   onDeleted,
 }: DeleteAccountModalProps) {
+  const hasPassword = currentUserHasPassword();
   const [step, setStep] = useState<"password" | "otp">("password");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -35,18 +39,23 @@ export function DeleteAccountModal({
   const [resendCountdown, setResendCountdown] = useState(0);
   const [otpExpiresSecs, setOtpExpiresSecs] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const [resetEmailBusy, setResetEmailBusy] = useState(false);
   const [resending, setResending] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
   const otpValue = otpDigits.join("");
+  const busy = submitting || resetEmailBusy;
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!busy) onClose();
+      }
     };
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
-  }, [onClose, submitting]);
+  }, [onClose, busy]);
 
   useEffect(() => {
     if (step !== "otp") return;
@@ -78,10 +87,26 @@ export function DeleteAccountModal({
       }
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not send deletion code. Please try again."),
       });
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSendPasswordSetupEmail = async () => {
+    setResetEmailBusy(true);
+    setFeedback(null);
+    try {
+      const msg = await sendPasswordReset(profile.email);
+      setFeedback({ kind: "info", text: msg });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: toUserErrorMessage(err, "Could not send password setup email. Please try again."),
+      });
+    } finally {
+      setResetEmailBusy(false);
     }
   };
 
@@ -104,7 +129,7 @@ export function DeleteAccountModal({
       }
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not resend deletion code. Please try again."),
       });
     } finally {
       setResending(false);
@@ -134,7 +159,7 @@ export function DeleteAccountModal({
       }
       setFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not schedule account deletion. Please try again."),
       });
       setSubmitting(false);
     }
@@ -145,7 +170,7 @@ export function DeleteAccountModal({
       className="modal-backdrop"
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose();
+        if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
       <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
@@ -158,7 +183,7 @@ export function DeleteAccountModal({
           type="button"
           className="win-btn modal-close-btn"
           aria-label="Close"
-          disabled={submitting}
+          disabled={busy}
           onClick={onClose}
         >
           <X size={16} strokeWidth={2} />
@@ -167,7 +192,7 @@ export function DeleteAccountModal({
         <div className="modal-header">
           <h2 id="delete-modal-title">Schedule account deletion</h2>
           <p>
-            Confirm with your password and a 6-digit email OTP to delete{" "}
+            Confirm with your password and a 6-digit email code to delete{" "}
             <strong>@{profile.username}</strong>.
           </p>
         </div>
@@ -188,65 +213,102 @@ export function DeleteAccountModal({
         </div>
 
         {step === "password" ? (
-          <form className="auth-form" onSubmit={handleSendOtp}>
-            <div className="field-group">
-              <label className="field-label" htmlFor="delete-current-password">
-                Current Password
-                <span className="field-required">*</span>
-              </label>
-              <div className="input-shell">
-                <input
-                  id="delete-current-password"
-                  name="currentPassword"
-                  className="input-control"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  placeholder="Enter your password"
-                  autoFocus
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (feedback) setFeedback(null);
-                  }}
-                />
+          hasPassword ? (
+            <form className="auth-form" onSubmit={handleSendOtp}>
+              <div className="field-group">
+                <label className="field-label" htmlFor="delete-current-password">
+                  Current Password
+                  <span className="field-required">*</span>
+                </label>
+                <div className="input-shell">
+                  <input
+                    id="delete-current-password"
+                    name="currentPassword"
+                    className="input-control"
+                    type={showPassword ? "text" : "password"}
+                    autoComplete="current-password"
+                    placeholder="Enter your password"
+                    autoFocus
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (feedback) setFeedback(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="input-icon-end input-icon-btn"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                  >
+                    {showPassword ? <EyeOff size={16} strokeWidth={2} /> : <Eye size={16} strokeWidth={2} />}
+                  </button>
+                </div>
+              </div>
+
+              {feedback && (
+                <div
+                  className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                  role="status"
+                >
+                  {feedback.text}
+                </div>
+              )}
+
+              <div className="modal-actions">
                 <button
                   type="button"
-                  className="input-icon-end input-icon-btn"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="modal-secondary-btn"
+                  disabled={busy}
+                  onClick={onClose}
                 >
-                  {showPassword ? <EyeOff size={16} strokeWidth={2} /> : <Eye size={16} strokeWidth={2} />}
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="danger-btn"
+                  disabled={busy || !password}
+                >
+                  {submitting ? "Verifying..." : "Send Deletion Code"}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="auth-form">
+              <div className="feedback-banner" role="status">
+                No password is set on this account yet. Send yourself a password setup email first,
+                then come back to confirm account deletion.
+              </div>
+
+              {feedback && (
+                <div
+                  className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                  role="status"
+                >
+                  {feedback.text}
+                </div>
+              )}
+
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="modal-secondary-btn"
+                  disabled={busy}
+                  onClick={onClose}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn modal-primary-btn"
+                  disabled={busy}
+                  onClick={() => void handleSendPasswordSetupEmail()}
+                >
+                  {resetEmailBusy ? "Sending..." : "Send Password Setup Email"}
                 </button>
               </div>
             </div>
-
-            {feedback && (
-              <div
-                className={`feedback-banner ${feedback.kind === "error" ? "feedback-banner--error" : ""}`}
-                role="status"
-              >
-                {feedback.text}
-              </div>
-            )}
-
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="modal-secondary-btn"
-                disabled={submitting}
-                onClick={onClose}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="danger-btn"
-                disabled={submitting || !password}
-              >
-                {submitting ? "Verifying..." : "Send Deletion Code"}
-              </button>
-            </div>
-          </form>
+          )
         ) : (
           <form className="auth-form" onSubmit={handleConfirmDelete}>
             <div className="field-group">

@@ -26,6 +26,7 @@ import {
   sendPasswordReset,
   signInWithGitHub,
   signInWithGoogle,
+  toUserErrorMessage,
   validateEmailFormat,
   validateUsernameFormat,
   verifyEmailOtpAndCreateAccount,
@@ -270,7 +271,10 @@ export function LoginCard({
       if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
         setResendCountdown(err.retryAfterSecs);
       }
-      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+      setFeedback({
+        kind: "error",
+        text: toUserErrorMessage(err, "Could not resend verification code. Please try again."),
+      });
     } finally {
       setResendingOtp(false);
     }
@@ -397,7 +401,10 @@ export function LoginCard({
         setFeedback({ kind: "error", text: err.message });
         return;
       }
-      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+      setFeedback({
+        kind: "error",
+        text: toUserErrorMessage(err, "Something went wrong. Please try again."),
+      });
     } finally {
       setSubmitting(false);
     }
@@ -430,7 +437,10 @@ export function LoginCard({
         });
       }
     } catch (err) {
-      setFeedback({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+      setFeedback({
+        kind: "error",
+        text: toUserErrorMessage(err, `${label} sign-in failed. Please try again.`),
+      });
     } finally {
       setOauthWaiting(null);
       setSubmitting(false);
@@ -606,7 +616,7 @@ export function LoginCard({
                         ? recoverStep === "prompt"
                           ? "This account is currently scheduled for deletion."
                           : recoverStep === "password"
-                            ? "Confirm your password to receive a recovery OTP."
+                            ? "Confirm your password to receive a recovery code."
                             : "Paste the 6-digit recovery code to cancel deletion."
                         : mode === "complete-setup"
                           ? "Choose your unique username and password to finish."
@@ -620,7 +630,7 @@ export function LoginCard({
                 <div className="verified-email-pill">
                   <AtSign size={14} strokeWidth={2} />
                   <span className="verified-email-text">{email}</span>
-                  <span className="verified-tag">OAuth Verified</span>
+                  <span className="verified-tag">Verified</span>
                 </div>
               ) : mode === "verify-otp" ? (
                 <div className="verified-email-pill">
@@ -882,7 +892,7 @@ export function LoginCard({
                   <span className={`checkbox-box ${rememberMe ? "is-checked" : ""}`}>
                     {rememberMe && <Check size={12} strokeWidth={3} />}
                   </span>
-                  <span className="checkbox-text">Keep me logged in across sectors</span>
+                  <span className="checkbox-text">Keep me logged in on this device</span>
                 </label>
               )}
 
@@ -949,7 +959,7 @@ export function LoginCard({
                             ? "Verify & Create Account"
                             : mode === "recover-account"
                               ? recoverStep === "password"
-                                ? "Send Recovery OTP"
+                                ? "Send Recovery Code"
                                 : "Verify & Recover Account"
                               : mode === "complete-setup"
                                 ? "Complete Setup & Enter"

@@ -10,9 +10,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import { downloadEncryptedMedia, formatFileSize, isAudioAttachment, type AttachmentMeta } from "../services/chatSync";
+import { isAndroidClient } from "../services/deviceSessionService";
 import { startAttachmentDownload } from "../services/downloadManager";
 import { downloadEncryptedDmMedia } from "../services/dmService";
+import {
+  downloadEncryptedGroupMedia,
+  type WrappedGroupMemberKey,
+} from "../services/groupService";
 import { CodeBlockCard, RichMessageBody } from "./RichMessageBody";
 import { VoiceNotePlayer } from "./VoiceNotePlayer";
 
@@ -23,6 +29,8 @@ interface AttachmentPreviewProps {
   /** When set, fetches & decrypts from `conversations/{conversationId}/media` using ECDH shared key. */
   conversationId?: string;
   peerUid?: string;
+  /** When set, fetches & decrypts from `groups/{group.id}/media` using the group AES key. */
+  group?: { id: string; myWrappedKey: WrappedGroupMemberKey | null };
   /** True when rendered inside a multi-image grouped grid cell. */
   grouped?: boolean;
 }
@@ -33,12 +41,14 @@ export function MessageAttachments({
   attachments,
   conversationId,
   peerUid,
+  group,
 }: {
   uid: string;
   vaultKey: CryptoKey;
   attachments: AttachmentMeta[];
   conversationId?: string;
   peerUid?: string;
+  group?: { id: string; myWrappedKey: WrappedGroupMemberKey | null };
 }) {
   const images = attachments.filter((a) => a.kind === "image");
   const others = attachments.filter((a) => a.kind !== "image");
@@ -60,6 +70,7 @@ export function MessageAttachments({
           attachment={images[0]}
           conversationId={conversationId}
           peerUid={peerUid}
+          group={group}
         />
       )}
       {groupCount >= 2 && (
@@ -72,6 +83,7 @@ export function MessageAttachments({
               attachment={img}
               conversationId={conversationId}
               peerUid={peerUid}
+              group={group}
               grouped
             />
           ))}
@@ -85,6 +97,7 @@ export function MessageAttachments({
           attachment={att}
           conversationId={conversationId}
           peerUid={peerUid}
+          group={group}
         />
       ))}
     </div>
@@ -97,6 +110,7 @@ export function AttachmentPreview({
   attachment,
   conversationId,
   peerUid,
+  group,
   grouped = false,
 }: AttachmentPreviewProps) {
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
@@ -118,8 +132,9 @@ export function AttachmentPreview({
     setStatus("loading");
     setErrorMsg(null);
 
-    const fetcher =
-      conversationId && peerUid
+    const fetcher = group
+      ? downloadEncryptedGroupMedia(uid, vaultKey, group, attachment)
+      : conversationId && peerUid
         ? downloadEncryptedDmMedia(uid, vaultKey, conversationId, peerUid, attachment)
         : downloadEncryptedMedia(uid, vaultKey, attachment);
 
@@ -138,7 +153,7 @@ export function AttachmentPreview({
       })
       .catch((err) => {
         if (!active) return;
-        setErrorMsg(err instanceof Error ? err.message : "Could not decrypt file.");
+        setErrorMsg(toUserErrorMessage(err, "Could not decrypt file."));
         setStatus("error");
       });
 
@@ -146,7 +161,18 @@ export function AttachmentPreview({
       active = false;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [uid, vaultKey, attachment.id, conversationId, peerUid, attempt]);
+  }, [
+    uid,
+    vaultKey,
+    attachment.id,
+    conversationId,
+    peerUid,
+    group?.id,
+    group?.myWrappedKey?.fromUid,
+    group?.myWrappedKey?.iv,
+    group?.myWrappedKey?.ct,
+    attempt,
+  ]);
 
   useEffect(() => {
     if (!lightboxOpen) return;
@@ -163,6 +189,7 @@ export function AttachmentPreview({
       vaultKey,
       conversationId,
       peerUid,
+      group,
       cachedBlob: blobData ?? undefined,
     });
   };
@@ -377,7 +404,13 @@ export function AttachmentPreview({
           </div>
           <div className="att-doc-head-right">
             <span className="att-meta">{formatFileSize(attachment.size)}</span>
-            <button type="button" className="att-action-btn" onClick={handleDownload} title="Download">
+            <button
+              type="button"
+              className="att-action-btn"
+              onClick={handleDownload}
+              title="Download"
+              aria-label={`Download ${attachment.name}`}
+            >
               <Download size={11} strokeWidth={2} />
             </button>
           </div>
@@ -393,6 +426,9 @@ export function AttachmentPreview({
     );
   }
 
+  const isNativeShell =
+    typeof window !== "undefined" && (isAndroidClient() || "__TAURI_INTERNALS__" in window);
+
   return (
     <div className="att-card">
       <div className="att-file-badge">
@@ -404,7 +440,7 @@ export function AttachmentPreview({
           {attachment.kind === "pdf" ? "PDF document" : "File"} · {formatFileSize(attachment.size)}
         </span>
       </div>
-      {attachment.kind === "pdf" && objectUrl && (
+      {attachment.kind === "pdf" && objectUrl && !isNativeShell && (
         <a
           href={objectUrl}
           target="_blank"
@@ -419,7 +455,7 @@ export function AttachmentPreview({
       <button
         type="button"
         className="att-action-btn"
-        title="Download"
+        title={attachment.kind === "pdf" && isNativeShell ? "Save PDF" : "Download"}
         aria-label={`Download ${attachment.name}`}
         onClick={handleDownload}
       >

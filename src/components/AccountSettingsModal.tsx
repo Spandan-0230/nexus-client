@@ -1,18 +1,34 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { AtSign, Check, Eye, EyeOff, KeyRound, Mail, ShieldCheck, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { AtSign, Check, Eye, EyeOff, KeyRound, Mail, RefreshCw, ShieldCheck, X } from "lucide-react";
 import {
+  AuthApiError,
   changePasswordWithCurrent,
   changeUsernameWithPassword,
   currentUserHasPassword,
   evaluatePasswordStrength,
   isUsernameAvailable,
   MIN_PASSWORD_LENGTH,
+  requestEmailChangeOtp,
+  confirmEmailChange,
   sendPasswordReset,
+  toUserErrorMessage,
+  validateEmailFormat,
   validateUsernameFormat,
   type NexusUserProfile,
 } from "../services/authBridge";
+import { OtpCodeInput } from "./OtpCodeInput";
 
-export type AccountSettingsTab = "username" | "password";
+const EMPTY_OTP = ["", "", "", "", "", ""];
+
+function formatMmSs(totalSecs: number): string {
+  const safe = Math.max(0, totalSecs);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export type AccountSettingsTab = "username" | "password" | "email";
 
 interface AccountSettingsModalProps {
   profile: NexusUserProfile;
@@ -56,12 +72,41 @@ export function AccountSettingsModal({
     text: string;
   } | null>(null);
 
+  // Email change state (code-verified)
+  const [newEmail, setNewEmail] = useState("");
+  const [emailPw, setEmailPw] = useState("");
+  const [showEmailPw, setShowEmailPw] = useState(false);
+  const [emailOtpDigits, setEmailOtpDigits] = useState<string[]>(EMPTY_OTP);
+  const [emailStep, setEmailStep] = useState<"request" | "verify">("request");
+  const [emailResendCountdown, setEmailResendCountdown] = useState(0);
+  const [emailOtpExpiresSecs, setEmailOtpExpiresSecs] = useState(0);
+  const [emailResending, setEmailResending] = useState(false);
+  const [emailSubmitting, setEmailSubmitting] = useState(false);
+  const [emailFeedback, setEmailFeedback] = useState<{
+    kind: "info" | "error";
+    text: string;
+  } | null>(null);
+
+  const emailOtp = emailOtpDigits.join("");
   const pwStrength = evaluatePasswordStrength(nextPassword);
-  const busy = unameSubmitting || pwSubmitting || resetEmailBusy;
+  const busy = unameSubmitting || pwSubmitting || resetEmailBusy || emailSubmitting || emailResending;
+
+  useEffect(() => {
+    if (tab !== "email" || emailStep !== "verify") return;
+    if (emailResendCountdown <= 0 && emailOtpExpiresSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setEmailResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+      setEmailOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [tab, emailStep, emailResendCountdown > 0, emailOtpExpiresSecs > 0]);
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!busy) onClose();
+      }
     };
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
@@ -110,7 +155,7 @@ export function AccountSettingsModal({
     } catch (err) {
       setUnameFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not update username. Please try again."),
       });
     } finally {
       setUnameSubmitting(false);
@@ -134,7 +179,7 @@ export function AccountSettingsModal({
     } catch (err) {
       setPwFeedback({
         kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not update password. Please try again."),
       });
     } finally {
       setPwSubmitting(false);
@@ -153,7 +198,7 @@ export function AccountSettingsModal({
     } catch (err) {
       const notice = {
         kind: "error" as const,
-        text: err instanceof Error ? err.message : String(err),
+        text: toUserErrorMessage(err, "Could not send password reset email. Please try again."),
       };
       if (tab === "username") setUnameFeedback(notice);
       else setPwFeedback(notice);
@@ -162,7 +207,96 @@ export function AccountSettingsModal({
     }
   };
 
-  return (
+  const handleEmailResend = async () => {
+    if (emailResendCountdown > 0 || emailResending || emailSubmitting) return;
+    const trimmed = newEmail.trim().toLowerCase();
+    setEmailResending(true);
+    setEmailFeedback(null);
+    try {
+      const res = await requestEmailChangeOtp(trimmed, emailPw);
+      setEmailOtpDigits(EMPTY_OTP);
+      setEmailResendCountdown(res.resendAfterSecs);
+      setEmailOtpExpiresSecs(res.expiresInSecs ?? 600);
+      setEmailFeedback({ kind: "info", text: `New 6-digit code sent to ${res.email}.` });
+    } catch (e2) {
+      if (e2 instanceof AuthApiError && typeof e2.retryAfterSecs === "number") {
+        setEmailResendCountdown(e2.retryAfterSecs);
+      }
+      setEmailFeedback({
+        kind: "error",
+        text:
+          e2 instanceof AuthApiError && e2.status === 401 && !hasPassword
+            ? "Please sign out and sign back in to confirm your identity, then try again."
+            : toUserErrorMessage(e2, "Could not resend verification code. Please try again."),
+      });
+    } finally {
+      setEmailResending(false);
+    }
+  };
+
+  const handleEmailChangeSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setEmailFeedback(null);
+    const trimmed = newEmail.trim().toLowerCase();
+    const err = validateEmailFormat(trimmed);
+    if (err) {
+      setEmailFeedback({ kind: "error", text: err });
+      return;
+    }
+    if (trimmed === profile.email.toLowerCase()) {
+      setEmailFeedback({ kind: "error", text: "That is already your current email." });
+      return;
+    }
+    setEmailSubmitting(true);
+    try {
+      if (emailStep === "request") {
+        const res = await requestEmailChangeOtp(trimmed, emailPw);
+        setEmailOtpDigits(EMPTY_OTP);
+        setEmailResendCountdown(res.resendAfterSecs);
+        setEmailOtpExpiresSecs(res.expiresInSecs ?? 600);
+        setEmailStep("verify");
+        setEmailFeedback({ kind: "info", text: res.message });
+      } else {
+        const updated = await confirmEmailChange(trimmed, emailPw, emailOtp);
+        onProfileUpdated(updated);
+        setEmailOtpDigits(EMPTY_OTP);
+        setEmailResendCountdown(0);
+        setEmailOtpExpiresSecs(0);
+        setEmailPw("");
+        setNewEmail("");
+        setEmailStep("request");
+        setEmailFeedback({ kind: "info", text: `Email updated to ${updated.email}.` });
+      }
+    } catch (e2) {
+      if (e2 instanceof AuthApiError) {
+        if (typeof e2.retryAfterSecs === "number") {
+          setEmailResendCountdown(e2.retryAfterSecs);
+        }
+        if (e2.code === "otp-invalid") {
+          setEmailOtpDigits(EMPTY_OTP);
+        } else if (
+          e2.code === "otp-expired" ||
+          e2.code === "otp-exhausted" ||
+          e2.code === "otp-missing"
+        ) {
+          setEmailOtpDigits(EMPTY_OTP);
+          setEmailOtpExpiresSecs(0);
+          setEmailResendCountdown(0);
+        }
+      }
+      setEmailFeedback({
+        kind: "error",
+        text:
+          e2 instanceof AuthApiError && e2.status === 401 && !hasPassword
+            ? "Please sign out and sign back in to confirm your identity, then try again."
+            : toUserErrorMessage(e2, "Could not update email. Please try again."),
+      });
+    } finally {
+      setEmailSubmitting(false);
+    }
+  };
+
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
@@ -193,16 +327,22 @@ export function AccountSettingsModal({
 
         <div className="modal-header">
           <h2 id="account-settings-title">
-            {tab === "username" ? "Reset Username" : "Password & Reset"}
+            {tab === "username"
+              ? "Reset Username"
+              : tab === "email"
+                ? "Change Email"
+                : "Password & Reset"}
           </h2>
           <p>
             {tab === "username"
               ? "Change your unique @username. Password verification is required for security."
-              : "Update your Nexus password directly or email yourself a secure reset link."}
+              : tab === "email"
+                ? "Verify your new email with a 6-digit code. Your old email receives a security alert."
+                : "Update your Nexus password directly or email yourself a secure reset link."}
           </p>
         </div>
 
-        <div className="dash-segmented account-settings-tabs" role="tablist" aria-label="Account setting sections">
+        <div className="dash-segmented account-settings-tabs is-3col" role="tablist" aria-label="Account setting sections">
           <button
             role="tab"
             type="button"
@@ -225,9 +365,177 @@ export function AccountSettingsModal({
             <KeyRound size={12.5} strokeWidth={2.1} />
             <span>Password</span>
           </button>
+          <button
+            role="tab"
+            type="button"
+            aria-selected={tab === "email"}
+            className={`dash-seg-tab ${tab === "email" ? "is-active" : ""}`}
+            disabled={busy}
+            onClick={() => setTab("email")}
+          >
+            <Mail size={12.5} strokeWidth={2.1} />
+            <span>Email</span>
+          </button>
         </div>
 
-        {tab === "username" ? (
+        {tab === "email" ? (
+          <form className="auth-form" onSubmit={(e) => void handleEmailChangeSubmit(e)}>
+            <div className="field-group">
+              <span className="field-label">Current Email</span>
+              <div className="modal-email-pill">{profile.email}</div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="settings-new-email">
+                New Email
+                <span className="field-required">*</span>
+              </label>
+              <div className="input-shell">
+                <input
+                  id="settings-new-email"
+                  type="email"
+                  className="input-control"
+                  autoComplete="email"
+                  placeholder="new@example.com"
+                  disabled={emailStep === "verify" || busy}
+                  value={newEmail}
+                  onChange={(e) => {
+                    setNewEmail(e.target.value);
+                    if (emailFeedback) setEmailFeedback(null);
+                  }}
+                />
+                <span className="input-icon-end" aria-hidden="true">
+                  <Mail size={15} strokeWidth={2} />
+                </span>
+              </div>
+            </div>
+
+            {hasPassword ? (
+              <div className="field-group">
+                <label className="field-label" htmlFor="settings-email-pw">
+                  Current Password
+                  <span className="field-required">*</span>
+                </label>
+                <div className="input-shell">
+                  <input
+                    id="settings-email-pw"
+                    type={showEmailPw ? "text" : "password"}
+                    className="input-control"
+                    autoComplete="current-password"
+                    placeholder="Verify current password"
+                    disabled={emailStep === "verify" || busy}
+                    value={emailPw}
+                    onChange={(e) => {
+                      setEmailPw(e.target.value);
+                      if (emailFeedback) setEmailFeedback(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="input-icon-end input-icon-btn"
+                    onClick={() => setShowEmailPw((p) => !p)}
+                    aria-label={showEmailPw ? "Hide password" : "Show password"}
+                  >
+                    {showEmailPw ? <EyeOff size={16} strokeWidth={2} /> : <Eye size={16} strokeWidth={2} />}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="feedback-banner" role="status">
+                Changing your email without a password requires a recent sign-in (within the last
+                10 minutes). If prompted, sign out and sign back in first.
+              </div>
+            )}
+
+            {emailStep === "verify" && (
+              <div className="field-group">
+                <div className="field-label-row">
+                  <label className="field-label" htmlFor="settings-email-otp-0">
+                    6-Digit Verification Code
+                    <span className="field-required">*</span>
+                  </label>
+                  <span className={`field-hint ${emailOtpExpiresSecs === 0 ? "field-hint--err" : ""}`}>
+                    {emailOtpExpiresSecs > 0
+                      ? `Expires in ${formatMmSs(emailOtpExpiresSecs)}`
+                      : "Code expired"}
+                  </span>
+                </div>
+                <OtpCodeInput
+                  idPrefix="settings-email-otp"
+                  digits={emailOtpDigits}
+                  onChange={setEmailOtpDigits}
+                  disabled={emailSubmitting || emailResending}
+                />
+                <div className="otp-meta-row">
+                  <span className="field-hint">Sent to {newEmail.trim().toLowerCase()}</span>
+                  <button
+                    type="button"
+                    className="text-link otp-resend-btn"
+                    disabled={emailResendCountdown > 0 || emailResending || emailSubmitting}
+                    onClick={() => void handleEmailResend()}
+                  >
+                    <RefreshCw size={12} strokeWidth={2.2} className={emailResending ? "is-spinning" : ""} />
+                    <span>
+                      {emailResending
+                        ? "Sending..."
+                        : emailResendCountdown > 0
+                          ? `Resend in ${emailResendCountdown}s`
+                          : "Resend code"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {emailFeedback && (
+              <div
+                className={`feedback-banner ${emailFeedback.kind === "error" ? "feedback-banner--error" : ""}`}
+                role="status"
+              >
+                {emailFeedback.text}
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="modal-secondary-btn"
+                disabled={busy}
+                onClick={() => {
+                  if (emailStep === "verify") {
+                    setEmailStep("request");
+                    setEmailOtpDigits(EMPTY_OTP);
+                    setEmailResendCountdown(0);
+                    setEmailOtpExpiresSecs(0);
+                    setEmailFeedback(null);
+                  } else {
+                    onClose();
+                  }
+                }}
+              >
+                {emailStep === "verify" ? "Back" : "Cancel"}
+              </button>
+              <button
+                type="submit"
+                className="primary-btn modal-primary-btn"
+                disabled={
+                  busy ||
+                  !newEmail.trim() ||
+                  (hasPassword && !emailPw) ||
+                  (emailStep === "verify" && emailOtp.length !== 6)
+                }
+              >
+                {emailSubmitting
+                  ? emailStep === "request"
+                    ? "Sending code..."
+                    : "Updating..."
+                  : emailStep === "request"
+                    ? "Send Verification Code"
+                    : "Verify & Update Email"}
+              </button>
+            </div>
+          </form>
+        ) : tab === "username" ? (
           <form className="auth-form" onSubmit={(e) => void handleUsernameSubmit(e)}>
             <div className="field-group">
               <div className="field-label-row">
@@ -306,7 +614,7 @@ export function AccountSettingsModal({
               </div>
             ) : (
               <div className="feedback-banner" role="status">
-                No password is set on this OAuth account yet. Send yourself a password setup email
+                No password is set on this account yet. Send yourself a password setup email
                 first, then come back to verify and change your username.
               </div>
             )}
@@ -505,6 +813,7 @@ export function AccountSettingsModal({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

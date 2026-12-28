@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { EyeOff } from "lucide-react";
+import { EyeOff, X } from "lucide-react";
+import { isAndroidClient } from "../services/deviceSessionService";
 
 export interface ImageUploadDraftItem {
   id: string;
@@ -65,7 +66,10 @@ export function ImageUploadModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCancel();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -132,7 +136,7 @@ export function ImageUploadModal({
             aria-label="Close"
             onClick={onCancel}
           >
-            ESC
+            {isAndroidClient() ? <X size={14} strokeWidth={2} /> : "ESC"}
           </button>
         </div>
 
@@ -219,7 +223,17 @@ export function ImageUploadModal({
                 type="checkbox"
                 checked={active.spoiler}
                 onChange={(e) => updateActive({ spoiler: e.target.checked })}
-                hidden
+                style={{
+                  position: "absolute",
+                  width: 1,
+                  height: 1,
+                  padding: 0,
+                  margin: -1,
+                  overflow: "hidden",
+                  clip: "rect(0, 0, 0, 0)",
+                  whiteSpace: "nowrap",
+                  border: 0,
+                }}
               />
               <span className={`dash-toggle-track ${active.spoiler ? "is-on" : ""}`}>
                 <span className="dash-toggle-thumb" />

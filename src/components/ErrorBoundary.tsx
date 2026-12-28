@@ -13,15 +13,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   state: ErrorBoundaryState = { hasError: false, message: "" };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    const raw = error?.message || "Unexpected rendering error.";
-    const clean = /INTERNAL ASSERTION FAILED|ID:\s*(ca9|b815)/i.test(raw)
-      ? "Secure sync lost connection unexpectedly."
-      : raw.slice(0, 180);
+    const raw = error?.message || "";
+    const clean = /INTERNAL ASSERTION FAILED|ID:\s*(ca9|b815|0xda08)/i.test(raw)
+      ? "Sync lost connection unexpectedly. Reload Nexus to continue."
+      : "An unexpected display error occurred. Reload Nexus to continue.";
     return { hasError: true, message: clean };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[Nexus] UI error caught by ErrorBoundary:", error, info.componentStack);
+    if (import.meta.env.DEV) {
+      console.error("[Nexus] UI error caught by ErrorBoundary:", error, info.componentStack);
+    }
   }
 
   handleReload = (): void => {

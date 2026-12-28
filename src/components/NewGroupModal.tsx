@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { Check, Loader2, Search, UserPlus, X } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import type { ConversationSummary } from "../services/dmService";
 import { Avatar } from "./Avatar";
+
+const MAX_GROUP_MEMBERS = 5;
+const MAX_SELECTABLE_FRIENDS = MAX_GROUP_MEMBERS - 1;
 
 interface NewGroupModalProps {
   friends: ConversationSummary[];
@@ -24,10 +29,7 @@ export function NewGroupModal({
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const selectable = useMemo(
-    () =>
-      friends.filter(
-        (c) => c.status === "accepted" || c.status === "pending"
-      ),
+    () => friends.filter((c) => c.status === "accepted"),
     [friends]
   );
 
@@ -59,10 +61,18 @@ export function NewGroupModal({
 
   const toggle = (peerUid: string) => {
     if (busy) return;
-    setSelected((prev) =>
-      prev.includes(peerUid) ? prev.filter((id) => id !== peerUid) : [...prev, peerUid]
-    );
-    if (error) setError(null);
+    setSelected((prev) => {
+      if (prev.includes(peerUid)) {
+        setError(null);
+        return prev.filter((id) => id !== peerUid);
+      }
+      if (prev.length >= MAX_SELECTABLE_FRIENDS) {
+        setError(`Groups support up to ${MAX_GROUP_MEMBERS} members (including you).`);
+        return prev;
+      }
+      setError(null);
+      return [...prev, peerUid];
+    });
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -79,21 +89,22 @@ export function NewGroupModal({
       await onCreateGroup(selected, groupName);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not create group.");
+      setError(toUserErrorMessage(err, "Could not create group. Please try again."));
     } finally {
       setBusy(false);
     }
   };
 
   const count = selected.length;
+  const atCap = count >= MAX_SELECTABLE_FRIENDS;
   const subLabel =
     count === 0
-      ? "Tap friends to include"
+      ? `Tap friends to include · max ${MAX_GROUP_MEMBERS}`
       : count === 1
-        ? "1 member ready"
-        : `${count} members ready`;
+        ? `1 selected · opens direct DM`
+        : `${count + 1}/${MAX_GROUP_MEMBERS} members${atCap ? " · limit reached" : ""}`;
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
@@ -197,12 +208,16 @@ export function NewGroupModal({
               const uname = conv.peerProfile?.username || "User";
               const label = conv.nickname?.trim() || `@${uname}`;
               const isSelected = selected.includes(conv.peerUid);
+              const isDisabled = !isSelected && atCap;
               return (
                 <button
                   key={conv.id}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
+                  aria-disabled={isDisabled}
+                  disabled={isDisabled}
+                  title={isDisabled ? `Group limit reached (${MAX_GROUP_MEMBERS} members max)` : label}
                   className={`ngd-avatar-option ${isSelected ? "is-selected" : ""}`}
                   onClick={() => toggle(conv.peerUid)}
                 >
@@ -262,6 +277,7 @@ export function NewGroupModal({
           )}
         </button>
       </form>
-    </div>
+    </div>,
+    document.body
   );
 }

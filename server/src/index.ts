@@ -6,6 +6,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import nodemailer from "nodemailer";
+import {
+  fetchSafeLinkPreview,
+  fetchSafeLinkPreviewImage,
+  LinkPreviewError,
+} from "./linkPreview.js";
+import { checkDistributedRateLimit } from "./rateLimit.js";
 
 dotenv.config();
 
@@ -100,34 +106,7 @@ const DELETION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
 
-type OtpPurpose = "register" | "delete" | "recover";
-
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function isRateLimited(
-  scope: string,
-  ip: string,
-  maxRequests: number,
-  windowMs: number = RATE_WINDOW_MS
-): boolean {
-  const now = Date.now();
-  if (rateBuckets.size > 1000) {
-    for (const [k, v] of rateBuckets.entries()) {
-      if (now > v.resetAt) rateBuckets.delete(k);
-    }
-  }
-  const key = `${scope}:${ip}`;
-  const entry = rateBuckets.get(key);
-  if (!entry || now > entry.resetAt) {
-    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-    return false;
-  }
-  if (entry.count >= maxRequests) {
-    return true;
-  }
-  entry.count += 1;
-  return false;
-}
+type OtpPurpose = "register" | "delete" | "recover" | "email_change";
 
 function escapeHtml(raw: string): string {
   return raw
@@ -241,6 +220,16 @@ function initFirebaseAdmin(): void {
   });
 }
 
+function isSafeFirestoreDocId(id: string, minLen: number, maxLen: number): boolean {
+  return (
+    id.length >= minLen &&
+    id.length <= maxLen &&
+    id !== "." &&
+    id !== ".." &&
+    !id.includes("/")
+  );
+}
+
 function createMailer() {
   const host = process.env.SMTP_HOST?.trim() || "smtp.gmail.com";
   const port = Number(process.env.SMTP_PORT || 465);
@@ -259,6 +248,9 @@ function createMailer() {
       host,
       port,
       secure,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
       auth: { user, pass },
     }),
   };
@@ -338,14 +330,18 @@ function renderOtpEmailHtml(
       ? "Confirm account deletion"
       : purpose === "recover"
         ? "Recover your account"
-        : "Verify your email";
+        : purpose === "email_change"
+          ? "Verify your new email"
+          : "Verify your email";
 
   const intro =
     purpose === "delete"
       ? `Enter this 6-digit code in Nexus to schedule deletion for <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>). You will have <strong style="color:#f7f7f8;">7 days</strong> to recover it before permanent removal.`
       : purpose === "recover"
         ? `Enter this 6-digit code in Nexus to cancel deletion and recover <strong style="color:#ffffff;">@${safeUsername}</strong> (<strong style="color:#ffffff;">${safeEmail}</strong>).`
-        : `Enter this 6-digit code in the Nexus app to finish creating <strong style="color:#ffffff;">@${safeUsername}</strong> with <strong style="color:#ffffff;">${safeEmail}</strong>.`;
+        : purpose === "email_change"
+          ? `Enter this 6-digit code in Nexus to change the email for <strong style="color:#ffffff;">@${safeUsername}</strong> to <strong style="color:#ffffff;">${safeEmail}</strong>.`
+          : `Enter this 6-digit code in the Nexus app to finish creating <strong style="color:#ffffff;">@${safeUsername}</strong> with <strong style="color:#ffffff;">${safeEmail}</strong>.`;
 
   const footer =
     purpose === "delete"
@@ -433,7 +429,7 @@ function renderVaultRecoveryKeyEmailHtml(
   const safeKeyId = escapeHtml(keyId);
 
   return renderEmailShell(
-    "N · E2EE RECOVERY KEY",
+    "N · RECOVERY KEY",
     "Your Nexus Recovery Key",
     `<p style="margin:0 0 16px;font-size:14px;line-height:1.55;color:#a0a0a5;">
        You requested a copy of the Emergency Recovery Key for your encrypted Nexus vault (<strong style="color:#ffffff;">@${safeUsername}</strong> · ${safeEmail}).
@@ -536,14 +532,12 @@ async function purgeAccountPermanently(
 
   if (usernameLower) {
     const unameRef = db.collection("usernames").doc(usernameLower);
-    await db
-      .runTransaction(async (tx) => {
-        const unameSnap = await tx.get(unameRef);
-        if (unameSnap.exists && unameSnap.data()?.uid === uid) {
-          tx.delete(unameRef);
-        }
-      })
-      .catch(() => undefined);
+    await db.runTransaction(async (tx) => {
+      const unameSnap = await tx.get(unameRef);
+      if (unameSnap.exists && unameSnap.data()?.uid === uid) {
+        tx.delete(unameRef);
+      }
+    });
   }
 
   try {
@@ -553,10 +547,9 @@ async function purgeAccountPermanently(
     throw err;
   }
 
-  const deletes: Promise<unknown>[] = [
-    pendingRef.delete().catch(() => undefined),
-    db.collection(PUBLIC_PROFILES_COLLECTION).doc(uid).delete().catch(() => undefined),
-    db.collection(PRESENCE_COLLECTION).doc(uid).delete().catch(() => undefined),
+  const cleanupTasks: Promise<unknown>[] = [
+    db.collection(PUBLIC_PROFILES_COLLECTION).doc(uid).delete(),
+    db.collection(PRESENCE_COLLECTION).doc(uid).delete(),
   ];
 
   // Clean dangling state in conversations (typing/unread/pending requests) while keeping peer history intact
@@ -573,6 +566,7 @@ async function purgeAccountPermanently(
           const patch: Record<string, unknown> = {
             [`typing.${uid}`]: FieldValue.delete(),
             [`unreadCounts.${uid}`]: FieldValue.delete(),
+            [`lastReadAt.${uid}`]: FieldValue.delete(),
             [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
             updatedAt: FieldValue.serverTimestamp(),
           };
@@ -583,22 +577,67 @@ async function purgeAccountPermanently(
             patch.blockedBy = null;
             patch.status = "declined";
           }
-          return convDoc.ref.update(patch).catch(() => undefined);
+          return convDoc.ref.update(patch);
         })
       );
-    })
-    .catch(() => undefined);
-  deletes.push(scrubConversations);
+    });
+  cleanupTasks.push(scrubConversations);
+
+  // Scrub deleted UID from group membership and per-member metadata maps.
+  const scrubGroups = db
+    .collection("groups")
+    .where("memberUids", "array-contains", uid)
+    .get()
+    .then(async (grpSnap) => {
+      if (grpSnap.empty) return;
+      const FieldValue = admin.firestore.FieldValue;
+      await Promise.all(
+        grpSnap.docs.map((grpDoc) => {
+          const data = grpDoc.data() ?? {};
+          const rawMembers = Array.isArray(data.memberUids)
+            ? data.memberUids.map(String)
+            : [];
+          const remaining = rawMembers.filter((m) => m !== uid);
+          if (remaining.length === 0) {
+            return db.recursiveDelete(grpDoc.ref);
+          }
+          const patch: Record<string, unknown> = {
+            memberUids: FieldValue.arrayRemove(uid),
+            [`memberKeys.${uid}`]: FieldValue.delete(),
+            [`typing.${uid}`]: FieldValue.delete(),
+            [`lastReadAt.${uid}`]: FieldValue.delete(),
+            [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+          if (data.creatorUid === uid) {
+            patch.creatorUid = remaining[0];
+          }
+          return grpDoc.ref.update(patch);
+        })
+      );
+    });
+  cleanupTasks.push(scrubGroups);
+
+  // Remove any lingering approved QR login sessions tied to the deleted UID.
+  const scrubQrSessions = db
+    .collection(QR_SESSIONS_COLLECTION)
+    .where("uid", "==", uid)
+    .get()
+    .then(async (qrSnap) => {
+      if (qrSnap.empty) return;
+      await Promise.all(qrSnap.docs.map((d) => d.ref.delete()));
+    });
+  cleanupTasks.push(scrubQrSessions);
 
   if (emailLower) {
-    for (const purpose of ["register", "delete", "recover"] as OtpPurpose[]) {
-      deletes.push(
-        db.collection(OTP_COLLECTION).doc(hashEmailKey(purpose, emailLower)).delete().catch(() => undefined)
+    for (const purpose of ["register", "delete", "recover", "email_change"] as OtpPurpose[]) {
+      cleanupTasks.push(
+        db.collection(OTP_COLLECTION).doc(hashEmailKey(purpose, emailLower)).delete()
       );
     }
   }
 
-  await Promise.all(deletes);
+  await Promise.all(cleanupTasks);
 
   try {
     await admin.auth().deleteUser(uid);
@@ -607,6 +646,9 @@ async function purgeAccountPermanently(
       throw err;
     }
   }
+
+  // Delete pending marker only after all cleanup and Auth deletion succeed so retries never leave orphans.
+  await pendingRef.delete();
 }
 
 async function getActivePendingDeletion(uid: string): Promise<
@@ -693,6 +735,7 @@ async function issueScopedOtp(opts: {
     salt,
     otpHash,
     expiresAt,
+    expireAt: admin.firestore.Timestamp.fromMillis(expiresAt),
     resendAvailableAt,
     attempts: 0,
     verifyingUntil: 0,
@@ -704,14 +747,18 @@ async function issueScopedOtp(opts: {
       ? "Confirm your Nexus account deletion"
       : opts.purpose === "recover"
         ? "Recover your Nexus account"
-        : "Your Nexus verification code";
+        : opts.purpose === "email_change"
+          ? "Verify your new Nexus email"
+          : "Your Nexus verification code";
 
   const textBody =
     opts.purpose === "delete"
       ? `Your Nexus account deletion verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes. Once confirmed, you have 7 days to recover your account before permanent deletion.\n\nIf you did not request this, do not share this code and reset your password immediately.`
       : opts.purpose === "recover"
         ? `Your Nexus account recovery code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and cancels your scheduled account deletion.`
-        : `Your Nexus verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and can only be used once. Never share this code with anyone.`;
+        : opts.purpose === "email_change"
+          ? `Your Nexus email change verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes. If you did not request this change, ignore this email.`
+          : `Your Nexus verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and can only be used once. Never share this code with anyone.`;
 
   try {
     const { from, transporter } = createMailer();
@@ -930,7 +977,7 @@ app.get("/health", (_req, res) => {
 
 app.post("/api/auth/email-otp/send", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("otp-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("otp-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many verification requests. Please wait 15 minutes and try again.",
     });
@@ -1025,7 +1072,7 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
 
 app.post("/api/auth/email-otp/verify", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("otp-verify", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("otp-verify", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many verification attempts. Please wait 15 minutes and try again.",
     });
@@ -1216,7 +1263,7 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
 
 app.get("/api/users/lookup", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("users-lookup-ip", clientIp, LOOKUP_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("users-lookup-ip", clientIp, LOOKUP_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many lookup requests. Please slow down." });
     return;
   }
@@ -1228,7 +1275,7 @@ app.get("/api/users/lookup", async (req, res) => {
     return;
   }
 
-  if (isRateLimited("users-lookup-uid", decoded.uid, LOOKUP_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("users-lookup-uid", decoded.uid, LOOKUP_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many lookup requests. Please slow down." });
     return;
   }
@@ -1337,17 +1384,27 @@ const ALLOWED_PUSH_CATEGORIES = new Set([
   "friend_request_declined",
 ]);
 
+let warnedMissingDeliveryAckSecret = false;
+
 function getDeliveryAckKey(): Buffer {
   const explicit = process.env.DELIVERY_ACK_SECRET?.trim();
   if (explicit && explicit.length >= 16) {
     return crypto.createHash("sha256").update(`nexus-ack-v1:${explicit}`).digest();
   }
-  const seed =
-    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
-    process.env.SMTP_PASS?.trim() ||
-    process.env.GMAIL_APP_PASSWORD?.trim() ||
-    "";
-  return crypto.createHash("sha256").update(`nexus-ack-v1:${seed || process.cwd()}`).digest();
+  const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (serviceAccount) {
+    if (!warnedMissingDeliveryAckSecret && process.env.NODE_ENV === "production") {
+      warnedMissingDeliveryAckSecret = true;
+      console.warn(
+        "[nexus-server] DELIVERY_ACK_SECRET is unset; deriving delivery ack key from FIREBASE_SERVICE_ACCOUNT_JSON."
+      );
+    }
+    return crypto
+      .createHmac("sha256", serviceAccount)
+      .update("nexus-ack-v1:derived-from-service-account")
+      .digest();
+  }
+  throw new Error("DELIVERY_ACK_SECRET is not configured.");
 }
 
 function signDeliveryAckToken(
@@ -1362,7 +1419,7 @@ function signDeliveryAckToken(
 
 app.post("/api/push/ack-delivered", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("ack-ip", clientIp, PUSH_RATE_MAX_REQUESTS * 2)) {
+  if (await checkDistributedRateLimit("ack-ip", clientIp, PUSH_RATE_MAX_REQUESTS * 2, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many ack requests." });
     return;
   }
@@ -1378,9 +1435,8 @@ app.post("/api/push/ack-delivered", async (req, res) => {
 
   if (
     !UID_REGEX.test(recipientUid) ||
-    !conversationId ||
-    conversationId.length > 260 ||
-    !messageId ||
+    !isSafeFirestoreDocId(conversationId, 1, 260) ||
+    !isSafeFirestoreDocId(messageId, 1, 128) ||
     sentAtMs < 1_600_000_000_000 ||
     sentAtMs > Date.now() + 5 * 60_000 ||
     !/^[0-9a-f]{64}$/.test(token)
@@ -1389,16 +1445,23 @@ app.post("/api/push/ack-delivered", async (req, res) => {
     return;
   }
 
-  const expected = signDeliveryAckToken(recipientUid, conversationId, messageId, sentAtMs);
-  if (!safeEqualHex(token, expected)) {
-    res.status(403).json({ error: "Invalid delivery ack token." });
-    return;
-  }
-
-  const db = admin.firestore();
   try {
+    const expected = signDeliveryAckToken(recipientUid, conversationId, messageId, sentAtMs);
+    if (!safeEqualHex(token, expected)) {
+      res.status(403).json({ error: "Invalid delivery ack token." });
+      return;
+    }
+
+    const db = admin.firestore();
     const convRef = db.collection(CONVERSATIONS_COLLECTION).doc(conversationId);
-    const convSnap = await convRef.get();
+    const [convSnap, pendingDelSnap] = await Promise.all([
+      convRef.get(),
+      db.collection(PENDING_DELETIONS_COLLECTION).doc(recipientUid).get(),
+    ]);
+    if (pendingDelSnap.exists) {
+      res.json({ ok: true, skipped: "pending_deletion" });
+      return;
+    }
     if (!convSnap.exists) {
       res.status(404).json({ error: "Conversation not found." });
       return;
@@ -1440,7 +1503,7 @@ app.post("/api/push/ack-delivered", async (req, res) => {
 
 app.post("/api/push/notify", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("push-ip", clientIp, PUSH_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("push-ip", clientIp, PUSH_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many notification requests." });
     return;
   }
@@ -1451,7 +1514,7 @@ app.post("/api/push/notify", async (req, res) => {
     return;
   }
 
-  if (isRateLimited("push-uid", decoded.uid, PUSH_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("push-uid", decoded.uid, PUSH_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many notification requests." });
     return;
   }
@@ -1463,8 +1526,13 @@ app.post("/api/push/notify", async (req, res) => {
   const messageId =
     typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
   const rawSentAtMs = Number(req.body?.sentAtMs);
+  const nowMs = Date.now();
   const sentAtMs =
-    Number.isFinite(rawSentAtMs) && rawSentAtMs > 1_600_000_000_000 ? Math.floor(rawSentAtMs) : Date.now();
+    Number.isFinite(rawSentAtMs) &&
+    rawSentAtMs > 1_600_000_000_000 &&
+    rawSentAtMs <= nowMs + 5 * 60_000
+      ? Math.floor(rawSentAtMs)
+      : nowMs;
 
   if (!UID_REGEX.test(recipientUid) || recipientUid === decoded.uid) {
     res.status(400).json({ error: "Invalid recipient." });
@@ -1474,8 +1542,17 @@ app.post("/api/push/notify", async (req, res) => {
     res.status(400).json({ error: "Unsupported notification category." });
     return;
   }
-  if (!conversationId || conversationId.length > 260) {
+  if (!isSafeFirestoreDocId(conversationId, 1, 260)) {
     res.status(400).json({ error: "Invalid conversation ID." });
+    return;
+  }
+  if (category === "message") {
+    if (!isSafeFirestoreDocId(messageId, 1, 128)) {
+      res.status(400).json({ error: "Invalid message ID." });
+      return;
+    }
+  } else if (messageId && !isSafeFirestoreDocId(messageId, 1, 128)) {
+    res.status(400).json({ error: "Invalid message ID." });
     return;
   }
 
@@ -1523,23 +1600,67 @@ app.post("/api/push/notify", async (req, res) => {
       res.status(403).json({ error: "Forbidden." });
       return;
     }
-    if (
-      category === "friend_request_declined" &&
-      (convData.status !== "declined" ||
+    if (category === "friend_request_declined") {
+      if (
+        convData.status !== "declined" ||
         convData.recipientUid !== decoded.uid ||
-        convData.initiatorUid !== recipientUid)
-    ) {
-      res.status(403).json({ error: "Forbidden." });
+        convData.initiatorUid !== recipientUid
+      ) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+      // Align with client silent handling (skipOsAlert: true).
+      res.json({ ok: true, sent: 0, skipped: "silent" });
       return;
     }
 
-    const [senderPubSnap, prefsSnap, devicesSnap] = await Promise.all([
-      db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get(),
-      db.collection("users").doc(recipientUid).collection("dm_prefs").doc(conversationId).get(),
-      db.collection("users").doc(recipientUid).collection("devices").get(),
-    ]);
+    if (category === "message") {
+      const msgSnap = await db
+        .collection(CONVERSATIONS_COLLECTION)
+        .doc(conversationId)
+        .collection("messages")
+        .doc(messageId)
+        .get();
+      if (!msgSnap.exists) {
+        res.status(404).json({ error: "Message not found." });
+        return;
+      }
+      if (msgSnap.data()?.authorUid !== decoded.uid) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+    }
 
-    if (category === "message" && prefsSnap.exists && Boolean(prefsSnap.data()?.muted)) {
+    const [senderPubSnap, recipientPubSnap, pendingDelSnap, prefsSnap, devicesSnap] =
+      await Promise.all([
+        db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get(),
+        category === "message" && convData.status === "pending"
+          ? db.collection(PUBLIC_PROFILES_COLLECTION).doc(recipientUid).get()
+          : Promise.resolve(null),
+        db.collection(PENDING_DELETIONS_COLLECTION).doc(recipientUid).get(),
+        db.collection("users").doc(recipientUid).collection("dm_prefs").doc(conversationId).get(),
+        db.collection("users").doc(recipientUid).collection("devices").get(),
+      ]);
+
+    if (pendingDelSnap.exists) {
+      res.json({ ok: true, sent: 0, skipped: "pending_deletion" });
+      return;
+    }
+    if (
+      category === "message" &&
+      convData.status === "pending" &&
+      recipientPubSnap?.data()?.allowNonFriendMessages !== true
+    ) {
+      res.json({ ok: true, sent: 0, skipped: "non_friend_disabled" });
+      return;
+    }
+
+    const mutedUntilMs = Number(prefsSnap.data()?.mutedUntilMs ?? 0);
+    const isMutedNow =
+      prefsSnap.exists &&
+      Boolean(prefsSnap.data()?.muted) &&
+      (!Number.isFinite(mutedUntilMs) || mutedUntilMs <= 0 || Date.now() < mutedUntilMs);
+    if (category === "message" && isMutedNow) {
       res.json({ ok: true, sent: 0, skipped: "muted" });
       return;
     }
@@ -1659,11 +1780,178 @@ app.post("/api/push/notify", async (req, res) => {
   }
 });
 
+/* ================= Closed-App Group DM Push Notifications (Metadata Only) ================= */
+
+app.post("/api/push/notify-group", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("push-grp-ip", clientIp, PUSH_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many notification requests." });
+    return;
+  }
+
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("push-grp-uid", decoded.uid, PUSH_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many notification requests." });
+    return;
+  }
+
+  const groupId = typeof req.body?.groupId === "string" ? req.body.groupId.trim() : "";
+  const messageId =
+    typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
+  const rawSentAtMs = Number(req.body?.sentAtMs);
+  const nowMs = Date.now();
+  const sentAtMs =
+    Number.isFinite(rawSentAtMs) &&
+    rawSentAtMs > 1_600_000_000_000 &&
+    rawSentAtMs <= nowMs + 5 * 60_000
+      ? Math.floor(rawSentAtMs)
+      : nowMs;
+
+  if (!isSafeFirestoreDocId(groupId, 4, 64)) {
+    res.status(400).json({ error: "Invalid groupId." });
+    return;
+  }
+  if (!isSafeFirestoreDocId(messageId, 1, 128)) {
+    res.status(400).json({ error: "Invalid message ID." });
+    return;
+  }
+
+  try {
+    const db = admin.firestore();
+    const [groupSnap, msgSnap] = await Promise.all([
+      db.collection("groups").doc(groupId).get(),
+      db.collection("groups").doc(groupId).collection("messages").doc(messageId).get(),
+    ]);
+    if (!groupSnap.exists) {
+      res.status(404).json({ error: "Group not found." });
+      return;
+    }
+    const groupData = groupSnap.data() ?? {};
+    const memberUids = Array.isArray(groupData.memberUids)
+      ? groupData.memberUids.map(String).filter((u) => UID_REGEX.test(u))
+      : [];
+    if (!memberUids.includes(decoded.uid)) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    if (!msgSnap.exists) {
+      res.status(404).json({ error: "Message not found." });
+      return;
+    }
+    if (msgSnap.data()?.authorUid !== decoded.uid) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+
+    const recipients = memberUids.filter((u) => u !== decoded.uid);
+    if (recipients.length === 0) {
+      res.json({ ok: true, sent: 0 });
+      return;
+    }
+
+    const senderPubSnap = await db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get();
+    const senderName =
+      String(senderPubSnap.data()?.username || "nexus_user")
+        .replace(/[^a-zA-Z0-9_]/g, "")
+        .slice(0, 20) || "nexus_user";
+    const groupName = String(groupData.name || "Group").trim().slice(0, 48) || "Group";
+
+    const tokens: string[] = [];
+    const tokenDocRefs: admin.firestore.DocumentReference[] = [];
+    const now = Date.now();
+
+    await Promise.all(
+      recipients.map(async (uid) => {
+        const [pendingDelSnap, prefSnap, devicesSnap] = await Promise.all([
+          db.collection(PENDING_DELETIONS_COLLECTION).doc(uid).get(),
+          db.collection("users").doc(uid).collection("group_prefs").doc(groupId).get(),
+          db.collection("users").doc(uid).collection("devices").get(),
+        ]);
+        if (pendingDelSnap.exists) return;
+        const mutedUntilMs = Number(prefSnap.data()?.mutedUntilMs ?? 0);
+        const isMutedNow =
+          prefSnap.exists &&
+          Boolean(prefSnap.data()?.muted) &&
+          (!Number.isFinite(mutedUntilMs) || mutedUntilMs <= 0 || now < mutedUntilMs);
+        if (isMutedNow || devicesSnap.empty) return;
+        for (const d of devicesSnap.docs) {
+          const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
+          if (token.length >= 20 && token.length <= 4096) {
+            tokens.push(token);
+            tokenDocRefs.push(d.ref);
+          }
+        }
+      })
+    );
+
+    if (tokens.length === 0) {
+      res.json({ ok: true, sent: 0 });
+      return;
+    }
+
+    // Zero-knowledge metadata-only payload (never sends group keys or plaintext to FCM).
+    const dataPayload: Record<string, string> = {
+      category: "group_message",
+      title: groupName,
+      body: "New encrypted message",
+      target: groupId,
+      conversationId: groupId,
+      messageId,
+      sentAtMs: String(sentAtMs),
+      senderName,
+    };
+
+    let successCount = 0;
+    let failureCount = 0;
+    const pruneOps: Array<Promise<unknown>> = [];
+
+    for (let i = 0; i < tokens.length; i += 500) {
+      const batchTokens = tokens.slice(i, i + 500);
+      const batchRefs = tokenDocRefs.slice(i, i + 500);
+      const response = await admin.messaging().sendEachForMulticast({
+        tokens: batchTokens,
+        data: dataPayload,
+        android: {
+          priority: "high",
+          ttl: 7 * 24 * 60 * 60 * 1000,
+        },
+      });
+      successCount += response.successCount;
+      failureCount += response.failureCount;
+      response.responses.forEach((resp, idx) => {
+        if (!resp.success) {
+          const code = resp.error?.code || "";
+          if (
+            code === "messaging/registration-token-not-registered" ||
+            code === "messaging/invalid-registration-token"
+          ) {
+            pruneOps.push(batchRefs[idx].delete().catch(() => undefined));
+          }
+        }
+      });
+    }
+
+    if (pruneOps.length > 0) {
+      await Promise.allSettled(pruneOps);
+    }
+
+    res.json({ ok: true, sent: successCount, failed: failureCount });
+  } catch (err) {
+    logServerError("push/notify-group", err);
+    res.status(500).json({ error: "Could not dispatch group notification." });
+  }
+});
+
 /* ================= Account Status & 7-Day Soft Deletion ================= */
 
 async function handleAccountStatus(req: express.Request, res: express.Response): Promise<void> {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("acct-status", clientIp, STATUS_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("acct-status", clientIp, STATUS_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many status requests." });
     return;
   }
@@ -1705,7 +1993,7 @@ app.post("/api/auth/account/status", handleAccountStatus);
 
 app.post("/api/auth/account/delete/send-otp", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("del-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("del-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many deletion requests. Please wait 15 minutes and try again.",
     });
@@ -1715,6 +2003,12 @@ app.post("/api/auth/account/delete/send-otp", async (req, res) => {
   const decoded = await verifyBearerIdToken(req);
   if (!decoded) {
     res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+  if (await checkDistributedRateLimit("del-send-uid", decoded.uid, OTP_SEND_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({
+      error: "Too many deletion requests. Please wait 15 minutes and try again.",
+    });
     return;
   }
 
@@ -1778,7 +2072,7 @@ app.post("/api/auth/account/delete/send-otp", async (req, res) => {
 
 app.post("/api/auth/account/delete/confirm", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("del-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("del-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many deletion attempts. Please wait 15 minutes and try again.",
     });
@@ -1788,6 +2082,12 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
   const decoded = await verifyBearerIdToken(req);
   if (!decoded) {
     res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+  if (await checkDistributedRateLimit("del-confirm-uid", decoded.uid, OTP_VERIFY_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({
+      error: "Too many deletion attempts. Please wait 15 minutes and try again.",
+    });
     return;
   }
 
@@ -1858,6 +2158,18 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
 
     await admin.auth().revokeRefreshTokens(decoded.uid).catch(() => undefined);
 
+    const devicesSnap = await db
+      .collection("users")
+      .doc(decoded.uid)
+      .collection("devices")
+      .get()
+      .catch(() => null);
+    if (devicesSnap && !devicesSnap.empty) {
+      await Promise.allSettled(
+        devicesSnap.docs.map((d) => d.ref.delete().catch(() => undefined))
+      );
+    }
+
     const recoveryLink = buildRecoveryActionLink(decoded.uid, recoveryToken);
     try {
       const { from, transporter } = createMailer();
@@ -1890,7 +2202,7 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
 
 app.post("/api/auth/account/recover/send-otp", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("rec-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("rec-send", clientIp, OTP_SEND_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many recovery requests. Please wait 15 minutes and try again.",
     });
@@ -1902,6 +2214,13 @@ app.post("/api/auth/account/recover/send-otp", async (req, res) => {
 
   if (!isValidEmail(email)) {
     res.status(400).json({ error: "Enter a valid email address." });
+    return;
+  }
+  const emailBucket = crypto.createHash("sha256").update(email).digest("hex").slice(0, 32);
+  if (await checkDistributedRateLimit("rec-send-email", emailBucket, OTP_SEND_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({
+      error: "Too many recovery requests for this email. Please wait 15 minutes and try again.",
+    });
     return;
   }
   if (!password) {
@@ -1962,7 +2281,7 @@ app.post("/api/auth/account/recover/send-otp", async (req, res) => {
 
 app.post("/api/auth/account/recover/confirm", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("rec-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("rec-confirm", clientIp, OTP_VERIFY_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many recovery attempts. Please wait 15 minutes and try again.",
     });
@@ -1975,6 +2294,13 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
 
   if (!isValidEmail(email)) {
     res.status(400).json({ error: "Enter a valid email address." });
+    return;
+  }
+  const emailBucket = crypto.createHash("sha256").update(email).digest("hex").slice(0, 32);
+  if (await checkDistributedRateLimit("rec-confirm-email", emailBucket, OTP_VERIFY_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({
+      error: "Too many recovery attempts for this email. Please wait 15 minutes and try again.",
+    });
     return;
   }
   if (!password) {
@@ -2056,7 +2382,7 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
 
 app.post("/api/auth/account/recover-link", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("rec-link", clientIp, RECOVER_LINK_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("rec-link", clientIp, RECOVER_LINK_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many recovery link attempts. Please wait a few minutes and try again.",
     });
@@ -2178,7 +2504,7 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
 
 app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("vault-rec", clientIp, VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("vault-rec", clientIp, VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({
       error: "Too many recovery key email requests. Please wait 15 minutes and try again.",
     });
@@ -2188,6 +2514,12 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
   const decoded = await verifyBearerIdToken(req);
   if (!decoded) {
     res.status(401).json({ error: "Sign in again to email your Recovery Key." });
+    return;
+  }
+  if (await checkDistributedRateLimit("vault-rec-uid", decoded.uid, VAULT_RECOVERY_EMAIL_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
+    res.status(429).json({
+      error: "Too many recovery key email requests. Please wait 15 minutes and try again.",
+    });
     return;
   }
 
@@ -2215,7 +2547,7 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
     await transporter.sendMail({
       from,
       to: email,
-      subject: `Your Nexus E2EE Recovery Key (${keyId})`,
+      subject: `Your Nexus Recovery Key (${keyId})`,
       text: `Your Nexus Emergency Recovery Key for @${username} (${email}) — Key ID: ${keyId}\n\n${recoveryKey}\n\nUse this under "Forgot passphrase?" on Desktop or Android to unlock your encrypted chats and set a new Sync Passphrase.\n\nSecurity note: Nexus sent this once at your request and did NOT store or log it anywhere. Protect your email with 2FA, or save the key offline and delete this message.`,
       html: renderVaultRecoveryKeyEmailHtml(email, username, recoveryKey, keyId),
     });
@@ -2235,7 +2567,7 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
 
 app.post("/api/auth/password-reset", async (req, res) => {
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("reset", clientIp, RESET_RATE_MAX_REQUESTS)) {
+  if (await checkDistributedRateLimit("reset", clientIp, RESET_RATE_MAX_REQUESTS, RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many reset requests. Please try again in 15 minutes." });
     return;
   }
@@ -2246,13 +2578,14 @@ app.post("/api/auth/password-reset", async (req, res) => {
     return;
   }
 
+  const genericMsg =
+    "If an account exists for that email, a password reset link has been sent.";
+
   try {
     const userRecord = await admin.auth().getUserByEmail(email);
     const pendingState = await getActivePendingDeletion(userRecord.uid);
     if (pendingState.state === "purged") {
-      res.status(404).json({
-        error: "No account is registered with this email.",
-      });
+      res.json({ ok: true, message: genericMsg });
       return;
     }
 
@@ -2271,15 +2604,10 @@ app.post("/api/auth/password-reset", async (req, res) => {
       html: renderResetEmailHtml(customLink, email),
     });
 
-    res.json({
-      ok: true,
-      message: `Password reset email sent to ${email}.`,
-    });
+    res.json({ ok: true, message: genericMsg });
   } catch (err) {
     if (extractFirebaseErrorCode(err) === "auth/user-not-found") {
-      res.status(404).json({
-        error: "No account is registered with this email.",
-      });
+      res.json({ ok: true, message: genericMsg });
       return;
     }
 
@@ -2302,7 +2630,7 @@ function hashQrSecret(secret: string): string {
 app.post("/api/auth/qr/create", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-create", clientIp, 30, QR_RATE_WINDOW_MS)) {
+  if (await checkDistributedRateLimit("qr-create", clientIp, 30, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many QR requests. Please wait a moment." });
     return;
   }
@@ -2327,6 +2655,7 @@ app.post("/api/auth/qr/create", async (req, res) => {
       platform,
       createdAtMs: now,
       expiresAtMs,
+      expireAt: admin.firestore.Timestamp.fromMillis(expiresAtMs),
     });
     res.json({
       sessionId,
@@ -2344,7 +2673,7 @@ app.post("/api/auth/qr/create", async (req, res) => {
 app.post("/api/auth/qr/approve", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-approve", clientIp, 20, QR_RATE_WINDOW_MS)) {
+  if (await checkDistributedRateLimit("qr-approve", clientIp, 20, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Too many approval attempts." });
     return;
   }
@@ -2352,6 +2681,10 @@ app.post("/api/auth/qr/approve", async (req, res) => {
   const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Sign in on this device before approving a QR login." });
+    return;
+  }
+  if (await checkDistributedRateLimit("qr-approve-uid", decoded.uid, 20, QR_RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many approval attempts." });
     return;
   }
 
@@ -2377,8 +2710,31 @@ app.post("/api/auth/qr/approve", async (req, res) => {
         : "";
 
     const expectedHash = hashQrSecret(secret);
-    const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
     const sessionRef = db.collection(QR_SESSIONS_COLLECTION).doc(sessionId);
+
+    // Pre-check before minting a custom token so expired/used/invalid QR scans
+    // never waste a Firebase Auth signing call.
+    const preSnap = await sessionRef.get();
+    if (!preSnap.exists) {
+      res.status(404).json({ error: "QR code expired or invalid." });
+      return;
+    }
+    const preData = preSnap.data() || {};
+    if (!safeEqualHex(expectedHash, typeof preData.secretHash === "string" ? preData.secretHash : "")) {
+      res.status(403).json({ error: "Invalid QR code. Please scan again." });
+      return;
+    }
+    if (Date.now() > (typeof preData.expiresAtMs === "number" ? preData.expiresAtMs : 0)) {
+      await sessionRef.delete().catch(() => undefined);
+      res.status(410).json({ error: "QR code expired. Scan the refreshed code." });
+      return;
+    }
+    if (preData.status !== "pending") {
+      res.status(409).json({ error: "QR code was already used." });
+      return;
+    }
+
+    const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
 
     const outcome = await db.runTransaction(async (tx) => {
       const snap = await tx.get(sessionRef);
@@ -2386,7 +2742,7 @@ app.post("/api/auth/qr/approve", async (req, res) => {
       const data = snap.data() || {};
       const storedHash = typeof data.secretHash === "string" ? data.secretHash : "";
       if (!safeEqualHex(expectedHash, storedHash)) {
-        return { ok: false as const, status: 403, error: "QR signature mismatch." };
+        return { ok: false as const, status: 403, error: "Invalid QR code. Please scan again." };
       }
       const expiresAtMs = typeof data.expiresAtMs === "number" ? data.expiresAtMs : 0;
       if (Date.now() > expiresAtMs) {
@@ -2429,7 +2785,7 @@ app.post("/api/auth/qr/approve", async (req, res) => {
 app.post("/api/auth/qr/claim", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-  if (isRateLimited("qr-claim", clientIp, 120, QR_RATE_WINDOW_MS)) {
+  if (await checkDistributedRateLimit("qr-claim", clientIp, 120, QR_RATE_WINDOW_MS)) {
     res.status(429).json({ error: "Polling too fast." });
     return;
   }
@@ -2478,18 +2834,32 @@ app.post("/api/auth/qr/claim", async (req, res) => {
         return { status: "expired" as const };
       }
       if (data.status === "approved" && typeof data.customToken === "string") {
+        const approvedUid = typeof data.uid === "string" ? data.uid : "";
+        if (approvedUid && UID_REGEX.test(approvedUid)) {
+          const pendingSnap = await tx.get(
+            db.collection(PENDING_DELETIONS_COLLECTION).doc(approvedUid)
+          );
+          if (pendingSnap.exists) {
+            tx.delete(sessionRef);
+            return { status: "revoked" as const };
+          }
+        }
         // Strictly single-use: delete immediately on claim
         tx.delete(sessionRef);
         return {
           status: "approved" as const,
           customToken: data.customToken,
-          uid: typeof data.uid === "string" ? data.uid : "",
+          uid: approvedUid,
           username: typeof data.username === "string" ? data.username : "",
         };
       }
       return { status: "pending" as const };
     });
 
+    if (result.status === "revoked") {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     if (result.status === "invalid") {
       res.status(403).json({ error: "Invalid QR session." });
       return;
@@ -2507,9 +2877,18 @@ app.post("/api/auth/qr/claim", async (req, res) => {
 
 app.post("/api/auth/devices/heartbeat", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("dev-hb-ip", clientIp, 240, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device updates." });
+    return;
+  }
   const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("dev-hb", decoded.uid, 120, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device updates." });
     return;
   }
 
@@ -2559,9 +2938,18 @@ app.post("/api/auth/devices/heartbeat", async (req, res) => {
 
 app.get("/api/auth/devices", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("dev-list-ip", clientIp, 120, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device list requests." });
+    return;
+  }
   const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("dev-list", decoded.uid, 60, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device list requests." });
     return;
   }
 
@@ -2599,9 +2987,18 @@ app.get("/api/auth/devices", async (req, res) => {
 
 app.patch("/api/auth/devices/:deviceId", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("dev-mod-ip", clientIp, 120, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device update requests." });
+    return;
+  }
   const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("dev-mod", decoded.uid, 60, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many device update requests." });
     return;
   }
 
@@ -2645,9 +3042,18 @@ app.patch("/api/auth/devices/:deviceId", async (req, res) => {
 
 app.delete("/api/auth/devices/:deviceId", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("dev-del-ip", clientIp, 120, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many disconnect requests." });
+    return;
+  }
   const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("dev-del", decoded.uid, 60, RATE_WINDOW_MS)) {
+    res.status(429).json({ error: "Too many disconnect requests." });
     return;
   }
 
@@ -2659,23 +3065,390 @@ app.delete("/api/auth/devices/:deviceId", async (req, res) => {
 
   try {
     const db = admin.firestore();
-    const ref = db
-      .collection("users")
-      .doc(decoded.uid)
-      .collection(USER_SESSIONS_SUBCOLLECTION)
-      .doc(targetId);
-    await ref.set(
-      {
-        deviceId: targetId,
-        revoked: true,
-        revokedAtMs: Date.now(),
-      },
-      { merge: true }
-    );
+    const userDocRef = db.collection("users").doc(decoded.uid);
+    const sessionRef = userDocRef.collection(USER_SESSIONS_SUBCOLLECTION).doc(targetId);
+    const sessionSnap = await sessionRef.get();
+    if (!sessionSnap.exists) {
+      res.status(404).json({ error: "Device session not found." });
+      return;
+    }
+    const fcmDeviceRef = userDocRef.collection("devices").doc(targetId);
+    await Promise.all([
+      sessionRef.set(
+        {
+          deviceId: targetId,
+          revoked: true,
+          revokedAtMs: Date.now(),
+        },
+        { merge: true }
+      ),
+      fcmDeviceRef.delete().catch(() => undefined),
+    ]);
     res.json({ ok: true });
   } catch (err) {
     logServerError("device-revoke", err);
     res.status(500).json({ error: "Could not disconnect device." });
+  }
+});
+
+/* ================= Proxied Safe Link Previews (Opt-In, SSRF-Hardened) ================= */
+
+app.get("/api/link-preview", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("link-preview-ip", clientIp, 80, RATE_WINDOW_MS)) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(429).json({ error: "Too many link preview requests." });
+    return;
+  }
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  const limited = await checkDistributedRateLimit("link-preview", decoded.uid, 40, RATE_WINDOW_MS);
+  if (limited) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(429).json({ error: "Too many link preview requests." });
+    return;
+  }
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!rawUrl) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(400).json({ error: "Missing url query parameter." });
+    return;
+  }
+  try {
+    const preview = await fetchSafeLinkPreview(rawUrl);
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.json(preview);
+  } catch (err) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(422).json({
+      error: err instanceof LinkPreviewError ? err.message : "Could not load link preview.",
+    });
+  }
+});
+
+app.get("/api/link-preview-image", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (await checkDistributedRateLimit("link-preview-img-ip", clientIp, 160, RATE_WINDOW_MS)) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(429).json({ error: "Too many image preview requests." });
+    return;
+  }
+  const decoded = await verifyBearerIdToken(req, true);
+  if (!decoded) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(401).json({ error: "Authentication required." });
+    return;
+  }
+  if (await checkDistributedRateLimit("link-preview-img-uid", decoded.uid, 80, RATE_WINDOW_MS)) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(429).json({ error: "Too many image preview requests." });
+    return;
+  }
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!rawUrl) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(400).json({ error: "Missing url query parameter." });
+    return;
+  }
+  try {
+    const img = await fetchSafeLinkPreviewImage(rawUrl);
+    res.setHeader("Content-Type", img.contentType);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.setHeader("Content-Disposition", "inline");
+    res.send(img.buffer);
+  } catch (err) {
+    res.setHeader("Cache-Control", "no-store");
+    res.status(422).json({
+      error: err instanceof LinkPreviewError ? err.message : "Could not load preview image.",
+    });
+  }
+});
+
+/* ================= Verified Account Email Change (OTP + Security Alert) ================= */
+
+app.post("/api/auth/email-change/send-otp", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-send-ip",
+      clientIp,
+      OTP_SEND_RATE_MAX_REQUESTS * 2,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many email change requests. Wait 15 minutes and try again." });
+    return;
+  }
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-send-uid",
+      decoded.uid,
+      OTP_SEND_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many email change requests. Wait 15 minutes and try again." });
+    return;
+  }
+
+  const newEmail = normalizeEmail(req.body?.newEmail);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!isValidEmail(newEmail)) {
+    res.status(400).json({ error: "Enter a valid new email address." });
+    return;
+  }
+
+  try {
+    const callerPending = await getActivePendingDeletion(decoded.uid);
+    if (callerPending.state !== "none") {
+      res.status(403).json({
+        error: "Account is scheduled for deletion and cannot change email.",
+      });
+      return;
+    }
+
+    const userRecord = await admin.auth().getUser(decoded.uid);
+    const oldEmail = normalizeEmail(userRecord.email);
+    if (newEmail === oldEmail) {
+      res.status(400).json({ error: "That is already your current email address." });
+      return;
+    }
+
+    const hasPw = userRecord.providerData.some((p) => p.providerId === "password");
+    if (hasPw) {
+      if (!password) {
+        res.status(400).json({ error: "Enter your current password to verify this change." });
+        return;
+      }
+      const pwCheck = await verifyFirebasePassword(oldEmail, password);
+      if (!pwCheck.ok || pwCheck.uid !== decoded.uid) {
+        res.status(401).json({ error: pwCheck.ok ? "Incorrect password." : pwCheck.error });
+        return;
+      }
+    } else {
+      const authTimeSec = Number((decoded as { auth_time?: unknown }).auth_time ?? 0);
+      if (!authTimeSec || Date.now() / 1000 - authTimeSec > 600) {
+        res.status(401).json({ error: "Please sign out and sign back in recently before changing email." });
+        return;
+      }
+    }
+
+    try {
+      const existing = await admin.auth().getUserByEmail(newEmail);
+      const pendingState = await getActivePendingDeletion(existing.uid);
+      if (pendingState.state === "pending") {
+        res.status(409).json({
+          error: "That email address cannot be linked right now. Please try another email address.",
+        });
+        return;
+      }
+      if (pendingState.state === "none") {
+        res.status(409).json({ error: "That email address is already linked to another Nexus account." });
+        return;
+      }
+    } catch (lookupErr) {
+      if (extractFirebaseErrorCode(lookupErr) !== "auth/user-not-found") {
+        throw lookupErr;
+      }
+    }
+
+    const db = admin.firestore();
+    const userSnap = await db.collection("users").doc(decoded.uid).get();
+    const username = String(userSnap.data()?.username || userRecord.displayName || oldEmail.split("@")[0]);
+
+    const dispatch = await issueScopedOtp({
+      purpose: "email_change",
+      email: newEmail,
+      username,
+      uid: decoded.uid,
+    });
+    if (!dispatch.ok) {
+      res.status(dispatch.status).json({
+        error: dispatch.error,
+        retryAfterSecs: dispatch.retryAfterSecs,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      email: newEmail,
+      expiresInSecs: dispatch.expiresInSecs,
+      resendAfterSecs: dispatch.resendAfterSecs,
+      message: `Verification code sent to ${newEmail}.`,
+    });
+  } catch (err) {
+    logServerError("email-change/send-otp", err);
+    res.status(500).json({ error: "Could not send verification code." });
+  }
+});
+
+app.post("/api/auth/email-change/confirm", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-confirm-ip",
+      clientIp,
+      OTP_VERIFY_RATE_MAX_REQUESTS * 2,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many verification attempts. Please wait 15 minutes." });
+    return;
+  }
+  const decoded = await verifyBearerIdToken(req);
+  if (!decoded) {
+    res.status(401).json({ error: "Session expired. Please sign in again." });
+    return;
+  }
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-confirm-uid",
+      decoded.uid,
+      OTP_VERIFY_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many verification attempts. Please wait 15 minutes." });
+    return;
+  }
+
+  const newEmail = normalizeEmail(req.body?.newEmail);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const otp = typeof req.body?.otp === "string" ? req.body.otp.replace(/\s+/g, "") : "";
+  if (!isValidEmail(newEmail) || !OTP_REGEX.test(otp)) {
+    res.status(400).json({ error: "Enter a valid email address and 6-digit code." });
+    return;
+  }
+
+  let lockRef: FirebaseFirestore.DocumentReference | null = null;
+  try {
+    const callerPending = await getActivePendingDeletion(decoded.uid);
+    if (callerPending.state !== "none") {
+      res.status(403).json({
+        error: "Account is scheduled for deletion and cannot change email.",
+      });
+      return;
+    }
+
+    const userRecord = await admin.auth().getUser(decoded.uid);
+    const oldEmail = normalizeEmail(userRecord.email);
+    const hasPw = userRecord.providerData.some((p) => p.providerId === "password");
+    if (hasPw) {
+      if (!password) {
+        res.status(400).json({ error: "Current password is required." });
+        return;
+      }
+      const pwCheck = await verifyFirebasePassword(oldEmail, password);
+      if (!pwCheck.ok || pwCheck.uid !== decoded.uid) {
+        res.status(401).json({ error: pwCheck.ok ? "Incorrect password." : pwCheck.error });
+        return;
+      }
+    } else {
+      const authTimeSec = Number((decoded as { auth_time?: unknown }).auth_time ?? 0);
+      if (!authTimeSec || Date.now() / 1000 - authTimeSec > 600) {
+        res.status(401).json({ error: "Please sign out and sign back in recently before confirming email change." });
+        return;
+      }
+    }
+
+    const check = await consumeScopedOtpCheck({
+      purpose: "email_change",
+      email: newEmail,
+      otp,
+      expectedUid: decoded.uid,
+    });
+    if (check.status === "error") {
+      res.status(check.http).json({ error: check.error, code: check.code });
+      return;
+    }
+    lockRef = check.otpRef;
+
+    const prevEmailVerified = Boolean(userRecord.emailVerified);
+    await admin.auth().updateUser(decoded.uid, {
+      email: newEmail,
+      emailVerified: true,
+    });
+    const userRef = admin.firestore().collection("users").doc(decoded.uid);
+    let firestoreUpdated = false;
+    let lastFsErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await userRef.set(
+          { email: newEmail, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+          { merge: true }
+        );
+        firestoreUpdated = true;
+        break;
+      } catch (fsErr) {
+        lastFsErr = fsErr;
+      }
+    }
+    if (!firestoreUpdated) {
+      if (oldEmail) {
+        try {
+          await admin.auth().updateUser(decoded.uid, {
+            email: oldEmail,
+            emailVerified: prevEmailVerified,
+          });
+        } catch (rollbackErr) {
+          logServerError("email-change/rollback-auth", rollbackErr);
+        }
+      }
+      throw lastFsErr ?? new Error("Failed to sync updated email to profile.");
+    }
+    await lockRef.delete().catch(() => undefined);
+    lockRef = null;
+
+    if (oldEmail && oldEmail !== newEmail) {
+      try {
+        const { from, transporter } = createMailer();
+        await transporter.sendMail({
+          from,
+          to: oldEmail,
+          subject: "Your Nexus account email was changed",
+          text: `Your Nexus account email was updated from ${oldEmail} to ${newEmail}. If you did not make this change, contact support immediately and secure your account.`,
+          html: renderEmailShell(
+            "N · NEXUS SECURITY",
+            "Email address updated",
+            `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email was changed from <strong style="color:#ffffff;">${escapeHtml(oldEmail)}</strong> to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>. If you did not authorize this change, reset your credentials immediately.</p>`
+          ),
+        });
+      } catch {
+        // Non-fatal alert failure after atomic update.
+      }
+    }
+
+    res.json({
+      ok: true,
+      email: newEmail,
+      message: `Email updated to ${newEmail}.`,
+    });
+  } catch (err) {
+    if (lockRef) {
+      await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
+    }
+    if (extractFirebaseErrorCode(err) === "auth/email-already-exists") {
+      res.status(409).json({
+        error: "That email address is already linked to another Nexus account.",
+      });
+      return;
+    }
+    logServerError("email-change/confirm", err);
+    res.status(500).json({ error: "Could not update email address." });
   }
 });
 

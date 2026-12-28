@@ -40,7 +40,7 @@ export default function App() {
   const [pendingDeletion, setPendingDeletion] = useState<PendingDeletionInfo | null>(null);
   const [authNotice, setAuthNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [blackout, setBlackout] = useState(false);
-  const [syncCrashed, setSyncCrashed] = useState<string | null>(null);
+  const [syncCrashed, setSyncCrashed] = useState(false);
   const transitionTimerRef = useRef<number | null>(null);
   const isCompactRef = useRef(
     typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches
@@ -49,21 +49,16 @@ export default function App() {
   // Catch fatal Firestore internal queue assertions (ca9 / b815) on Desktop & Android
   // so the user gets a one-tap reconnect banner instead of silent broken sync or blackouts.
   useEffect(() => {
-    const extractTag = (err: unknown): string => {
-      const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
-      const match = msg.match(/ID:\s*([a-z0-9]+)/i);
-      return match ? match[1] : "sync";
-    };
     const handleRejection = (e: PromiseRejectionEvent) => {
       if (isFirestoreAssertionError(e.reason)) {
         e.preventDefault();
-        setSyncCrashed(extractTag(e.reason));
+        setSyncCrashed(true);
       }
     };
     const handleError = (e: ErrorEvent) => {
       if (isFirestoreAssertionError(e.error || e.message)) {
         e.preventDefault();
-        setSyncCrashed(extractTag(e.error || e.message));
+        setSyncCrashed(true);
       }
     };
     window.addEventListener("unhandledrejection", handleRejection);
@@ -321,7 +316,7 @@ export default function App() {
             boxShadow: "0 12px 32px rgba(0,0,0,0.85)",
           }}
         >
-          <span>Sync interrupted ({syncCrashed})</span>
+          <span>Sync interrupted. Reconnect to resume.</span>
           <button
             type="button"
             onClick={() => window.location.reload()}

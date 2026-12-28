@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock, Search } from "lucide-react";
+import { registerLogoutHook } from "../services/authBridge";
 
 interface EmojiItem {
   ch: string;
@@ -294,9 +295,13 @@ const EMOJI_GROUPS: EmojiGroup[] = [
 
 const RECENT_KEY = "nexus_recent_emojis_v1";
 
-function loadRecent(): string[] {
+function getRecentKey(uid?: string): string {
+  return uid ? `${RECENT_KEY}:${uid}` : RECENT_KEY;
+}
+
+function loadRecent(uid?: string): string[] {
   try {
-    const raw = localStorage.getItem(RECENT_KEY);
+    const raw = localStorage.getItem(getRecentKey(uid));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -307,50 +312,83 @@ function loadRecent(): string[] {
   }
 }
 
-function saveRecent(emoji: string): void {
+function saveRecent(emoji: string, uid?: string): void {
   try {
-    const next = [emoji, ...loadRecent().filter((e) => e !== emoji)].slice(0, 24);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    const next = [emoji, ...loadRecent(uid).filter((e) => e !== emoji)].slice(0, 24);
+    localStorage.setItem(getRecentKey(uid), JSON.stringify(next));
   } catch {
     // ignore storage errors
   }
 }
 
+function isAndroidOrTouchDevice(): boolean {
+  if (typeof window === "undefined") return false;
+  if ((window as unknown as { NexusAndroidAuth?: unknown }).NexusAndroidAuth) return true;
+  if (typeof navigator !== "undefined" && /android/i.test(navigator.userAgent)) return true;
+  return Boolean(window.matchMedia?.("(pointer: coarse)").matches);
+}
+
+registerLogoutHook((uid) => {
+  try {
+    if (uid) localStorage.removeItem(getRecentKey(uid));
+    localStorage.removeItem(RECENT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+});
+
 interface EmojiPickerProps {
+  uid?: string;
   onSelect: (emoji: string) => void;
   onClose: () => void;
 }
 
-export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
-  const [recent, setRecent] = useState<string[]>(() => loadRecent());
+export function EmojiPicker({ uid, onSelect, onClose }: EmojiPickerProps) {
+  const [recent, setRecent] = useState<string[]>(() => loadRecent(uid));
   // Default to "recent" when user has used emojis before; otherwise open first category ("smileys")
   const [groupId, setGroupId] = useState<string>(() =>
-    loadRecent().length > 0 ? "recent" : EMOJI_GROUPS[0].id
+    loadRecent(uid).length > 0 ? "recent" : EMOJI_GROUPS[0].id
   );
   const [search, setSearch] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    inputRef.current?.focus();
+    const items = loadRecent(uid);
+    setRecent(items);
+    setGroupId((prev) => {
+      if (prev === "recent" && items.length === 0) return EMOJI_GROUPS[0].id;
+      return prev;
+    });
+  }, [uid]);
+
+  useEffect(() => {
+    if (!isAndroidOrTouchDevice()) {
+      inputRef.current?.focus();
+    }
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        onClose();
+        onCloseRef.current();
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
     };
     const timer = window.setTimeout(() => {
       window.addEventListener("mousedown", onDown);
     }, 0);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
-  }, [onClose]);
+  }, []);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -365,8 +403,8 @@ export function EmojiPicker({ onSelect, onClose }: EmojiPickerProps) {
   }, [search, groupId, recent]);
 
   const handlePick = (ch: string) => {
-    saveRecent(ch);
-    setRecent(loadRecent());
+    saveRecent(ch, uid);
+    setRecent(loadRecent(uid));
     onSelect(ch);
   };
 

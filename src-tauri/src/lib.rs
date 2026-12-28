@@ -5,10 +5,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
-#[cfg(target_os = "android")]
-use tauri::Emitter;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[cfg(target_os = "windows")]
 mod downloads;
@@ -62,12 +60,147 @@ fn set_minimize_to_tray(
     enabled
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QrSessionResponse {
-    pub session_id: String,
-    pub qr_payload: String,
-    pub expires_in_secs: u64,
+#[cfg(target_os = "windows")]
+mod startup_reg {
+    use windows::core::w;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const VALUE_NAME: windows::core::PCWSTR = w!("Nexus");
+
+    pub fn is_enabled() -> bool {
+        let Ok(current_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let expected_raw = current_exe.to_string_lossy().to_ascii_lowercase();
+        let expected_quoted = format!("\"{expected_raw}\"");
+
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_QUERY_VALUE, &mut hkey)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut byte_len: u32 = 0;
+            let probe = RegQueryValueExW(
+                hkey,
+                VALUE_NAME,
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            );
+            if probe != ERROR_SUCCESS || val_type != REG_SZ || byte_len == 0 || byte_len > 4096 {
+                let _ = RegCloseKey(hkey);
+                return false;
+            }
+            let mut buf = vec![0u8; byte_len as usize];
+            let read_res = RegQueryValueExW(
+                hkey,
+                VALUE_NAME,
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut byte_len),
+            );
+            let _ = RegCloseKey(hkey);
+            if read_res != ERROR_SUCCESS {
+                return false;
+            }
+            let u16_len = (byte_len as usize) / 2;
+            let wide: Vec<u16> = buf[..u16_len * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let stored = String::from_utf16_lossy(&wide)
+                .trim_end_matches('\0')
+                .trim()
+                .to_ascii_lowercase();
+            stored == expected_quoted || stored == expected_raw
+        }
+    }
+
+    pub fn set_enabled(enabled: bool) -> Result<bool, String> {
+        let mut hkey = HKEY::default();
+        unsafe {
+            if enabled {
+                let exe = std::env::current_exe().map_err(|e| {
+                    eprintln!("[Nexus] startup current_exe error: {e}");
+                    "Could not locate Nexus executable.".to_string()
+                })?;
+                let quoted = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
+                let byte_len = wide.len() * std::mem::size_of::<u16>();
+                let raw_bytes =
+                    std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len);
+
+                let status = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN_KEY,
+                    Some(0),
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                );
+                if status != ERROR_SUCCESS {
+                    return Err("Could not open Windows startup registry key.".to_string());
+                }
+                let set_status = RegSetValueExW(hkey, VALUE_NAME, Some(0), REG_SZ, Some(raw_bytes));
+                let _ = RegCloseKey(hkey);
+                if set_status != ERROR_SUCCESS {
+                    return Err("Could not write Windows startup entry.".to_string());
+                }
+                Ok(true)
+            } else {
+                if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_SET_VALUE, &mut hkey)
+                    != ERROR_SUCCESS
+                {
+                    return Ok(false);
+                }
+                let del_status = RegDeleteValueW(hkey, VALUE_NAME);
+                let _ = RegCloseKey(hkey);
+                if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+                    eprintln!("[Nexus] RegDeleteValueW failed: {:?}", del_status);
+                    return Err("Could not remove Windows startup entry.".to_string());
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn get_launch_on_startup() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return startup_reg::is_enabled();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_launch_on_startup(#[allow(unused_variables)] enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        return startup_reg::set_enabled(enabled);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Not supported on this platform.".to_string())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,7 +342,10 @@ fn open_system_browser(app: &AppHandle, url: &str, use_custom_tab: bool) -> Resu
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser: {e}"))
+        .map_err(|e| {
+            eprintln!("[Nexus] open_system_browser error: {e}");
+            "Could not open your browser. Please try again.".to_string()
+        })
 }
 
 #[cfg(target_os = "windows")]
@@ -217,7 +353,10 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
     Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn()
-        .map_err(|e| format!("Failed to open browser: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] open_system_browser error: {e}");
+            "Could not open your browser. Please try again.".to_string()
+        })?;
     Ok(())
 }
 
@@ -228,7 +367,10 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
         Command::new("open")
             .arg(url)
             .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
+            .map_err(|e| {
+                eprintln!("[Nexus] open_system_browser error: {e}");
+                "Could not open your browser. Please try again.".to_string()
+            })?;
         return Ok(());
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -236,7 +378,10 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
         Command::new("xdg-open")
             .arg(url)
             .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
+            .map_err(|e| {
+                eprintln!("[Nexus] open_system_browser error: {e}");
+                "Could not open your browser. Please try again.".to_string()
+            })?;
         return Ok(());
     }
 }
@@ -317,16 +462,20 @@ fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
             )
         };
         if status != 0 {
-            return Err(format!("Failed to generate random OAuth state (0x{status:08X})."));
+            return Err("Could not start sign-in securely. Please try again.".to_string());
         }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut f = std::fs::File::open("/dev/urandom")
-            .map_err(|e| format!("Failed to open /dev/urandom: {e}"))?;
-        f.read_exact(buf)
-            .map_err(|e| format!("Failed to read random OAuth state: {e}"))
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+            eprintln!("[Nexus] csprng open error: {e}");
+            "Could not start sign-in securely. Please try again.".to_string()
+        })?;
+        f.read_exact(buf).map_err(|e| {
+            eprintln!("[Nexus] csprng read error: {e}");
+            "Could not start sign-in securely. Please try again.".to_string()
+        })
     }
 }
 
@@ -440,12 +589,12 @@ async fn start_oauth_browser_auth(
 ) -> Result<GoogleBrowserTokens, String> {
     let provider_name = match provider.as_str() {
         "google" | "github" => provider,
-        _ => return Err("Unsupported OAuth provider.".into()),
+        _ => return Err("Unsupported sign-in provider.".into()),
     };
 
     let clean_auth_domain = auth_domain.trim().to_ascii_lowercase();
     if !ALLOWED_AUTH_DOMAINS.contains(&clean_auth_domain.as_str()) {
-        return Err("Unsupported OAuth auth domain.".into());
+        return Err("Sign-in is temporarily unavailable.".into());
     }
 
     let expected_state = generate_oauth_state()?;
@@ -456,15 +605,21 @@ async fn start_oauth_browser_auth(
     let prefer_custom_tab = use_custom_tab.unwrap_or(false);
 
     let tokens = tauri::async_runtime::spawn_blocking(move || {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed to start OAuth callback listener: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Failed to configure callback listener: {e}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+            eprintln!("[Nexus] OAuth callback bind error: {e}");
+            "Could not start browser sign-in. Please try again.".to_string()
+        })?;
+        listener.set_nonblocking(true).map_err(|e| {
+            eprintln!("[Nexus] OAuth callback config error: {e}");
+            "Could not start browser sign-in. Please try again.".to_string()
+        })?;
 
         let port = listener
             .local_addr()
-            .map_err(|e| format!("Failed to read callback port: {e}"))?
+            .map_err(|e| {
+                eprintln!("[Nexus] OAuth callback addr error: {e}");
+                "Could not start browser sign-in. Please try again.".to_string()
+            })?
             .port();
 
         let encoded_auth_domain = percent_encode(&clean_auth_domain);
@@ -479,7 +634,7 @@ async fn start_oauth_browser_auth(
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             if session_seq.load(Ordering::SeqCst) != my_seq {
-                return Err("Sign-in cancelled.".into());
+                return Err("Sign-in cancelled.".to_string());
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -506,7 +661,7 @@ async fn start_oauth_browser_auth(
                                 continue;
                             }
                             send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_CANCEL_HTML);
-                            return Err("Sign-in was cancelled.".into());
+                            return Err("Sign-in was cancelled.".to_string());
                         } else {
                             send_http_response(&mut stream, "404 Not Found", "text/plain", "Not Found");
                         }
@@ -515,37 +670,20 @@ async fn start_oauth_browser_auth(
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(60));
                 }
-                Err(e) => return Err(format!("OAuth listener error: {e}")),
+                Err(_) => return Err("Could not complete sign-in. Please try again.".to_string()),
             }
         }
 
-        Err("Browser sign-in timed out. Please try again.".into())
+        Err("Browser sign-in timed out. Please try again.".to_string())
     })
     .await
-    .map_err(|e| format!("OAuth task failed: {e}"))??;
+    .map_err(|_| "Sign-in could not be completed. Please try again.".to_string())??;
 
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_focus();
     }
 
     Ok(tokens)
-}
-
-/// Generates an ephemeral QR authentication payload for the login view.
-#[tauri::command]
-fn create_qr_session() -> QrSessionResponse {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("NX-{:X}", nanos ^ 0x5A3C_9E17_u128);
-    let qr_payload = format!("https://nexus.app/auth/qr?token={token}");
-
-    QrSessionResponse {
-        session_id: token,
-        qr_payload,
-        expires_in_secs: 120,
-    }
 }
 
 /// Shows a real native OS notification bar / Windows Action Center toast on desktop.
@@ -646,6 +784,28 @@ fn setup_desktop_tray(app: &tauri::App) {
 }
 
 #[cfg(target_os = "windows")]
+fn is_allowed_webview_origin(uri: &str) -> bool {
+    const PROD_ORIGINS: &[&str] = &[
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    ];
+    if PROD_ORIGINS.iter().any(|&o| {
+        uri == o
+            || uri.strip_prefix(o).is_some_and(|rest| {
+                rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+            })
+    }) {
+        return true;
+    }
+    cfg!(debug_assertions)
+        && (uri == "http://localhost:1420"
+            || uri.strip_prefix("http://localhost:1420").is_some_and(|rest| {
+                rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+            }))
+}
+
+#[cfg(target_os = "windows")]
 fn configure_desktop_webview(app: &tauri::App) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
@@ -676,11 +836,7 @@ fn configure_desktop_webview(app: &tauri::App) {
                             let mut uri_ptr = windows::core::PWSTR::null();
                             let allowed_origin = if args.Uri(&mut uri_ptr).is_ok() {
                                 let uri = take_pwstr(uri_ptr);
-                                uri.starts_with("http://tauri.localhost")
-                                    || uri.starts_with("https://tauri.localhost")
-                                    || uri.starts_with("tauri://localhost")
-                                    || (cfg!(debug_assertions)
-                                        && uri.starts_with("http://localhost:1420"))
+                                is_allowed_webview_origin(&uri)
                             } else {
                                 false
                             };
@@ -709,8 +865,14 @@ async fn check_app_update() -> Result<serde_json::Value, String> {
         let current = env!("CARGO_PKG_VERSION").to_string();
         let res = tauri::async_runtime::spawn_blocking(move || updater::check_for_update(&current))
             .await
-            .map_err(|e| format!("Update check task failed: {e}"))??;
-        return serde_json::to_value(res).map_err(|e| e.to_string());
+            .map_err(|e| {
+                eprintln!("[Nexus] check_app_update join error: {e}");
+                "Could not check for updates. Please try again.".to_string()
+            })??;
+        return serde_json::to_value(res).map_err(|e| {
+            eprintln!("[Nexus] check_app_update serialize error: {e}");
+            "Could not read update details. Please try again.".to_string()
+        });
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -734,7 +896,10 @@ async fn pick_save_path(
             downloads::pick_save_path(&default_name, hwnd_owner)
         })
         .await
-        .map_err(|e| format!("Save dialog failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] pick_save_path join error: {e}");
+            "Could not open save dialog. Please try again.".to_string()
+        })?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -755,7 +920,10 @@ async fn pick_save_folder(#[allow(unused_variables)] app: AppHandle) -> Result<O
             downloads::pick_save_folder(hwnd_owner)
         })
         .await
-        .map_err(|e| format!("Folder dialog failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] pick_save_folder join error: {e}");
+            "Could not open folder picker. Please try again.".to_string()
+        })?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -774,7 +942,10 @@ async fn save_bytes_to_path(
             downloads::save_bytes_to_path(&path, &data_base64)
         })
         .await
-        .map_err(|e| format!("Save failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] save_bytes_to_path join error: {e}");
+            "Could not save file. Please try again.".to_string()
+        })?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -794,7 +965,10 @@ async fn save_bytes_in_folder(
             downloads::save_bytes_in_folder(&folder, &file_name, &data_base64)
         })
         .await
-        .map_err(|e| format!("Save failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] save_bytes_in_folder join error: {e}");
+            "Could not save file. Please try again.".to_string()
+        })?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -840,7 +1014,10 @@ async fn install_app_update(
             updater::download_and_install(&app, &url, &sha256, expected_size)
         })
         .await
-        .map_err(|e| format!("Update install task failed: {e}"))?;
+        .map_err(|e| {
+            eprintln!("[Nexus] install_app_update join error: {e}");
+            "Could not start update install. Please try again.".to_string()
+        })?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -873,9 +1050,11 @@ pub fn run() {
                     .minimize_to_tray
                     .load(Ordering::Relaxed);
                 if minimize {
+                    let _ = window.emit("nexus-window-hidden", ());
                     let _ = window.hide();
                     api.prevent_close();
                 } else {
+                    let _ = window.emit("nexus-app-closing", ());
                     window.app_handle().exit(0);
                 }
             }
@@ -911,13 +1090,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_oauth_browser_auth,
             cancel_oauth_browser_auth,
-            create_qr_session,
             send_desktop_notification,
             get_app_version,
             check_app_update,
             install_app_update,
             get_minimize_to_tray,
             set_minimize_to_tray,
+            get_launch_on_startup,
+            set_launch_on_startup,
             pick_save_path,
             pick_save_folder,
             save_bytes_to_path,
