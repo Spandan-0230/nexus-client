@@ -115,6 +115,9 @@ const groupPreviewDecryptCache = new Map<
 const groupMessageDecryptCache = new Map<string, Map<string, CachedGroupMessagePayload>>();
 const healedGroupPreviewKeys = new Map<string, { status: "healed" | "denied"; at: number }>();
 const lastGroupTypingWrite = new Map<string, number>();
+const lastGroupDeliveredAt = new Map<string, number>();
+const pendingGroupDeliveredTimers = new Map<string, number>();
+const GROUP_DELIVERED_COOLDOWN_MS = 1200;
 const pendingGroupTypingTimers = new Map<string, number>();
 const idleGroupTypingTimers = new Map<string, number>();
 
@@ -187,6 +190,15 @@ function clearGroupLocalState(groupId: string): void {
   for (const k of Array.from(lastGroupTypingWrite.keys())) {
     if (k.endsWith(typingSuffix)) lastGroupTypingWrite.delete(k);
   }
+  for (const k of Array.from(lastGroupDeliveredAt.keys())) {
+    if (k.endsWith(typingSuffix)) lastGroupDeliveredAt.delete(k);
+  }
+  for (const [k, t] of Array.from(pendingGroupDeliveredTimers.entries())) {
+    if (k.endsWith(typingSuffix)) {
+      window.clearTimeout(t);
+      pendingGroupDeliveredTimers.delete(k);
+    }
+  }
 }
 
 export function clearGroupRuntimeCaches(): void {
@@ -204,6 +216,11 @@ export function clearGroupRuntimeCaches(): void {
   }
   idleGroupTypingTimers.clear();
   lastGroupTypingWrite.clear();
+  lastGroupDeliveredAt.clear();
+  for (const timer of pendingGroupDeliveredTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  pendingGroupDeliveredTimers.clear();
 }
 
 registerLogoutHook(() => {
@@ -591,6 +608,18 @@ export function subscribeGroups(
         for (const cachedGroupId of Array.from(groupPreviewDecryptCache.keys())) {
           if (!liveIds.has(cachedGroupId)) {
             groupPreviewDecryptCache.delete(cachedGroupId);
+          }
+        }
+        // Background delivery receipts: mark groups delivered immediately whenever an online
+        // member receives a newer group message from someone else (even outside the chat view).
+        for (const g of list) {
+          const myDelivered = g.lastDeliveredAt?.[myUid] ?? 0;
+          if (
+            g.lastMessageAt > 0 &&
+            g.lastMessageSenderUid !== myUid &&
+            g.lastMessageAt > myDelivered
+          ) {
+            scheduleGroupDeliveryAck(myUid, g.id, g.lastMessageAt);
           }
         }
       }
@@ -1516,8 +1545,55 @@ export function setGroupTypingState(
   scheduleIdleClear();
 }
 
+function scheduleGroupDeliveryAck(myUid: string, groupId: string, msgMs: number): void {
+  if (!myUid || !groupId || !Number.isFinite(msgMs) || msgMs <= 0) return;
+  const key = `${myUid}:${groupId}`;
+  const safeMsgMs = Math.floor(msgMs);
+  if ((lastGroupDeliveredAt.get(key) ?? 0) >= safeMsgMs) return;
+  if (pendingGroupDeliveredTimers.has(key)) {
+    window.clearTimeout(pendingGroupDeliveredTimers.get(key)!);
+    pendingGroupDeliveredTimers.delete(key);
+  }
+  const timer = window.setTimeout(() => {
+    pendingGroupDeliveredTimers.delete(key);
+    void markGroupDelivered(myUid, groupId, safeMsgMs);
+  }, GROUP_DELIVERED_COOLDOWN_MS / 4);
+  pendingGroupDeliveredTimers.set(key, timer);
+}
+
+export async function markGroupDelivered(
+  myUid: string,
+  groupId: string,
+  msgMs: number
+): Promise<void> {
+  if (!myUid || !groupId) return;
+  const key = `${myUid}:${groupId}`;
+  const wallNow = Math.floor(Date.now());
+  const safeMsgMs =
+    Number.isFinite(msgMs) && msgMs > 0 && msgMs <= wallNow + MAX_GROUP_CLOCK_SKEW_MS
+      ? Math.floor(msgMs)
+      : wallNow;
+  if ((lastGroupDeliveredAt.get(key) ?? 0) >= safeMsgMs) return;
+  lastGroupDeliveredAt.set(key, safeMsgMs);
+  const deliveredTs = Math.max(wallNow, safeMsgMs);
+  try {
+    await updateDoc(doc(db, "groups", groupId), {
+      [`lastDeliveredAt.${myUid}`]: deliveredTs,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    if (lastGroupDeliveredAt.get(key) === safeMsgMs) {
+      lastGroupDeliveredAt.delete(key);
+    }
+    if (import.meta.env.DEV) {
+      console.warn("[NexusGroup] markGroupDelivered failed:", err);
+    }
+  }
+}
+
 export function markGroupRead(myUid: string, groupId: string, msgMs: number): void {
   if (!myUid || !groupId) return;
+  const key = `${myUid}:${groupId}`;
   const wallNow = Math.floor(Date.now());
   const safeMsgMs =
     Number.isFinite(msgMs) && msgMs > 0 && msgMs <= wallNow + MAX_GROUP_CLOCK_SKEW_MS
@@ -1531,7 +1607,15 @@ export function markGroupRead(myUid: string, groupId: string, msgMs: number): vo
   if (getPrivacyPrefs().readReceiptsEnabled) {
     patch[`lastReadAt.${myUid}`] = readTs;
   }
-  void updateDoc(doc(db, "groups", groupId), patch).catch(() => undefined);
+  lastGroupDeliveredAt.set(key, Math.max(lastGroupDeliveredAt.get(key) ?? 0, safeMsgMs));
+  void updateDoc(doc(db, "groups", groupId), patch).catch((err) => {
+    if (lastGroupDeliveredAt.get(key) === safeMsgMs) {
+      lastGroupDeliveredAt.delete(key);
+    }
+    if (import.meta.env.DEV) {
+      console.warn("[NexusGroup] markGroupRead failed:", err);
+    }
+  });
 }
 
 function buildPrunedStateMaps(

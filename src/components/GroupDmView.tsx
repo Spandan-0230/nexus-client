@@ -422,21 +422,37 @@ export function GroupDmView({
     };
   }, [group.id, clearTyping]);
 
-  // Mark group read when tab/app returns to foreground and clear typing when hidden
+  // Mark group read when tab/app returns to foreground, gains focus, reconnects, or resumes on Android.
   useEffect(() => {
+    const syncReadIfNeeded = () => {
+      if (document.hidden || latestMsgMsRef.current <= 0) return;
+      const g = groupRef.current;
+      const myServerRead = privacyPrefs.readReceiptsEnabled
+        ? (g.lastReadAt?.[myUid] ?? 0)
+        : (g.lastDeliveredAt?.[myUid] ?? 0);
+      if (latestMsgMsRef.current > Math.min(lastReadRef.current, myServerRead)) {
+        lastReadRef.current = latestMsgMsRef.current;
+        markGroupRead(myUid, group.id, latestMsgMsRef.current);
+      }
+    };
     const onVisibility = () => {
       if (document.hidden) {
         clearTyping();
         return;
       }
-      if (latestMsgMsRef.current > lastReadRef.current) {
-        lastReadRef.current = latestMsgMsRef.current;
-        markGroupRead(myUid, group.id, latestMsgMsRef.current);
-      }
+      syncReadIfNeeded();
     };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [myUid, group.id, clearTyping]);
+    window.addEventListener("focus", syncReadIfNeeded);
+    window.addEventListener("online", syncReadIfNeeded);
+    window.addEventListener("nexus-app-resume", syncReadIfNeeded);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", syncReadIfNeeded);
+      window.removeEventListener("online", syncReadIfNeeded);
+      window.removeEventListener("nexus-app-resume", syncReadIfNeeded);
+    };
+  }, [myUid, group.id, privacyPrefs.readReceiptsEnabled, clearTyping]);
 
   // Hydrate encrypted offline outbox for this group & auto-retry on reconnect.
   useEffect(() => {
