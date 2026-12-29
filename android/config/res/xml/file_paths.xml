@@ -3,6 +3,6 @@
   <cache-path name="camera" path="camera/" />
   <cache-path name="updates" path="updates/" />
   <external-files-path name="saved_pictures" path="Pictures/Nexus/" />
-  <external-files-path name="saved_downloads" path="Downloads/Nexus/" />
+  <external-files-path name="saved_downloads" path="Download/Nexus/" />
   <files-path name="saved_internal" path="Nexus/" />
 </paths>

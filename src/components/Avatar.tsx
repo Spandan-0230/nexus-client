@@ -17,7 +17,7 @@ export function Avatar({
   ariaLabel,
   onClick,
 }: AvatarProps) {
-  const initial = (label.trim().replace(/^@+/, "").charAt(0) || "N").toUpperCase();
+  const initial = (Array.from(label.trim().replace(/^@+/, ""))[0] || "N").toUpperCase();
   const safeSrc =
     src && /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(src) ? src : null;
 

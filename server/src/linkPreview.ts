@@ -61,7 +61,10 @@ export function isPrivateIpv4(ip: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 192 && b === 0) return true;
+  if (a === 192 && b === 88 && parts[2] === 99) return true; // deprecated 6to4 relay
   if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast / reserved
   return false;
 }
@@ -138,6 +141,10 @@ export function isPrivateIpv6(ip: string): boolean {
   }
   // 2001::/32 (Teredo tunneling)
   if (h0 === 0x2001 && h1 === 0x0000) {
+    return true;
+  }
+  // 2001:10::/28 (ORCHID) and 2001:20::/28 (ORCHIDv2)
+  if (h0 === 0x2001 && ((h1 & 0xfff0) === 0x0010 || (h1 & 0xfff0) === 0x0020)) {
     return true;
   }
   // 2001:db8::/32 (documentation)
@@ -284,20 +291,24 @@ export async function validatePublicHttpUrl(raw: string): Promise<URL> {
 }
 
 export function decodeHtmlEntities(raw: string): string {
+  const decodeCodePoint = (code: number): string => {
+    if (!Number.isInteger(code) || code < 0x20 || code > 0x10ffff) return " ";
+    if (code >= 0x7f && code <= 0x9f) return " "; // DEL + C1 controls
+    if (code >= 0xd800 && code <= 0xdfff) return " "; // UTF-16 surrogates
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return " ";
+    }
+  };
   return raw
     .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]{1,6});/gi, (_, hex) => {
-      const code = parseInt(hex, 16);
-      return code >= 32 && code <= 126 ? String.fromCharCode(code) : " ";
-    })
-    .replace(/&#(\d{1,6});/g, (_, n) => {
-      const code = Number(n);
-      return code >= 32 && code <= 126 ? String.fromCharCode(code) : " ";
-    })
+    .replace(/&#x([0-9a-f]{1,6});/gi, (_, hex) => decodeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d{1,7});/g, (_, n) => decodeCodePoint(Number(n)))
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -306,15 +317,15 @@ function decodeEntities(raw: string): string {
   return decodeHtmlEntities(raw);
 }
 
-function extractMeta(html: string, keys: string[]): string | undefined {
-  const tags = html.match(/<meta\s+[^>]{1,1200}>/gi) || [];
+function extractMeta(html: string, keys: string[], maxLen = 240): string | undefined {
+  const tags = html.match(/<meta\s+[^>]{1,2400}>/gi) || [];
   for (const tag of tags) {
-    const keyMatch = tag.match(/(?:property|name)\s*=\s*["']([^"']+)["']/i);
+    const keyMatch = tag.match(/(?:property|name)\s*=\s*(["'])([^"']+)\1/i);
     if (!keyMatch) continue;
-    if (!keys.includes(keyMatch[1].toLowerCase())) continue;
-    const valMatch = tag.match(/content\s*=\s*["']([^"']{1,1000})["']/i);
-    if (valMatch && valMatch[1].trim()) {
-      return decodeEntities(valMatch[1]).slice(0, 240);
+    if (!keys.includes(keyMatch[2].toLowerCase())) continue;
+    const valMatch = tag.match(/content\s*=\s*(["'])([\s\S]{1,2000}?)\1/i);
+    if (valMatch && valMatch[2].trim()) {
+      return decodeEntities(valMatch[2]).slice(0, maxLen);
     }
   }
   return undefined;
@@ -342,7 +353,10 @@ function getCanonicalYoutubeWatchUrl(rawUrl: string): string | null {
   }
 }
 
-async function tryFetchYoutubeOembed(rawUrl: string): Promise<LinkPreviewResult | null> {
+async function tryFetchYoutubeOembed(
+  rawUrl: string,
+  timeoutMs: number
+): Promise<LinkPreviewResult | null> {
   const watchUrl = getCanonicalYoutubeWatchUrl(rawUrl);
   if (!watchUrl) return null;
   try {
@@ -353,10 +367,11 @@ async function tryFetchYoutubeOembed(rawUrl: string): Promise<LinkPreviewResult 
         Accept: "application/json",
         "Accept-Encoding": "identity",
       },
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: Math.max(250, timeoutMs),
       maxBytes: 32 * 1024,
       maxHops: 2,
       truncateOnLimit: false,
+      httpsOnly: true,
     });
     if (res.statusCode < 200 || res.statusCode >= 300) return null;
     const parsed = JSON.parse(res.body.toString("utf8")) as {
@@ -367,10 +382,23 @@ async function tryFetchYoutubeOembed(rawUrl: string): Promise<LinkPreviewResult 
     const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
     if (!title) return null;
     const author = typeof parsed.author_name === "string" ? parsed.author_name.trim() : "";
-    const thumb =
-      typeof parsed.thumbnail_url === "string" && parsed.thumbnail_url.startsWith("https://")
-        ? parsed.thumbnail_url.slice(0, 1024)
-        : undefined;
+    let thumb: string | undefined;
+    if (typeof parsed.thumbnail_url === "string") {
+      try {
+        const u = new URL(parsed.thumbnail_url);
+        const host = u.hostname.toLowerCase();
+        if (
+          u.protocol === "https:" &&
+          !u.username &&
+          !u.password &&
+          (host === "i.ytimg.com" || host === "img.youtube.com")
+        ) {
+          thumb = u.toString().slice(0, 1024);
+        }
+      } catch {
+        thumb = undefined;
+      }
+    }
     return {
       url: watchUrl,
       domain: "youtube.com",
@@ -545,12 +573,17 @@ export async function fetchPinnedUrl(
     maxBytes: number;
     maxHops?: number;
     truncateOnLimit?: boolean;
+    httpsOnly?: boolean;
   }
 ): Promise<RawPinnedResponse> {
   const maxHops = opts.maxHops ?? MAX_HOPS;
   const truncateOnLimit = opts.truncateOnLimit ?? false;
+  const httpsOnly = opts.httpsOnly === true;
   const deadline = Date.now() + opts.timeoutMs;
   let target = await resolveSafeUrl(rawUrl, deadline - Date.now());
+  if (httpsOnly && target.url.protocol !== "https:") {
+    throw new LinkPreviewError("Only HTTPS URLs are allowed.");
+  }
 
   for (let hop = 0; hop <= maxHops; hop += 1) {
     const remainingMs = deadline - Date.now();
@@ -575,6 +608,9 @@ export async function fetchPinnedUrl(
         throw new LinkPreviewError("Invalid redirect URL.");
       }
       target = await resolveSafeUrl(nextUrl, deadline - Date.now());
+      if (httpsOnly && target.url.protocol !== "https:") {
+        throw new LinkPreviewError("HTTPS redirect downgrade blocked.");
+      }
       continue;
     }
     return {
@@ -588,8 +624,13 @@ export async function fetchPinnedUrl(
 }
 
 export async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewResult> {
-  const yt = await tryFetchYoutubeOembed(rawUrl);
+  const deadline = Date.now() + TIMEOUT_MS;
+  const yt = await tryFetchYoutubeOembed(rawUrl, Math.min(2500, TIMEOUT_MS));
   if (yt) return yt;
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 100) {
+    throw new LinkPreviewError("Preview request timed out.");
+  }
 
   const response = await fetchPinnedUrl(rawUrl, {
     headers: {
@@ -597,7 +638,7 @@ export async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewR
       Accept: "text/html,application/xhtml+xml;q=0.9",
       "Accept-Encoding": "identity",
     },
-    timeoutMs: TIMEOUT_MS,
+    timeoutMs: remainingMs,
     maxBytes: MAX_BODY_BYTES,
     maxHops: MAX_HOPS,
     truncateOnLimit: true,
@@ -629,7 +670,7 @@ export async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewR
   const siteName = extractMeta(html, ["og:site_name"]);
 
   let image: string | undefined;
-  const rawImg = extractMeta(html, ["og:image", "twitter:image"]);
+  const rawImg = extractMeta(html, ["og:image", "twitter:image"], 1024);
   if (rawImg) {
     try {
       const imgUrl = new URL(rawImg, current);
@@ -703,6 +744,15 @@ export function hasValidRasterImageMagic(buf: Buffer, contentType: string): bool
 }
 
 export async function fetchSafeLinkPreviewImage(rawUrl: string): Promise<LinkPreviewImageResult> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new LinkPreviewError("Invalid URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new LinkPreviewError("Only HTTPS preview images are allowed.");
+  }
   const response = await fetchPinnedUrl(rawUrl, {
     headers: {
       "User-Agent": "NexusPreviewBot/1.0 (+https://nexus-client-eta.vercel.app)",
@@ -713,6 +763,7 @@ export async function fetchSafeLinkPreviewImage(rawUrl: string): Promise<LinkPre
     maxBytes: MAX_IMAGE_BYTES,
     maxHops: MAX_HOPS,
     truncateOnLimit: false,
+    httpsOnly: true,
   });
 
   if (response.statusCode < 200 || response.statusCode >= 300) {

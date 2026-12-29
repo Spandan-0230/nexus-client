@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { createPortal } from "react-dom";
 import { Loader2, Pencil, Upload, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toUserErrorMessage } from "../services/authBridge";
 import { isAndroidClient } from "../services/deviceSessionService";
@@ -48,6 +49,8 @@ export function AvatarCropModal({
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -56,8 +59,8 @@ export function AvatarCropModal({
         if (!saving) onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose, saving]);
 
   useEffect(() => {
@@ -91,11 +94,10 @@ export function AvatarCropModal({
     if (!el || !imgSrc) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      setZoom((prev) => {
-        const next = Math.max(1, Math.min(3, prev + (e.deltaY < 0 ? 0.08 : -0.08)));
-        setOffset((o) => clampOffset(o.x, o.y, next));
-        return next;
-      });
+      const next = Math.max(1, Math.min(3, zoomRef.current + (e.deltaY < 0 ? 0.08 : -0.08)));
+      zoomRef.current = next;
+      setZoom(next);
+      setOffset((o) => clampOffset(o.x, o.y, next));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -139,6 +141,7 @@ export function AvatarCropModal({
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (!imgSrc) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -180,6 +183,13 @@ export function AvatarCropModal({
   };
 
   const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     pointersRef.current.delete(e.pointerId);
     if (pointersRef.current.size < 2) {
       pinchRef.current = null;
@@ -251,7 +261,7 @@ export function AvatarCropModal({
     ? `Drag to pan · Zoom ${zoom.toFixed(2)}×`
     : "Drag to pan · Scroll to zoom";
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="dialog"
@@ -305,6 +315,7 @@ export function AvatarCropModal({
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
+              onLostPointerCapture={handlePointerUp}
             >
               {imgSrc ? (
                 <>
@@ -315,9 +326,27 @@ export function AvatarCropModal({
                     draggable={false}
                     onLoad={(e) => {
                       const img = e.currentTarget;
+                      if (!img.naturalWidth || !img.naturalHeight) {
+                        setError("Could not read image dimensions.");
+                        setNaturalSize(null);
+                        setImgSrc((prev) => {
+                          if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+                          return null;
+                        });
+                        return;
+                      }
                       setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
                       setOffset({ x: 0, y: 0 });
+                      zoomRef.current = 1;
                       setZoom(1);
+                    }}
+                    onError={() => {
+                      setError("Could not load that image. Please try another file.");
+                      setNaturalSize(null);
+                      setImgSrc((prev) => {
+                        if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+                        return null;
+                      });
                     }}
                     style={{
                       width: drawW,
@@ -440,6 +469,7 @@ export function AvatarCropModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -74,6 +74,7 @@ class NexusUpdateJobService : JobService() {
         val info = JobInfo.Builder(JOB_ID, component)
           .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
           .setPeriodic(CHECK_INTERVAL_MS)
+          .setBackoffCriteria(15L * 60L * 1000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
           .setPersisted(true)
           .build()
         val result = scheduler.schedule(info)
@@ -86,9 +87,17 @@ class NexusUpdateJobService : JobService() {
     private fun isAllowedUrl(rawUrl: String): Boolean {
       return try {
         val parsed = URL(rawUrl)
-        parsed.protocol.equals("https", ignoreCase = true) &&
-          parsed.userInfo == null &&
-          ALLOWED_HOSTS.contains(parsed.host.lowercase())
+        val host = parsed.host.lowercase()
+        val effectivePort = if (parsed.port == -1) parsed.defaultPort else parsed.port
+        if (!parsed.protocol.equals("https", ignoreCase = true) || parsed.userInfo != null || effectivePort != 443) {
+          return false
+        }
+        if (host == "github.com") {
+          parsed.path.startsWith("/Spandan-0230/nexus-client/releases/download/") ||
+            parsed.path == "/Spandan-0230/nexus-client/releases/latest/download/latest.json"
+        } else {
+          ALLOWED_HOSTS.contains(host)
+        }
       } catch (_: Exception) {
         false
       }
@@ -134,21 +143,34 @@ class NexusUpdateJobService : JobService() {
   }
 
   private val executor = Executors.newSingleThreadExecutor()
+  @Volatile private var activeConnection: HttpURLConnection? = null
+  @Volatile private var cancelled = false
 
   override fun onStartJob(params: JobParameters?): Boolean {
+    cancelled = false
     executor.execute {
       try {
         checkAndNotify()
       } catch (e: Exception) {
         Log.w(TAG, "Background update check failed: ${e.message}")
       } finally {
+        activeConnection = null
         jobFinished(params, false)
       }
     }
     return true
   }
 
-  override fun onStopJob(params: JobParameters?): Boolean = false
+  override fun onStopJob(params: JobParameters?): Boolean {
+    cancelled = true
+    try {
+      activeConnection?.disconnect()
+    } catch (_: Exception) {
+      // Ignore disconnect races
+    }
+    activeConnection = null
+    return true
+  }
 
   override fun onDestroy() {
     executor.shutdownNow()
@@ -173,6 +195,7 @@ class NexusUpdateJobService : JobService() {
   private fun openSafeConnection(initialUrl: String): HttpURLConnection {
     var currentUrl = initialUrl
     for (hop in 0..5) {
+      if (cancelled) throw IllegalStateException("Cancelled")
       if (!isAllowedUrl(currentUrl)) throw SecurityException("Blocked untrusted update host")
       val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
         instanceFollowRedirects = false
@@ -181,13 +204,14 @@ class NexusUpdateJobService : JobService() {
         setRequestProperty("Cache-Control", "no-cache")
         setRequestProperty("User-Agent", "Nexus-Android-UpdateJob/1.0")
       }
+      activeConnection = conn
       val code = conn.responseCode
       if (code in listOf(301, 302, 303, 307, 308)) {
         val loc = conn.getHeaderField("Location")?.trim() ?: ""
         conn.disconnect()
         currentUrl = when {
           loc.startsWith("https://", ignoreCase = true) -> loc
-          loc.startsWith("/") -> "https://${URL(currentUrl).host}$loc"
+          loc.startsWith("/") && !loc.startsWith("//") -> "https://${URL(currentUrl).host}$loc"
           else -> throw SecurityException("Blocked invalid redirect")
         }
         continue
@@ -207,7 +231,7 @@ class NexusUpdateJobService : JobService() {
     var conn: HttpURLConnection? = null
     val raw = try {
       conn = openSafeConnection(MANIFEST_URL)
-      conn.inputStream.bufferedReader().use { reader ->
+      conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
         val sb = StringBuilder()
         val buf = CharArray(4096)
         while (true) {

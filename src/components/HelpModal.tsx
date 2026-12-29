@@ -34,18 +34,21 @@ export function HelpModal({ uid, appVersion, onClose }: HelpModalProps) {
       .catch(() => {
         if (active) setStats({ count: 0, bytes: 0 });
       });
+    return () => {
+      active = false;
+    };
+  }, [uid]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      active = false;
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [uid, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
 
   const handleClearCache = async () => {
     setClearing(true);
@@ -86,7 +89,7 @@ export function HelpModal({ uid, appVersion, onClose }: HelpModalProps) {
           </button>
         </div>
 
-        <div className="nx-modal-body">
+        <div className="nx-modal-body nx-modal-body--scroll">
           {!isAndroid && (
             <div className="nx-help-section nx-help-section--first">
               <div className="nx-help-section-head">

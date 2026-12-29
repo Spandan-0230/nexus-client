@@ -34,6 +34,7 @@ interface DisplayToast {
 
 const DEFAULT_AUTO_DISMISS_MS = 5200;
 const MAX_VISIBLE_TOASTS = 5;
+const MAX_RESERVED_HINTS = 2;
 const hintClearListeners = new Set<() => void>();
 
 registerLogoutHook(() => {
@@ -164,45 +165,61 @@ function ToastCard({
       className={`nx-toast-card ${exiting ? "is-exiting" : "is-entering"} ${
         item.kind === "warning" ? "is-warning" : ""
       } ${isClickable ? "is-clickable" : ""}`}
-      role={isClickable ? "button" : "status"}
-      tabIndex={isClickable ? 0 : undefined}
-      aria-live={isClickable ? undefined : "polite"}
+      role="status"
+      aria-live="polite"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
-      onClick={() => {
-        if (item.actionTarget && onOpen) {
-          onOpen(item.actionTarget);
-          triggerDismiss();
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (!isClickable || !item.actionTarget || !onOpen) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onOpen(item.actionTarget);
-          triggerDismiss();
-        }
-      }}
     >
-      <div className="nx-toast-avatar" aria-hidden="true">
-        {renderAvatar()}
-      </div>
+      {isClickable ? (
+        <button
+          type="button"
+          className="nx-toast-main"
+          onClick={() => {
+            if (item.actionTarget && onOpen) {
+              onOpen(item.actionTarget);
+              triggerDismiss();
+            }
+          }}
+        >
+          <div className="nx-toast-avatar" aria-hidden="true">
+            {renderAvatar()}
+          </div>
 
-      <div className="nx-toast-body">
-        <div className="nx-toast-head">
-          <span className="nx-toast-title">{item.title}</span>
-          {item.category === "group_message" && catLabel && (
-            <span className="nx-toast-cat">{catLabel}</span>
-          )}
-          {timeLabel && item.source === "service" && (
-            <span className="nx-toast-time">{timeLabel}</span>
-          )}
+          <div className="nx-toast-body">
+            <div className="nx-toast-head">
+              <span className="nx-toast-title">{item.title}</span>
+              {item.category === "group_message" && catLabel && (
+                <span className="nx-toast-cat">{catLabel}</span>
+              )}
+              {timeLabel && item.source === "service" && (
+                <span className="nx-toast-time">{timeLabel}</span>
+              )}
+            </div>
+            <span className="nx-toast-preview">{previewText}</span>
+          </div>
+        </button>
+      ) : (
+        <div className="nx-toast-main is-static">
+          <div className="nx-toast-avatar" aria-hidden="true">
+            {renderAvatar()}
+          </div>
+
+          <div className="nx-toast-body">
+            <div className="nx-toast-head">
+              <span className="nx-toast-title">{item.title}</span>
+              {item.category === "group_message" && catLabel && (
+                <span className="nx-toast-cat">{catLabel}</span>
+              )}
+              {timeLabel && item.source === "service" && (
+                <span className="nx-toast-time">{timeLabel}</span>
+              )}
+            </div>
+            <span className="nx-toast-preview">{previewText}</span>
+          </div>
         </div>
-        <span className="nx-toast-preview">{previewText}</span>
-      </div>
+      )}
 
       <button
         type="button"
@@ -259,7 +276,7 @@ export function NotificationToast({
         body: detail.body,
         kind: detail.kind || "info",
       };
-      setHintToasts((prev) => [...prev.slice(-2), hintItem]);
+      setHintToasts((prev) => [...prev.slice(-(MAX_RESERVED_HINTS - 1)), hintItem]);
     };
     window.addEventListener("nexus-toast-hint", onHint);
     return () => {
@@ -268,7 +285,6 @@ export function NotificationToast({
     };
   }, []);
 
-  const MAX_RESERVED_HINTS = 2;
   const hintSlice = hintToasts.slice(-MAX_RESERVED_HINTS);
   const maxService = Math.max(0, MAX_VISIBLE_TOASTS - hintSlice.length);
   const items: DisplayToast[] = [
@@ -291,7 +307,7 @@ export function NotificationToast({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.shiftKey && e.key === "Escape") {
+      if (e.shiftKey && e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         clearAllToasts();
         setHintToasts([]);
       }

@@ -5,6 +5,9 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
@@ -12,8 +15,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_REFRESH, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_REFRESH,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
     WINHTTP_QUERY_STATUS_CODE,
 };
@@ -21,11 +24,20 @@ use windows::Win32::Networking::WinHttp::{
 pub const MANIFEST_URL: &str =
     "https://github.com/Spandan-0230/nexus-client/releases/latest/download/latest.json";
 
+const EXPECTED_REPO_DOWNLOAD_PREFIX: &str = "/Spandan-0230/nexus-client/releases/download/";
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateGuard;
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
 const MAX_REDIRECTS: usize = 5;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_BYTES: u64 = 100 * 1024 * 1024;
@@ -91,9 +103,10 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .ok_or_else(|| "Update URL must use HTTPS.".to_string())?;
+    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err("Update URL must use HTTPS.".to_string());
+    }
+    let rest = &trimmed[8..];
     if rest.contains('@') || rest.chars().any(|c| c.is_whitespace()) {
         return Err("Invalid characters in update URL.".to_string());
     }
@@ -114,6 +127,15 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     if !ALLOWED_HOSTS.contains(&host.as_str()) {
         eprintln!("[NexusUpdater] Blocked untrusted update host: {host}");
         return Err("Update source could not be verified.".to_string());
+    }
+    if host == "github.com" {
+        let lower_path = path_and_query.to_ascii_lowercase();
+        let ok_manifest = lower_path.starts_with("/spandan-0230/nexus-client/releases/latest/download/latest.json");
+        let ok_download = path_and_query.starts_with(EXPECTED_REPO_DOWNLOAD_PREFIX);
+        if !ok_manifest && !ok_download {
+            eprintln!("[NexusUpdater] Blocked unexpected GitHub path: {path_and_query}");
+            return Err("Update source could not be verified.".to_string());
+        }
     }
     Ok((host, port, path_and_query.to_string()))
 }
@@ -273,6 +295,9 @@ fn open_get_stream(
         return Err("Could not connect to the update server. Please try again.".to_string());
     }
     let session = WinHttpHandle(session_ptr);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+    }
 
     let mut current_url = initial_url.to_string();
     for _ in 0..=MAX_REDIRECTS {
@@ -307,9 +332,14 @@ fn open_get_stream(
 
         // Disable automatic redirects so every hop is re-validated against ALLOWED_HOSTS + HTTPS.
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
-        let _ = unsafe {
-            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy))
-        };
+        unsafe {
+            WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)).map_err(
+                |e| {
+                    eprintln!("[NexusUpdater] Failed to disable WinHTTP redirects: {e}");
+                    "Could not establish a verified update connection.".to_string()
+                },
+            )?;
+        }
 
         let headers = to_wide_null("Cache-Control: no-cache\r\n");
         let headers_slice = &headers[..headers.len() - 1];
@@ -328,11 +358,11 @@ fn open_get_stream(
         let status = query_status_code(request.0)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let next_loc = query_location_header(request.0)?;
-            if next_loc.starts_with("https://") {
+            if next_loc.len() >= 8 && next_loc[..8].eq_ignore_ascii_case("https://") {
                 current_url = next_loc;
                 continue;
             }
-            if next_loc.starts_with('/') {
+            if next_loc.starts_with('/') && !next_loc.starts_with("//") {
                 current_url = format!("https://{host}{next_loc}");
                 continue;
             }
@@ -411,7 +441,7 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, Stri
 fn updates_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .ok_or_else(|| "Could not locate local app data folder for updates.".to_string())?;
     let dir = base.join("Nexus").join("updates");
     fs::create_dir_all(&dir).map_err(|e| {
         eprintln!("[NexusUpdater] Failed to create updates dir: {e}");
@@ -420,27 +450,69 @@ fn updates_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub fn take_last_update_failure() -> bool {
+    let Ok(dir) = updates_dir() else {
+        return false;
+    };
+    let flag = dir.join("update-failed.flag");
+    if flag.exists() {
+        let _ = fs::remove_file(&flag);
+        return true;
+    }
+    false
+}
+
 fn escape_cmd_path(path: &str) -> Result<String, String> {
-    if path.contains('"') || path.contains('\r') || path.contains('\n') {
+    if path.contains('"')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains('%')
+        || path.contains('&')
+        || path.contains('|')
+        || path.contains('^')
+    {
         return Err(
             "Nexus cannot update automatically from this folder. Please download the latest version manually."
                 .to_string(),
         );
     }
-    Ok(path.replace('%', "%%"))
+    Ok(path.to_string())
 }
 
 pub fn download_and_install(
     app: &AppHandle,
-    url: &str,
-    expected_sha256: &str,
-    expected_size: u64,
+    _caller_url: &str,
+    _caller_sha256: &str,
+    _caller_size: u64,
 ) -> Result<(), String> {
-    let clean_hash = expected_sha256.trim().to_ascii_lowercase();
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An update is already downloading.".to_string());
+    }
+    let _guard = UpdateGuard;
+
+    // Never trust caller-supplied URL/SHA-256 — re-fetch the pinned latest.json manifest natively.
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let manifest = check_for_update(current_ver)?;
+    if !manifest.update_available {
+        return Err("You are already on the latest version.".to_string());
+    }
+    let url = manifest
+        .download_url
+        .ok_or_else(|| "Update download link is unavailable.".to_string())?;
+    let clean_hash = manifest
+        .sha256
+        .ok_or_else(|| "Update verification hash is unavailable.".to_string())?
+        .trim()
+        .to_ascii_lowercase();
+    let expected_size = manifest.size;
+
     if !is_valid_sha256_hex(&clean_hash) {
         return Err("Update information could not be verified.".to_string());
     }
-    parse_https_url(url)?;
+    parse_https_url(&url)?;
 
     let current_exe = std::env::current_exe().map_err(|e| {
         eprintln!("[NexusUpdater] Could not locate running executable: {e}");
@@ -461,7 +533,11 @@ pub fn download_and_install(
     let _ = fs::remove_file(&probe_path);
 
     let dir = updates_dir()?;
-    let staged_exe = dir.join("nexus-client-update.exe");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staged_exe = dir.join(format!("nexus-client-update-{nonce}.exe"));
     let _ = fs::remove_file(&staged_exe);
 
     let _ = app.emit(
@@ -474,7 +550,7 @@ pub fn download_and_install(
         },
     );
 
-    let (_session, _connect, request, header_len) = open_get_stream(url)?;
+    let (_session, _connect, request, header_len) = open_get_stream(&url)?;
     let total_bytes = if header_len > 0 { header_len } else { expected_size };
     if total_bytes > MAX_UPDATE_BYTES {
         return Err("Update package exceeds allowed size limit.".to_string());
@@ -597,20 +673,23 @@ pub fn download_and_install(
     let pid = std::process::id();
     let src_escaped = escape_cmd_path(&staged_exe.to_string_lossy())?;
     let dst_escaped = escape_cmd_path(&current_exe.to_string_lossy())?;
-    let script_path = dir.join("apply-update.cmd");
+    let fail_flag_escaped = escape_cmd_path(&dir.join("update-failed.flag").to_string_lossy())?;
+    let script_path = dir.join(format!("apply-update-{nonce}.cmd"));
+    let script_arg = escape_cmd_path(&script_path.to_string_lossy())?;
 
     let script = format!(
         "@echo off\r\n\
          setlocal\r\n\
          set \"SRC={src}\"\r\n\
          set \"DST={dst}\"\r\n\
+         set \"FAIL={fail}\"\r\n\
          set /a TRIES=0\r\n\
          :waitpid\r\n\
-         tasklist /FI \"PID eq {pid}\" /FO TABLE /NH 2>NUL | find \"{pid}\" >NUL\r\n\
+         tasklist /FI \"PID eq {pid}\" /FO CSV /NH 2>NUL | findstr /R /C:\"^\\\"[^\\\"]*\\\",\\\"{pid}\\\"\" >NUL\r\n\
          if \"%ERRORLEVEL%\"==\"0\" (\r\n\
            set /a TRIES+=1\r\n\
-           if %TRIES% GEQ 40 goto copyfile\r\n\
-           ping 127.0.0.1 -n 1 -w 250 >NUL\r\n\
+           if %TRIES% GEQ 20 goto copyfile\r\n\
+           ping 127.0.0.1 -n 2 >NUL\r\n\
            goto waitpid\r\n\
          )\r\n\
          :copyfile\r\n\
@@ -620,7 +699,7 @@ pub fn download_and_install(
          if errorlevel 1 (\r\n\
            set /a CTRIES+=1\r\n\
            if %CTRIES% GEQ 12 goto copyfailed\r\n\
-           ping 127.0.0.1 -n 1 -w 400 >NUL\r\n\
+           ping 127.0.0.1 -n 2 >NUL\r\n\
            goto copyloop\r\n\
          )\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
@@ -629,28 +708,35 @@ pub fn download_and_install(
          del /Q \"%~f0\" >NUL 2>NUL\r\n\
          exit /b 0\r\n\
          :copyfailed\r\n\
+         echo failed>\"%FAIL%\"\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
          start \"\" \"%DST%\"\r\n\
          del /Q \"%~f0\" >NUL 2>NUL\r\n",
         src = src_escaped,
         dst = dst_escaped,
+        fail = fail_flag_escaped,
         pid = pid,
     );
 
     fs::write(&script_path, script).map_err(|e| {
+        let _ = fs::remove_file(&staged_exe);
         eprintln!("[NexusUpdater] Failed creating update launcher: {e}");
         "Could not start the updater. Please try again.".to_string()
     })?;
 
     Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+        .args(["/C", &script_arg])
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map_err(|e| {
+            let _ = fs::remove_file(&staged_exe);
+            let _ = fs::remove_file(&script_path);
             eprintln!("[NexusUpdater] Failed starting updater helper: {e}");
             "Could not start the updater. Please try again.".to_string()
         })?;
 
+    let _ = app.emit("nexus-app-closing", ());
+    std::thread::sleep(std::time::Duration::from_millis(350));
     app.exit(0);
     Ok(())
 }

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   CheckCircle2,
@@ -40,11 +41,20 @@ export function UpdateModal({
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyInstall, setBusyInstall] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const canAutoInstall = isTauriDesktopUpdater() || isAndroidUpdater();
 
   useEffect(() => {
     const unsub = subscribeUpdateProgress((p) => {
+      if (!mountedRef.current) return;
       setProgress(p);
       if (p.stage === "error") {
         setBusyInstall(false);
@@ -56,25 +66,34 @@ export function UpdateModal({
     return () => unsub();
   }, []);
 
-  const runCheck = async () => {
+  const runCheck = async (isActive?: () => boolean) => {
     setChecking(true);
     setError(null);
     setProgress(null);
     try {
       const res = await checkForAppUpdate();
+      if (isActive && !isActive()) return;
+      if (!mountedRef.current) return;
       setInfo(res);
       onUpdateFound(res);
     } catch (err) {
+      if (isActive && !isActive()) return;
+      if (!mountedRef.current) return;
       setError(toUserErrorMessage(err, "Could not check for updates."));
     } finally {
-      setChecking(false);
+      if ((!isActive || isActive()) && mountedRef.current) {
+        setChecking(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (!initialInfo) {
-      void runCheck();
-    }
+    if (initialInfo) return;
+    let cancelled = false;
+    void runCheck(() => !cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -84,8 +103,8 @@ export function UpdateModal({
         if (!busyInstall) onClose();
       }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
   }, [busyInstall, onClose]);
 
   const handleInstall = async () => {
@@ -122,7 +141,7 @@ export function UpdateModal({
     }
   })();
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
@@ -163,39 +182,44 @@ export function UpdateModal({
             <Loader2 size={18} className="is-spinning" />
             <span>Checking for the latest Nexus release...</span>
           </div>
-        ) : error ? (
-          <div className="feedback-banner feedback-banner--error" role="alert">
-            <AlertCircle size={14} strokeWidth={2} style={{ verticalAlign: "middle", marginRight: 6 }} />
-            {error}
-          </div>
-        ) : info?.updateAvailable ? (
-          <div className="dash-update-box">
-            <div className="dash-update-row">
-              <strong>Nexus v{info.latestVersion} is ready</strong>
-              {info.size > 0 && <span className="dash-update-meta">{formatUpdateBytes(info.size)}</span>}
-            </div>
-            {info.notes && <p className="dash-update-notes">{info.notes}</p>}
-            <div className="dash-update-verified">
-              <ShieldCheck size={12.5} strokeWidth={2.1} />
-              <span>Verified encrypted download</span>
-            </div>
-            {statusLabel && (
-              <div className="dash-update-progress-wrap">
-                <div className="dash-update-progress-bar">
-                  <div
-                    className="dash-update-progress-fill"
-                    style={{ width: `${Math.max(4, progress?.percent ?? 0)}%` }}
-                  />
-                </div>
-                <span className="dash-update-meta">{statusLabel}</span>
+        ) : (
+          <>
+            {error && (
+              <div className="feedback-banner feedback-banner--error" role="alert">
+                <AlertCircle size={14} strokeWidth={2} style={{ verticalAlign: "middle", marginRight: 6 }} />
+                {error}
               </div>
             )}
-          </div>
-        ) : (
-          <div className="dash-update-state is-ok">
-            <CheckCircle2 size={18} strokeWidth={2.1} />
-            <span>You&apos;re up to date on Nexus v{info?.currentVersion || currentVersion}.</span>
-          </div>
+            {info?.updateAvailable ? (
+              <div className="dash-update-box">
+                <div className="dash-update-row">
+                  <strong>Nexus v{info.latestVersion} is ready</strong>
+                  {info.size > 0 && <span className="dash-update-meta">{formatUpdateBytes(info.size)}</span>}
+                </div>
+                {info.notes && <p className="dash-update-notes">{info.notes}</p>}
+                <div className="dash-update-verified">
+                  <ShieldCheck size={12.5} strokeWidth={2.1} />
+                  <span>Verified encrypted download</span>
+                </div>
+                {statusLabel && (
+                  <div className="dash-update-progress-wrap">
+                    <div className="dash-update-progress-bar">
+                      <div
+                        className="dash-update-progress-fill"
+                        style={{ width: `${Math.max(4, progress?.percent ?? 0)}%` }}
+                      />
+                    </div>
+                    <span className="dash-update-meta">{statusLabel}</span>
+                  </div>
+                )}
+              </div>
+            ) : !error ? (
+              <div className="dash-update-state is-ok">
+                <CheckCircle2 size={18} strokeWidth={2.1} />
+                <span>You&apos;re up to date on Nexus v{info?.currentVersion || currentVersion}.</span>
+              </div>
+            ) : null}
+          </>
         )}
 
         <div className="modal-actions">
@@ -246,6 +270,7 @@ export function UpdateModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

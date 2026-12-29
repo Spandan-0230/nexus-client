@@ -87,10 +87,10 @@ function sanitizeIdentityPubKey(raw: unknown): IdentityPublicKeyJwk | null {
 }
 
 function safeEqualText(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  if (!a || !b) return false;
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 function logServerError(context: string, err: unknown): void {
@@ -256,16 +256,23 @@ function createMailer() {
   };
 }
 
+async function sendNexusMail(mail: Omit<nodemailer.SendMailOptions, "from">): Promise<void> {
+  const { from, transporter } = createMailer();
+  try {
+    await transporter.sendMail({ from, ...mail });
+  } finally {
+    transporter.close();
+  }
+}
+
 function buildCustomActionLink(firebaseLink: string): string {
   const parsed = new URL(firebaseLink);
   const mode = parsed.searchParams.get("mode") || "resetPassword";
   const oobCode = parsed.searchParams.get("oobCode") || "";
-  const apiKey = parsed.searchParams.get("apiKey") || "";
 
   const target = new URL(ACTION_URL);
   target.searchParams.set("mode", mode);
   if (oobCode) target.searchParams.set("oobCode", oobCode);
-  if (apiKey) target.searchParams.set("apiKey", apiKey);
   return target.toString();
 }
 
@@ -518,8 +525,13 @@ async function purgeAccountPermanently(
   const db = admin.firestore();
   const userRef = db.collection("users").doc(uid);
   const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(uid);
+  const publicProfileRef = db.collection(PUBLIC_PROFILES_COLLECTION).doc(uid);
 
-  const [userSnap, pendingSnap] = await Promise.all([userRef.get(), pendingRef.get()]);
+  const [userSnap, pendingSnap, pubSnap] = await Promise.all([
+    userRef.get(),
+    pendingRef.get(),
+    publicProfileRef.get(),
+  ]);
   const usernameLower = String(
     userSnap.data()?.usernameLower ||
       pendingSnap.data()?.usernameLower ||
@@ -547,12 +559,37 @@ async function purgeAccountPermanently(
     throw err;
   }
 
+  // Keep a PII-free tombstone with identityPubKey so surviving peers can still decrypt 1:1 DM history.
+  const preservedPubKey = sanitizeIdentityPubKey(pubSnap.data()?.identityPubKey);
+  const publicProfileTask = preservedPubKey
+    ? publicProfileRef.set({
+        uid,
+        deleted: true,
+        username: "Deleted user",
+        usernameLower: "deleted_user",
+        identityPubKey: preservedPubKey,
+        allowNonFriendMessages: false,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      })
+    : publicProfileRef.delete();
+
   const cleanupTasks: Promise<unknown>[] = [
-    db.collection(PUBLIC_PROFILES_COLLECTION).doc(uid).delete(),
+    publicProfileTask,
     db.collection(PRESENCE_COLLECTION).doc(uid).delete(),
   ];
 
   // Clean dangling state in conversations (typing/unread/pending requests) while keeping peer history intact
+  const ignoreNotFound = async (op: Promise<unknown>): Promise<void> => {
+    try {
+      await op;
+    } catch (err) {
+      const code = extractFirebaseErrorCode(err);
+      const rawCode = (err as { code?: unknown } | null)?.code;
+      if (code === "not-found" || code === "5" || rawCode === 5) return;
+      throw err;
+    }
+  };
+
   const scrubConversations = db
     .collection(CONVERSATIONS_COLLECTION)
     .where("participants", "array-contains", uid)
@@ -577,7 +614,7 @@ async function purgeAccountPermanently(
             patch.blockedBy = null;
             patch.status = "declined";
           }
-          return convDoc.ref.update(patch);
+          return ignoreNotFound(convDoc.ref.update(patch));
         })
       );
     });
@@ -612,7 +649,7 @@ async function purgeAccountPermanently(
           if (data.creatorUid === uid) {
             patch.creatorUid = remaining[0];
           }
-          return grpDoc.ref.update(patch);
+          return ignoreNotFound(grpDoc.ref.update(patch));
         })
       );
     });
@@ -651,7 +688,10 @@ async function purgeAccountPermanently(
   await pendingRef.delete();
 }
 
-async function getActivePendingDeletion(uid: string): Promise<
+async function getActivePendingDeletion(
+  uid: string,
+  triggerPurge = true
+): Promise<
   | { state: "none" }
   | { state: "purged" }
   | {
@@ -679,7 +719,27 @@ async function getActivePendingDeletion(uid: string): Promise<
   const usernameLower = String(raw.usernameLower ?? "").toLowerCase();
 
   if (!purgeAt || Date.now() >= purgeAt) {
-    await purgeAccountPermanently(uid, usernameLower, email);
+    if (!triggerPurge) {
+      return { state: "purged" };
+    }
+    const leaseMs = 5 * 60_000;
+    const claimed = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(pendingRef);
+      if (!fresh.exists) return false;
+      const d = fresh.data() ?? {};
+      const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
+      if (leaseUntil > Date.now()) return false;
+      tx.update(pendingRef, { purgeLeaseUntil: Date.now() + leaseMs });
+      return true;
+    });
+    if (claimed) {
+      try {
+        await purgeAccountPermanently(uid, usernameLower, email);
+      } catch (err) {
+        await pendingRef.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
+        throw err;
+      }
+    }
     return { state: "purged" };
   }
 
@@ -761,9 +821,7 @@ async function issueScopedOtp(opts: {
           : `Your Nexus verification code for @${opts.username} (${opts.email}) is: ${otp}\n\nThis code expires in 10 minutes and can only be used once. Never share this code with anyone.`;
 
   try {
-    const { from, transporter } = createMailer();
-    await transporter.sendMail({
-      from,
+    await sendNexusMail({
       to: opts.email,
       subject,
       text: textBody,
@@ -997,6 +1055,19 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
     });
     return;
   }
+  if (
+    await checkDistributedRateLimit(
+      "otp-send-email",
+      hashEmailKey("register", email),
+      OTP_SEND_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({
+      error: "Too many verification requests for this email. Please wait 15 minutes and try again.",
+    });
+    return;
+  }
 
   const usernameLower = username.toLowerCase();
   const db = admin.firestore();
@@ -1086,6 +1157,19 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
 
   if (!isValidEmail(email)) {
     res.status(400).json({ error: "Enter a valid email address." });
+    return;
+  }
+  if (
+    await checkDistributedRateLimit(
+      "otp-verify-email",
+      hashEmailKey("register", email),
+      OTP_VERIFY_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({
+      error: "Too many verification attempts for this email. Please wait 15 minutes and try again.",
+    });
     return;
   }
   if (!USERNAME_REGEX.test(username)) {
@@ -1305,7 +1389,7 @@ app.get("/api/users/lookup", async (req, res) => {
 
     const [pubSnap, pendingState] = await Promise.all([
       db.collection(PUBLIC_PROFILES_COLLECTION).doc(targetUid).get(),
-      getActivePendingDeletion(targetUid),
+      getActivePendingDeletion(targetUid, false),
     ]);
 
     if (pendingState.state !== "none") {
@@ -1315,6 +1399,10 @@ app.get("/api/users/lookup", async (req, res) => {
 
     if (pubSnap.exists) {
       const pubData = pubSnap.data() ?? {};
+      if (pubData.deleted === true) {
+        res.status(404).json({ error: "User not found." });
+        return;
+      }
       const rawAvatar = pubData.avatarDataUrl;
       const avatarDataUrl =
         typeof rawAvatar === "string" &&
@@ -1367,6 +1455,7 @@ app.get("/api/users/lookup", async (req, res) => {
         username,
         usernameLower,
         identityPubKey: null,
+        avatarDataUrl: null,
       },
     });
   } catch (err) {
@@ -1454,47 +1543,45 @@ app.post("/api/push/ack-delivered", async (req, res) => {
 
     const db = admin.firestore();
     const convRef = db.collection(CONVERSATIONS_COLLECTION).doc(conversationId);
-    const [convSnap, pendingDelSnap] = await Promise.all([
-      convRef.get(),
-      db.collection(PENDING_DELETIONS_COLLECTION).doc(recipientUid).get(),
-    ]);
-    if (pendingDelSnap.exists) {
-      res.json({ ok: true, skipped: "pending_deletion" });
-      return;
-    }
-    if (!convSnap.exists) {
-      res.status(404).json({ error: "Conversation not found." });
-      return;
-    }
-    const convData = convSnap.data() ?? {};
-    const participants = Array.isArray(convData.participants)
-      ? convData.participants.map(String)
-      : [];
-    if (!participants.includes(recipientUid)) {
-      res.status(403).json({ error: "Forbidden." });
-      return;
-    }
-    if (convData.status !== "pending" && convData.status !== "accepted") {
-      res.json({ ok: true, skipped: convData.status });
-      return;
-    }
-    const deliveredMap =
-      convData.lastDeliveredAt && typeof convData.lastDeliveredAt === "object"
-        ? (convData.lastDeliveredAt as Record<string, unknown>)
-        : {};
-    const prevDelivered =
-      typeof deliveredMap[recipientUid] === "number" && Number.isFinite(deliveredMap[recipientUid])
-        ? Math.floor(deliveredMap[recipientUid] as number)
-        : 0;
-    if (sentAtMs <= prevDelivered) {
-      res.json({ ok: true, skipped: "already_delivered" });
-      return;
-    }
-    await convRef.update({
-      [`lastDeliveredAt.${recipientUid}`]: sentAtMs,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    const txOutcome = await db.runTransaction(async (tx) => {
+      const [convSnap, pendingDelSnap] = await Promise.all([
+        tx.get(convRef),
+        tx.get(db.collection(PENDING_DELETIONS_COLLECTION).doc(recipientUid)),
+      ]);
+      if (pendingDelSnap.exists) {
+        return { status: 200, body: { ok: true, skipped: "pending_deletion" } };
+      }
+      if (!convSnap.exists) {
+        return { status: 404, body: { error: "Conversation not found." } };
+      }
+      const convData = convSnap.data() ?? {};
+      const participants = Array.isArray(convData.participants)
+        ? convData.participants.map(String)
+        : [];
+      if (!participants.includes(recipientUid)) {
+        return { status: 403, body: { error: "Forbidden." } };
+      }
+      if (convData.status !== "pending" && convData.status !== "accepted") {
+        return { status: 200, body: { ok: true, skipped: convData.status } };
+      }
+      const deliveredMap =
+        convData.lastDeliveredAt && typeof convData.lastDeliveredAt === "object"
+          ? (convData.lastDeliveredAt as Record<string, unknown>)
+          : {};
+      const prevDelivered =
+        typeof deliveredMap[recipientUid] === "number" && Number.isFinite(deliveredMap[recipientUid])
+          ? Math.floor(deliveredMap[recipientUid] as number)
+          : 0;
+      if (sentAtMs <= prevDelivered) {
+        return { status: 200, body: { ok: true, skipped: "already_delivered" } };
+      }
+      tx.update(convRef, {
+        [`lastDeliveredAt.${recipientUid}`]: sentAtMs,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      return { status: 200, body: { ok: true, deliveredAt: sentAtMs } };
     });
-    res.json({ ok: true, deliveredAt: sentAtMs });
+    res.status(txOutcome.status).json(txOutcome.body);
   } catch (err) {
     logServerError("push/ack-delivered", err);
     res.status(500).json({ error: "Could not record delivery ack." });
@@ -1527,11 +1614,9 @@ app.post("/api/push/notify", async (req, res) => {
     typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
   const rawSentAtMs = Number(req.body?.sentAtMs);
   const nowMs = Date.now();
-  const sentAtMs =
-    Number.isFinite(rawSentAtMs) &&
-    rawSentAtMs > 1_600_000_000_000 &&
-    rawSentAtMs <= nowMs + 5 * 60_000
-      ? Math.floor(rawSentAtMs)
+  let sentAtMs =
+    Number.isFinite(rawSentAtMs) && rawSentAtMs > 1_600_000_000_000
+      ? Math.min(Math.floor(rawSentAtMs), nowMs)
       : nowMs;
 
   if (!UID_REGEX.test(recipientUid) || recipientUid === decoded.uid) {
@@ -1629,11 +1714,19 @@ app.post("/api/push/notify", async (req, res) => {
         res.status(403).json({ error: "Forbidden." });
         return;
       }
+      const msgCreatedAt = msgSnap.data()?.createdAt;
+      if (msgCreatedAt && typeof msgCreatedAt.toMillis === "function") {
+        const serverMs = Math.floor(msgCreatedAt.toMillis());
+        if (serverMs > 1_600_000_000_000) {
+          sentAtMs = Math.min(serverMs, nowMs);
+        }
+      }
     }
 
-    const [senderPubSnap, recipientPubSnap, pendingDelSnap, prefsSnap, devicesSnap] =
+    const [senderPubSnap, senderPendingSnap, recipientPubSnap, pendingDelSnap, prefsSnap, devicesSnap] =
       await Promise.all([
         db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get(),
+        db.collection(PENDING_DELETIONS_COLLECTION).doc(decoded.uid).get(),
         category === "message" && convData.status === "pending"
           ? db.collection(PUBLIC_PROFILES_COLLECTION).doc(recipientUid).get()
           : Promise.resolve(null),
@@ -1642,6 +1735,10 @@ app.post("/api/push/notify", async (req, res) => {
         db.collection("users").doc(recipientUid).collection("devices").get(),
       ]);
 
+    if (senderPendingSnap.exists) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     if (pendingDelSnap.exists) {
       res.json({ ok: true, sent: 0, skipped: "pending_deletion" });
       return;
@@ -1672,9 +1769,11 @@ app.post("/api/push/notify", async (req, res) => {
 
     const tokens: string[] = [];
     const tokenDocRefs: admin.firestore.DocumentReference[] = [];
+    const seenTokens = new Set<string>();
     for (const d of devicesSnap.docs) {
       const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
-      if (token.length >= 20 && token.length <= 4096) {
+      if (token.length >= 20 && token.length <= 4096 && !seenTokens.has(token)) {
+        seenTokens.add(token);
         tokens.push(token);
         tokenDocRefs.push(d.ref);
       }
@@ -1736,8 +1835,7 @@ app.post("/api/push/notify", async (req, res) => {
         prevEnv.v === 1 &&
         prevEnv.alg === "AES-GCM-256" &&
         typeof prevEnv.iv === "string" &&
-        prevEnv.iv.length >= 12 &&
-        prevEnv.iv.length <= 32 &&
+        prevEnv.iv.length === 16 &&
         typeof prevEnv.ct === "string" &&
         prevEnv.ct.length >= 16 &&
         prevEnv.ct.length <= 2048
@@ -1747,33 +1845,40 @@ app.post("/api/push/notify", async (req, res) => {
       }
     }
 
-    const response = await admin.messaging().sendEachForMulticast({
-      tokens,
-      data: dataPayload,
-      android: {
-        priority: "high",
-        ttl: 7 * 24 * 60 * 60 * 1000,
-      },
-    });
-
-    // Prune stale/unregistered FCM tokens automatically
+    let successCount = 0;
+    let failureCount = 0;
     const pruneOps: Array<Promise<unknown>> = [];
-    response.responses.forEach((resp, idx) => {
-      if (!resp.success) {
-        const code = resp.error?.code || "";
-        if (
-          code === "messaging/registration-token-not-registered" ||
-          code === "messaging/invalid-registration-token"
-        ) {
-          pruneOps.push(tokenDocRefs[idx].delete().catch(() => undefined));
+
+    for (let i = 0; i < tokens.length; i += 500) {
+      const batchTokens = tokens.slice(i, i + 500);
+      const batchRefs = tokenDocRefs.slice(i, i + 500);
+      const response = await admin.messaging().sendEachForMulticast({
+        tokens: batchTokens,
+        data: dataPayload,
+        android: {
+          priority: "high",
+          ttl: 7 * 24 * 60 * 60 * 1000,
+        },
+      });
+      successCount += response.successCount;
+      failureCount += response.failureCount;
+      response.responses.forEach((resp, idx) => {
+        if (!resp.success) {
+          const code = resp.error?.code || "";
+          if (
+            code === "messaging/registration-token-not-registered" ||
+            code === "messaging/invalid-registration-token"
+          ) {
+            pruneOps.push(batchRefs[idx].delete().catch(() => undefined));
+          }
         }
-      }
-    });
+      });
+    }
     if (pruneOps.length > 0) {
       await Promise.allSettled(pruneOps);
     }
 
-    res.json({ ok: true, sent: response.successCount, failed: response.failureCount });
+    res.json({ ok: true, sent: successCount, failed: failureCount });
   } catch (err) {
     logServerError("push/notify", err);
     res.status(500).json({ error: "Could not dispatch push notification." });
@@ -1805,11 +1910,9 @@ app.post("/api/push/notify-group", async (req, res) => {
     typeof req.body?.messageId === "string" ? req.body.messageId.trim().slice(0, 128) : "";
   const rawSentAtMs = Number(req.body?.sentAtMs);
   const nowMs = Date.now();
-  const sentAtMs =
-    Number.isFinite(rawSentAtMs) &&
-    rawSentAtMs > 1_600_000_000_000 &&
-    rawSentAtMs <= nowMs + 5 * 60_000
-      ? Math.floor(rawSentAtMs)
+  let sentAtMs =
+    Number.isFinite(rawSentAtMs) && rawSentAtMs > 1_600_000_000_000
+      ? Math.min(Math.floor(rawSentAtMs), nowMs)
       : nowMs;
 
   if (!isSafeFirestoreDocId(groupId, 4, 64)) {
@@ -1847,6 +1950,13 @@ app.post("/api/push/notify-group", async (req, res) => {
       res.status(403).json({ error: "Forbidden." });
       return;
     }
+    const grpMsgCreatedAt = msgSnap.data()?.createdAt;
+    if (grpMsgCreatedAt && typeof grpMsgCreatedAt.toMillis === "function") {
+      const serverMs = Math.floor(grpMsgCreatedAt.toMillis());
+      if (serverMs > 1_600_000_000_000) {
+        sentAtMs = Math.min(serverMs, nowMs);
+      }
+    }
 
     const recipients = memberUids.filter((u) => u !== decoded.uid);
     if (recipients.length === 0) {
@@ -1854,15 +1964,27 @@ app.post("/api/push/notify-group", async (req, res) => {
       return;
     }
 
-    const senderPubSnap = await db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get();
+    const [senderPubSnap, senderPendingSnap] = await Promise.all([
+      db.collection(PUBLIC_PROFILES_COLLECTION).doc(decoded.uid).get(),
+      db.collection(PENDING_DELETIONS_COLLECTION).doc(decoded.uid).get(),
+    ]);
+    if (senderPendingSnap.exists) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const senderName =
       String(senderPubSnap.data()?.username || "nexus_user")
         .replace(/[^a-zA-Z0-9_]/g, "")
         .slice(0, 20) || "nexus_user";
-    const groupName = String(groupData.name || "Group").trim().slice(0, 48) || "Group";
+    const groupName =
+      String(groupData.name || "Group")
+        .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
+        .trim()
+        .slice(0, 48) || "Group";
 
     const tokens: string[] = [];
     const tokenDocRefs: admin.firestore.DocumentReference[] = [];
+    const seenTokens = new Set<string>();
     const now = Date.now();
 
     await Promise.all(
@@ -1881,7 +2003,8 @@ app.post("/api/push/notify-group", async (req, res) => {
         if (isMutedNow || devicesSnap.empty) return;
         for (const d of devicesSnap.docs) {
           const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
-          if (token.length >= 20 && token.length <= 4096) {
+          if (token.length >= 20 && token.length <= 4096 && !seenTokens.has(token)) {
+            seenTokens.add(token);
             tokens.push(token);
             tokenDocRefs.push(d.ref);
           }
@@ -2172,9 +2295,7 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
 
     const recoveryLink = buildRecoveryActionLink(decoded.uid, recoveryToken);
     try {
-      const { from, transporter } = createMailer();
-      await transporter.sendMail({
-        from,
+      await sendNexusMail({
         to: email,
         subject: "Your Nexus account is scheduled for deletion (7 days to recover)",
         text: `Your Nexus account @${username} (${email}) is scheduled for deletion.\n\nYou have 7 days (until ${formatUtcDate(purgeAt)}) to recover your account before permanent deletion.\n\nIf you did NOT request this deletion or want to cancel immediately, open this link in your browser:\n\n${recoveryLink}\n\nYou can also log in inside the Nexus app within 7 days to recover it using your password and a 6-digit email OTP.`,
@@ -2355,9 +2476,7 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
         : email.split("@")[0];
 
     try {
-      const { from, transporter } = createMailer();
-      await transporter.sendMail({
-        from,
+      await sendNexusMail({
         to: email,
         subject: "Your Nexus account has been recovered",
         text: `Your Nexus account @${username} (${email}) has been recovered inside the Nexus app. The 7-day deletion timer has been removed.\n\nIf you did not request the original deletion, reset your password right away.`,
@@ -2439,10 +2558,8 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
     });
 
     try {
-      const { from, transporter } = createMailer();
       if (email) {
-        await transporter.sendMail({
-          from,
+        await sendNexusMail({
           to: email,
           subject: "Your Nexus account has been recovered",
           text: `Your Nexus account @${username} (${email}) has been recovered immediately via your email recovery link. The 7-day deletion timer has been removed.\n\nIf you did not request the original deletion, please reset your password right away.`,
@@ -2475,25 +2592,43 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
 
   try {
     const now = Date.now();
-    const expiredSnap = await admin
-      .firestore()
+    const db = admin.firestore();
+    const expiredSnap = await db
       .collection(PENDING_DELETIONS_COLLECTION)
       .where("purgeAt", "<=", now)
-      .limit(50)
+      .orderBy("purgeAt", "asc")
+      .limit(10)
       .get();
 
     let purged = 0;
+    let failed = 0;
+    const leaseMs = 5 * 60_000;
     for (const docSnap of expiredSnap.docs) {
-      const data = docSnap.data();
-      await purgeAccountPermanently(
-        docSnap.id,
-        String(data.usernameLower ?? ""),
-        String(data.email ?? "")
-      );
-      purged += 1;
+      const claimed = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(docSnap.ref);
+        if (!fresh.exists) return null;
+        const d = fresh.data() ?? {};
+        const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
+        if (leaseUntil > Date.now()) return null;
+        tx.update(docSnap.ref, { purgeLeaseUntil: Date.now() + leaseMs });
+        return d;
+      });
+      if (!claimed) continue;
+      try {
+        await purgeAccountPermanently(
+          docSnap.id,
+          String(claimed.usernameLower ?? ""),
+          String(claimed.email ?? "")
+        );
+        purged += 1;
+      } catch (accountErr) {
+        failed += 1;
+        logServerError("account/purge-expired/item", accountErr);
+        await docSnap.ref.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
+      }
     }
 
-    res.json({ ok: true, purged });
+    res.json({ ok: true, purged, failed });
   } catch (err) {
     logServerError("account/purge-expired", err);
     res.status(500).json({ error: "Failed to purge expired accounts." });
@@ -2535,17 +2670,19 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
 
   try {
     const db = admin.firestore();
-    const userSnap = await db.collection("users").doc(decoded.uid).get();
-    const email = normalizeEmail(userSnap.data()?.email || decoded.email || "");
-    const username = String(userSnap.data()?.username || email.split("@")[0] || "User");
+    const [authUser, userSnap] = await Promise.all([
+      admin.auth().getUser(decoded.uid),
+      db.collection("users").doc(decoded.uid).get(),
+    ]);
+    // Always send to the authoritative Firebase Auth email, never client-mutable Firestore profile fields.
+    const email = normalizeEmail(authUser.email || decoded.email || "");
+    const username = String(userSnap.data()?.username || authUser.displayName || email.split("@")[0] || "User");
     if (!isValidEmail(email)) {
       res.status(400).json({ error: "No valid email is associated with this account." });
       return;
     }
 
-    const { from, transporter } = createMailer();
-    await transporter.sendMail({
-      from,
+    await sendNexusMail({
       to: email,
       subject: `Your Nexus Recovery Key (${keyId})`,
       text: `Your Nexus Emergency Recovery Key for @${username} (${email}) — Key ID: ${keyId}\n\n${recoveryKey}\n\nUse this under "Forgot passphrase?" on Desktop or Android to unlock your encrypted chats and set a new Sync Passphrase.\n\nSecurity note: Nexus sent this once at your request and did NOT store or log it anywhere. Protect your email with 2FA, or save the key offline and delete this message.`,
@@ -2577,6 +2714,17 @@ app.post("/api/auth/password-reset", async (req, res) => {
     res.status(400).json({ error: "Enter a valid email address." });
     return;
   }
+  if (
+    await checkDistributedRateLimit(
+      "reset-email",
+      hashEmailKey("recover", email),
+      RESET_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many reset requests for this email. Please try again in 15 minutes." });
+    return;
+  }
 
   const genericMsg =
     "If an account exists for that email, a password reset link has been sent.";
@@ -2594,10 +2742,7 @@ app.post("/api/auth/password-reset", async (req, res) => {
       handleCodeInApp: false,
     });
     const customLink = buildCustomActionLink(firebaseLink);
-    const { from, transporter } = createMailer();
-
-    await transporter.sendMail({
-      from,
+    await sendNexusMail({
       to: email,
       subject: "Reset your Nexus password",
       text: `Reset your Nexus password by opening this link:\n\n${customLink}\n\nIf you didn't request this, you can safely ignore this email.`,
@@ -2635,8 +2780,9 @@ app.post("/api/auth/qr/create", async (req, res) => {
     return;
   }
 
-  const rawLabel = typeof req.body?.deviceLabel === "string" ? req.body.deviceLabel.trim() : "";
-  const deviceLabel = rawLabel.slice(0, 64) || "Nexus Desktop";
+  const rawLabel = typeof req.body?.deviceLabel === "string" ? req.body.deviceLabel : "";
+  const deviceLabel =
+    rawLabel.replace(/[\r\n\u0000-\u001f\u007f]/g, " ").trim().slice(0, 64) || "Nexus Desktop";
   const rawPlat = typeof req.body?.platform === "string" ? req.body.platform.trim() : "";
   const platform = rawPlat === "android" || rawPlat === "web" ? rawPlat : "desktop";
 
@@ -2697,7 +2843,14 @@ app.post("/api/auth/qr/approve", async (req, res) => {
 
   try {
     const db = admin.firestore();
-    const pendingState = await getActivePendingDeletion(decoded.uid);
+    const [authUser, pendingState] = await Promise.all([
+      admin.auth().getUser(decoded.uid),
+      getActivePendingDeletion(decoded.uid),
+    ]);
+    if (authUser.disabled) {
+      res.status(403).json({ error: "This account is disabled and cannot approve QR logins." });
+      return;
+    }
     if (pendingState.state !== "none") {
       res.status(403).json({ error: "Account is scheduled for deletion and cannot approve QR logins." });
       return;
@@ -2712,30 +2865,7 @@ app.post("/api/auth/qr/approve", async (req, res) => {
     const expectedHash = hashQrSecret(secret);
     const sessionRef = db.collection(QR_SESSIONS_COLLECTION).doc(sessionId);
 
-    // Pre-check before minting a custom token so expired/used/invalid QR scans
-    // never waste a Firebase Auth signing call.
-    const preSnap = await sessionRef.get();
-    if (!preSnap.exists) {
-      res.status(404).json({ error: "QR code expired or invalid." });
-      return;
-    }
-    const preData = preSnap.data() || {};
-    if (!safeEqualHex(expectedHash, typeof preData.secretHash === "string" ? preData.secretHash : "")) {
-      res.status(403).json({ error: "Invalid QR code. Please scan again." });
-      return;
-    }
-    if (Date.now() > (typeof preData.expiresAtMs === "number" ? preData.expiresAtMs : 0)) {
-      await sessionRef.delete().catch(() => undefined);
-      res.status(410).json({ error: "QR code expired. Scan the refreshed code." });
-      return;
-    }
-    if (preData.status !== "pending") {
-      res.status(409).json({ error: "QR code was already used." });
-      return;
-    }
-
-    const customToken = await admin.auth().createCustomToken(decoded.uid, { qrLogin: true });
-
+    // Do NOT persist a plaintext customToken in Firestore; mint it only inside qr/claim once consumed.
     const outcome = await db.runTransaction(async (tx) => {
       const snap = await tx.get(sessionRef);
       if (!snap.exists) return { ok: false as const, status: 404, error: "QR code expired or invalid." };
@@ -2754,7 +2884,6 @@ app.post("/api/auth/qr/approve", async (req, res) => {
       }
       tx.update(sessionRef, {
         status: "approved",
-        customToken,
         uid: decoded.uid,
         username,
         approvedAtMs: Date.now(),
@@ -2833,24 +2962,22 @@ app.post("/api/auth/qr/claim", async (req, res) => {
         tx.delete(sessionRef);
         return { status: "expired" as const };
       }
-      if (data.status === "approved" && typeof data.customToken === "string") {
-        const approvedUid = typeof data.uid === "string" ? data.uid : "";
-        if (approvedUid && UID_REGEX.test(approvedUid)) {
-          const pendingSnap = await tx.get(
-            db.collection(PENDING_DELETIONS_COLLECTION).doc(approvedUid)
-          );
-          if (pendingSnap.exists) {
-            tx.delete(sessionRef);
-            return { status: "revoked" as const };
-          }
+      if (data.status === "approved" && typeof data.uid === "string" && UID_REGEX.test(data.uid)) {
+        const approvedUid = data.uid;
+        const pendingSnap = await tx.get(
+          db.collection(PENDING_DELETIONS_COLLECTION).doc(approvedUid)
+        );
+        if (pendingSnap.exists) {
+          tx.delete(sessionRef);
+          return { status: "revoked" as const };
         }
-        // Strictly single-use: delete immediately on claim
+        // Strictly single-use: delete immediately on claim before minting the short-lived customToken.
         tx.delete(sessionRef);
         return {
           status: "approved" as const,
-          customToken: data.customToken,
           uid: approvedUid,
           username: typeof data.username === "string" ? data.username : "",
+          approvedAtMs: typeof data.approvedAtMs === "number" ? data.approvedAtMs : 0,
         };
       }
       return { status: "pending" as const };
@@ -2866,6 +2993,33 @@ app.post("/api/auth/qr/claim", async (req, res) => {
     }
     if (result.status === "expired") {
       res.status(410).json(result);
+      return;
+    }
+    if (result.status === "approved") {
+      let userRecord: admin.auth.UserRecord;
+      try {
+        userRecord = await admin.auth().getUser(result.uid);
+      } catch (lookupErr) {
+        if (extractFirebaseErrorCode(lookupErr) === "auth/user-not-found") {
+          res.status(403).json({ error: "Account session is no longer valid. Please sign in normally." });
+          return;
+        }
+        throw lookupErr;
+      }
+      const tokensValidAfterMs = userRecord.tokensValidAfterTime
+        ? new Date(userRecord.tokensValidAfterTime).getTime()
+        : 0;
+      if (userRecord.disabled || (tokensValidAfterMs > 0 && result.approvedAtMs > 0 && tokensValidAfterMs > result.approvedAtMs)) {
+        res.status(403).json({ error: "Account session is no longer valid. Please sign in normally." });
+        return;
+      }
+      const customToken = await admin.auth().createCustomToken(result.uid, { qrLogin: true });
+      res.json({
+        status: "approved",
+        customToken,
+        uid: result.uid,
+        username: result.username,
+      });
       return;
     }
     res.json(result);
@@ -3415,9 +3569,7 @@ app.post("/api/auth/email-change/confirm", async (req, res) => {
 
     if (oldEmail && oldEmail !== newEmail) {
       try {
-        const { from, transporter } = createMailer();
-        await transporter.sendMail({
-          from,
+        await sendNexusMail({
           to: oldEmail,
           subject: "Your Nexus account email was changed",
           text: `Your Nexus account email was updated from ${oldEmail} to ${newEmail}. If you did not make this change, contact support immediately and secure your account.`,
@@ -3429,6 +3581,20 @@ app.post("/api/auth/email-change/confirm", async (req, res) => {
         });
       } catch {
         // Non-fatal alert failure after atomic update.
+      }
+      try {
+        await sendNexusMail({
+          to: newEmail,
+          subject: "Your Nexus account email is updated",
+          text: `Your Nexus account email has been updated to ${newEmail}. You can now use this address to sign in and recover your account.`,
+          html: renderEmailShell(
+            "N · NEXUS SECURITY",
+            "New email confirmed",
+            `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email is now set to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>.</p>`
+          ),
+        });
+      } catch {
+        // Non-fatal confirmation failure after atomic update.
       }
     }
 

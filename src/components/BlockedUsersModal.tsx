@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { ShieldOff, X } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import type { ConversationSummary } from "../services/dmService";
 import { Avatar } from "./Avatar";
 
@@ -30,8 +31,8 @@ export function BlockedUsersModal({
         if (busyId === null) onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [busyId, onClose]);
 
   return createPortal(
@@ -65,7 +66,7 @@ export function BlockedUsersModal({
           </button>
         </div>
 
-        <div className="nx-modal-body">
+        <div className="nx-modal-body nx-modal-body--scroll">
           {error && (
             <div className="feedback-banner feedback-banner--error" role="alert" style={{ marginBottom: 10 }}>
               {error}
@@ -103,8 +104,10 @@ export function BlockedUsersModal({
                         setError(null);
                         try {
                           await onUnblock(conv);
-                        } catch {
-                          setError(`Could not unblock ${handle || name}. Please try again.`);
+                        } catch (err) {
+                          setError(
+                            toUserErrorMessage(err, `Could not unblock ${handle || name}. Please try again.`)
+                          );
                         } finally {
                           setBusyId(null);
                         }

@@ -24,6 +24,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -106,9 +107,6 @@ function formatFirestoreError(err: unknown, fallback: string): string {
   }
   if (isFirestoreAssertionError(err)) {
     return "Secure sync connection was interrupted. Tap Reconnect to restore messaging.";
-  }
-  if (err instanceof Error && !code && err.name !== "FirebaseError") {
-    return err.message || fallback;
   }
   return fallback;
 }
@@ -353,7 +351,7 @@ function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
   }
 }
 
-export function clearDmRuntimeCaches(): void {
+export function clearDmRuntimeCaches(uid?: string): void {
   dmCacheEpoch += 1;
   peerProfileCache.clear();
   safetyFpCache.clear();
@@ -389,7 +387,12 @@ export function clearDmRuntimeCaches(): void {
   try {
     for (let i = localStorage.length - 1; i >= 0; i -= 1) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith("nexus_receipts_v1:") || k.startsWith("nexus_receipts_v2:"))) {
+      if (!k) continue;
+      if (uid) {
+        if (k === `nexus_receipts_v1:${uid}` || k === `nexus_receipts_v2:${uid}`) {
+          localStorage.removeItem(k);
+        }
+      } else if (k.startsWith("nexus_receipts_v1:") || k.startsWith("nexus_receipts_v2:")) {
         localStorage.removeItem(k);
       }
     }
@@ -398,8 +401,8 @@ export function clearDmRuntimeCaches(): void {
   }
 }
 
-registerLogoutHook(async () => {
-  clearDmRuntimeCaches();
+registerLogoutHook(async (uid) => {
+  clearDmRuntimeCaches(uid);
 });
 
 function cancelPendingDeliveryAck(myUid: string, conversationId: string): void {
@@ -411,20 +414,99 @@ function cancelPendingDeliveryAck(myUid: string, conversationId: string): void {
   }
 }
 
+const TOFU_PINS_KEY_PREFIX = "nexus_tofu_pins_v1:";
+const MAX_DELIVERY_CLOCK_SKEW_MS = 5 * 60_000;
+
+interface TofuPinEntry {
+  fp: string;
+  x: string;
+  y: string;
+  pinnedAt: number;
+}
+
+function readTofuPins(myUid: string): Record<string, TofuPinEntry> {
+  try {
+    const raw = localStorage.getItem(`${TOFU_PINS_KEY_PREFIX}${myUid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, TofuPinEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeTofuPins(myUid: string, pins: Record<string, TofuPinEntry>): void {
+  try {
+    localStorage.setItem(`${TOFU_PINS_KEY_PREFIX}${myUid}`, JSON.stringify(pins));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function fingerprintPeerPublicKey(pubKey: IdentityPublicKeyJwk): Promise<string> {
+  const raw = new TextEncoder().encode(`nexus-tofu-v1:${pubKey.kty}:${pubKey.crv}:${pubKey.x}:${pubKey.y}`);
+  const digest = await crypto.subtle.digest("SHA-256", raw);
+  const bytes = new Uint8Array(digest).subarray(0, 12);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0").toUpperCase();
+  }
+  return hex.match(/.{1,4}/g)?.join(" ") ?? hex;
+}
+
+export async function checkOrPinPeerKey(
+  myUid: string,
+  peerUid: string,
+  peerPubKey: IdentityPublicKeyJwk
+): Promise<{ status: "trusted" | "pinned" | "changed"; fingerprint: string; previousFingerprint?: string }> {
+  const fingerprint = await fingerprintPeerPublicKey(peerPubKey);
+  if (!myUid || !peerUid) return { status: "trusted", fingerprint };
+  const pins = readTofuPins(myUid);
+  const existing = pins[peerUid];
+  if (!existing) {
+    pins[peerUid] = { fp: fingerprint, x: peerPubKey.x, y: peerPubKey.y, pinnedAt: Date.now() };
+    writeTofuPins(myUid, pins);
+    return { status: "pinned", fingerprint };
+  }
+  if (existing.x === peerPubKey.x && existing.y === peerPubKey.y) {
+    return { status: "trusted", fingerprint: existing.fp || fingerprint };
+  }
+  return {
+    status: "changed",
+    fingerprint,
+    previousFingerprint: existing.fp,
+  };
+}
+
+export async function trustPeerNewKey(
+  myUid: string,
+  peerUid: string,
+  peerPubKey: IdentityPublicKeyJwk
+): Promise<string> {
+  const fingerprint = await fingerprintPeerPublicKey(peerPubKey);
+  const pins = readTofuPins(myUid);
+  pins[peerUid] = { fp: fingerprint, x: peerPubKey.x, y: peerPubKey.y, pinnedAt: Date.now() };
+  writeTofuPins(myUid, pins);
+  return fingerprint;
+}
+
 export async function markConversationDelivered(
   myUid: string,
   conversationId: string,
   msgCreatedAtMs: number
 ): Promise<void> {
   if (!myUid || !conversationId) return;
+  const wallNow = Math.floor(Date.now());
   const safeMsgMs =
     Number.isFinite(msgCreatedAtMs) && msgCreatedAtMs > 0
       ? Math.floor(msgCreatedAtMs)
-      : Math.floor(Date.now());
+      : wallNow;
   const key = `${myUid}:${conversationId}`;
+  // Track unclamped msgCreatedAtMs locally so a peer's future-skewed clock can never loop writes.
   if ((lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs) return;
-  // Store the recipient's real wall-clock delivery time (floored at msgCreatedAtMs for clock-skew safety).
-  const safeDeliveredMs = Math.max(safeMsgMs, Math.floor(Date.now()));
+  const safeDeliveredMs = Math.max(wallNow, Math.min(safeMsgMs, wallNow + MAX_DELIVERY_CLOCK_SKEW_MS));
+  const prevMsgAt = lastDeliveredMsgAt.get(key);
+  const prevWritten = lastDeliveredWritten.get(key);
   lastDeliveredMsgAt.set(key, safeMsgMs);
   lastDeliveredWritten.set(key, safeDeliveredMs);
   try {
@@ -433,12 +515,10 @@ export async function markConversationDelivered(
       updatedAt: serverTimestamp(),
     });
   } catch {
-    if (lastDeliveredMsgAt.get(key) === safeMsgMs) {
-      lastDeliveredMsgAt.delete(key);
-    }
-    if (lastDeliveredWritten.get(key) === safeDeliveredMs) {
-      lastDeliveredWritten.delete(key);
-    }
+    if (prevMsgAt === undefined) lastDeliveredMsgAt.delete(key);
+    else lastDeliveredMsgAt.set(key, prevMsgAt);
+    if (prevWritten === undefined) lastDeliveredWritten.delete(key);
+    else lastDeliveredWritten.set(key, prevWritten);
   }
 }
 
@@ -744,11 +824,18 @@ export async function downloadEncryptedDmMedia(
   if (chunksSnap.empty) {
     throw new Error("This attachment is still uploading or unavailable.");
   }
+  if (meta.chunkCount > 0 && chunksSnap.size < meta.chunkCount) {
+    throw new Error("This attachment is incomplete or still uploading.");
+  }
 
   const decryptedParts: Uint8Array[] = [];
   let totalLength = 0;
-  for (const chunkDoc of chunksSnap.docs) {
+  for (let i = 0; i < chunksSnap.docs.length; i += 1) {
+    const chunkDoc = chunksSnap.docs[i];
     const data = chunkDoc.data();
+    if (chunkDoc.id !== String(i) || data.index !== i) {
+      throw new Error("This attachment appears corrupted and could not be opened.");
+    }
     const iv = typeof data.iv === "string" ? data.iv : "";
     const ct = typeof data.ct === "string" ? data.ct : "";
     if (!iv || !ct) {
@@ -758,6 +845,9 @@ export async function downloadEncryptedDmMedia(
     decryptedParts.push(plain);
     totalLength += plain.byteLength;
     onProgress?.(totalLength, Math.max(meta.size, totalLength));
+  }
+  if (meta.size > 0 && totalLength !== meta.size) {
+    throw new Error("This attachment appears corrupted and could not be opened.");
   }
 
   const combined = new Uint8Array(new ArrayBuffer(totalLength));
@@ -1418,40 +1508,48 @@ export async function unblockUser(myUid: string, conversationId: string): Promis
 async function patchDmPrefs(
   myUid: string,
   conversationId: string,
-  patch: Partial<DmPrefs>
+  patch: Partial<DmPrefs> & { lastSeenAt?: number }
 ): Promise<void> {
   const ref = doc(db, "users", myUid, "dm_prefs", conversationId);
-  const snap = await getDoc(ref);
-  const prev = snap.exists() ? snap.data() : {};
-  const nextNick =
-    "nickname" in patch
-      ? patch.nickname
-        ? patch.nickname.trim().slice(0, 32) || null
-        : null
-      : typeof prev.nickname === "string"
-        ? prev.nickname
-        : null;
-  const nextMuted =
-    typeof patch.muted === "boolean" ? patch.muted : Boolean(prev.muted);
-  const nextMutedUntilMs =
-    "mutedUntilMs" in patch
-      ? typeof patch.mutedUntilMs === "number" && patch.mutedUntilMs > 0
-        ? Math.floor(patch.mutedUntilMs)
-        : null
-      : typeof prev.mutedUntilMs === "number" && prev.mutedUntilMs > 0
-        ? prev.mutedUntilMs
-        : null;
-  const payload: Record<string, unknown> = {
-    muted: nextMuted,
-    mutedUntilMs: nextMuted ? nextMutedUntilMs : null,
-    pinned: typeof patch.pinned === "boolean" ? patch.pinned : Boolean(prev.pinned),
-    hidden: typeof patch.hidden === "boolean" ? patch.hidden : Boolean(prev.hidden),
-    updatedAt: serverTimestamp(),
-  };
-  if (nextNick !== null) {
-    payload.nickname = nextNick;
-  }
-  await setDoc(ref, payload);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const prev = snap.exists() ? snap.data() : {};
+    const nextNick =
+      "nickname" in patch
+        ? patch.nickname
+          ? patch.nickname.trim().slice(0, 32) || null
+          : null
+        : typeof prev.nickname === "string" && prev.nickname.trim()
+          ? prev.nickname.trim().slice(0, 32)
+          : null;
+    const nextMuted =
+      typeof patch.muted === "boolean" ? patch.muted : Boolean(prev.muted);
+    const nextMutedUntilMs =
+      "mutedUntilMs" in patch
+        ? typeof patch.mutedUntilMs === "number" && patch.mutedUntilMs > 0
+          ? Math.floor(patch.mutedUntilMs)
+          : null
+        : typeof prev.mutedUntilMs === "number" && prev.mutedUntilMs > 0
+          ? prev.mutedUntilMs
+          : null;
+    const nextLastSeenAt =
+      typeof patch.lastSeenAt === "number" && Number.isFinite(patch.lastSeenAt) && patch.lastSeenAt >= 0
+        ? Math.floor(patch.lastSeenAt)
+        : typeof prev.lastSeenAt === "number" && Number.isFinite(prev.lastSeenAt) && prev.lastSeenAt >= 0
+          ? Math.floor(prev.lastSeenAt)
+          : undefined;
+    const payload: Record<string, unknown> = {
+      muted: nextMuted,
+      mutedUntilMs: nextMuted ? nextMutedUntilMs : null,
+      pinned: typeof patch.pinned === "boolean" ? patch.pinned : Boolean(prev.pinned),
+      hidden: typeof patch.hidden === "boolean" ? patch.hidden : Boolean(prev.hidden),
+      updatedAt: serverTimestamp(),
+      // Write null explicitly when clearing so merge/update never leaves a stale nickname behind.
+      ...(nextNick !== null ? { nickname: nextNick } : { nickname: null }),
+      ...(nextLastSeenAt !== undefined ? { lastSeenAt: nextLastSeenAt } : {}),
+    };
+    tx.set(ref, payload);
+  });
 }
 
 /**
@@ -1485,6 +1583,24 @@ export async function setConversationPinned(
   pinned: boolean
 ): Promise<void> {
   await patchDmPrefs(myUid, conversationId, { pinned });
+}
+
+export function subscribeSelfDmPrefs(
+  myUid: string,
+  onUpdate: (prefs: { pinned: boolean }) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, "users", myUid, "dm_prefs", "self"),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate({ pinned: false });
+        return;
+      }
+      const d = snap.data();
+      onUpdate({ pinned: Boolean(d.pinned) });
+    },
+    () => undefined
+  );
 }
 
 /* ================= Realtime Subscriptions ================= */
@@ -1608,6 +1724,7 @@ export function subscribeConversations(
   let isInitialSnapshot = true;
   let disposed = false;
   let recomputeSeq = 0;
+  let pendingAllowNotifications = false;
 
   const schedulePresenceExpiry = (peerUid: string, lastSeenAt: number | null, online: boolean) => {
     const existing = peerPresenceTimers.get(peerUid);
@@ -1868,6 +1985,10 @@ export function subscribeConversations(
 
   const emitSummaries = async (allowNotifications: boolean) => {
     if (disposed) return;
+    if (allowNotifications) {
+      pendingAllowNotifications = true;
+    }
+    const effectiveAllowNotifications = pendingAllowNotifications;
     const seq = (recomputeSeq += 1);
     const activePeers = new Set<string>();
     const summaries: ConversationSummary[] = [];
@@ -2012,7 +2133,7 @@ export function subscribeConversations(
         const eventTs = toEpochMs(d.updatedAt) ?? Date.now();
 
         return {
-          notif: allowNotifications
+          notif: effectiveAllowNotifications
             ? {
                 convId: entry.id,
                 peerUid,
@@ -2094,7 +2215,8 @@ export function subscribeConversations(
 
     onUpdate(summaries);
 
-    if (allowNotifications) {
+    if (effectiveAllowNotifications) {
+      pendingAllowNotifications = false;
       let stateDirty = mergeAndroidDeliveredNotifIds(notifState);
       for (const item of notifCandidates) {
         if (disposed) return;
@@ -2451,6 +2573,7 @@ export function subscribeConversationMessages(
       peerLastReadAt: number;
       peerLastDeliveredAt: number;
       decryptFailures: number;
+      peerKeyChanged?: { previousFingerprint: string; currentFingerprint: string } | null;
     }
   ) => void,
   onError: (msg: string) => void,
@@ -2475,6 +2598,7 @@ export function subscribeConversationMessages(
   let msgsLoaded = false;
   let peerPubKey: IdentityPublicKeyJwk | null = cachedPubKey;
   let safetyFingerprint: string | null = null;
+  let peerKeyChanged: { previousFingerprint: string; currentFingerprint: string } | null = null;
   let peerTypingTs = 0;
   let peerLastReadAt = 0;
   let peerLastDeliveredAt = 0;
@@ -2502,6 +2626,7 @@ export function subscribeConversationMessages(
     peerLastReadAt,
     peerLastDeliveredAt,
     decryptFailures: failures,
+    peerKeyChanged,
   });
 
   const attachCurrentNotes = (msgs: DmMessage[]): DmMessage[] =>
@@ -2561,16 +2686,20 @@ export function subscribeConversationMessages(
     let myKeySig = "";
 
     try {
-      const resolved = await resolveConversationCrypto(
-        myUid,
-        vaultKey,
-        conversationId,
-        peerUid,
-        currentPeerKey
-      );
+      const [resolved, tofu] = await Promise.all([
+        resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid, currentPeerKey),
+        checkOrPinPeerKey(myUid, peerUid, currentPeerKey),
+      ]);
       sharedKey = resolved.sharedKey;
       resolvedFp = resolved.safetyFingerprint;
       myKeySig = `${resolved.myPublicJwk.x}:${resolved.myPublicJwk.y}`;
+      peerKeyChanged =
+        tofu.status === "changed" && tofu.previousFingerprint
+          ? {
+              previousFingerprint: tofu.previousFingerprint,
+              currentFingerprint: tofu.fingerprint,
+            }
+          : null;
     } catch (err) {
       if (disposed || seq !== decryptSeq) return;
       const errMsg = formatFirestoreError(err, "Could not initialize conversation encryption.");
@@ -2969,13 +3098,13 @@ export async function sendDmMessage(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    const baseConvPatch = {
+    const baseConvPatch: Record<string, unknown> = {
       lastMessageAt: now,
       lastMessageId: msgId,
       lastMessageSenderUid: myUid,
       lastMessagePreview: previewEnvelope,
       [`unreadCounts.${myUid}`]: 0,
-      [`lastReadAt.${myUid}`]: now,
+      ...(getPrivacyPrefs().readReceiptsEnabled ? { [`lastReadAt.${myUid}`]: now } : {}),
       [`typing.${myUid}`]: 0,
       updatedAt: serverTimestamp(),
     };
@@ -3093,20 +3222,22 @@ export async function editDmMessage(
     updatedAt: serverTimestamp(),
   });
 
-  // Update sidebar preview if this was the latest message.
+  // Update sidebar preview atomically ONLY if this is still the latest message.
   try {
     const convRef = doc(db, "conversations", conversationId);
-    const convSnap = await getDoc(convRef);
-    if (convSnap.exists() && convSnap.data()?.lastMessageId === existing.id) {
-      const previewEnvelope = await encryptJsonPayload(cryptoCtx.sharedKey, {
-        text: truncateCodePoints(trimmed, PREVIEW_CHAR_LIMIT),
-        senderUid: myUid,
-      });
-      await updateDoc(convRef, {
-        lastMessagePreview: previewEnvelope,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const previewEnvelope = await encryptJsonPayload(cryptoCtx.sharedKey, {
+      text: truncateCodePoints(trimmed, PREVIEW_CHAR_LIMIT),
+      senderUid: myUid,
+    });
+    await runTransaction(db, async (tx) => {
+      const convSnap = await tx.get(convRef);
+      if (convSnap.exists() && convSnap.data()?.lastMessageId === existing.id) {
+        tx.update(convRef, {
+          lastMessagePreview: previewEnvelope,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch {
     // Non-fatal sidebar preview refresh
   }
@@ -3136,7 +3267,6 @@ export async function healStaleConversationPreview(
   if (!myUid || !conversationId || !expectedLastMessageId) return false;
   const dedupeKey = `${conversationId}:${expectedLastMessageId}`;
   if (healedPreviewKeys.has(dedupeKey)) return false;
-  healedPreviewKeys.add(dedupeKey);
 
   try {
     const convRef = doc(db, "conversations", conversationId);
@@ -3147,6 +3277,7 @@ export async function healStaleConversationPreview(
     if (!convSnap.exists()) return false;
     if (convSnap.data()?.lastMessageId !== expectedLastMessageId) return false;
     if (oldMsgSnap.exists()) return false;
+    healedPreviewKeys.add(dedupeKey);
 
     const latestSnap = await getDocs(
       query(
@@ -3236,12 +3367,43 @@ export async function deleteDmMessage(
   if (message.authorUid !== myUid) {
     throw new Error("You can only delete your own messages.");
   }
+  const msgRef = doc(db, "conversations", conversationId, "messages", message.id);
+  const myReactRef = doc(db, "conversations", conversationId, "messages", message.id, "reactions", myUid);
+  const reactionsSnap = await getDocs(
+    collection(db, "conversations", conversationId, "messages", message.id, "reactions")
+  ).catch(() => null);
+  const reactionRefs = reactionsSnap && !reactionsSnap.empty ? reactionsSnap.docs.map((d) => d.ref) : [];
+  const atomicRefs = reactionRefs.slice(0, 400);
+
+  // Atomically delete parent message + reactions FIRST (authorized by `isDeletingOwnDmMessage` rule)
+  // so a failed message delete never leaves live messages pointing to wiped attachments.
+  try {
+    const batch = writeBatch(db);
+    for (const rRef of atomicRefs) batch.delete(rRef);
+    batch.delete(msgRef);
+    await batch.commit();
+  } catch (err) {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code || "")
+        : "";
+    if (atomicRefs.length > 0 && code === "permission-denied") {
+      const rSnap = await getDoc(myReactRef).catch(() => null);
+      if (rSnap?.exists()) {
+        await deleteDoc(myReactRef).catch(() => undefined);
+      }
+      await deleteDoc(msgRef);
+    } else {
+      throw err;
+    }
+  }
+
   if (message.attachments && message.attachments.length > 0) {
     await Promise.allSettled(
       message.attachments.map((att) => deleteEncryptedDmMedia(myUid, conversationId, att.id))
     );
   }
-  await deleteDoc(doc(db, "conversations", conversationId, "messages", message.id));
+  healedPreviewKeys.delete(`${conversationId}:${message.id}`);
   await healStaleConversationPreview(myUid, conversationId, message.id, vaultKey, peerUid).catch(
     () => undefined
   );
@@ -3310,12 +3472,13 @@ export async function markConversationRead(
   knownMyDeliveredAt: number = 0
 ): Promise<void> {
   if (!myUid || !conversationId) return;
+  const wallNow = Math.floor(Date.now());
   const safeMsgMs =
     Number.isFinite(readUpToMsgMs) && readUpToMsgMs > 0
       ? Math.floor(readUpToMsgMs)
-      : Math.floor(Date.now());
-  // Store the recipient's real wall-clock read time (floored at readUpToMsgMs for clock-skew safety).
-  const safeReadAtMs = Math.max(safeMsgMs, Math.floor(Date.now()));
+      : wallNow;
+  // Store real wall-clock read time with upper skew cap so a peer's future clock can't poison timestamps.
+  const safeReadAtMs = Math.max(wallNow, Math.min(safeMsgMs, wallNow + MAX_DELIVERY_CLOCK_SKEW_MS));
   // Cancel any queued delivery-only ack and preserve any earlier delivered timestamp.
   cancelPendingDeliveryAck(myUid, conversationId);
   const key = `${myUid}:${conversationId}`;
@@ -3331,12 +3494,24 @@ export async function markConversationRead(
     knownMyDeliveredAt >= safeMsgMs ||
     (lastDeliveredMsgAt.get(key) ?? 0) >= safeMsgMs ||
     (lastDeliveredWritten.get(key) ?? 0) >= safeMsgMs;
+  const prevMsgAt = lastDeliveredMsgAt.get(key);
+  const prevWritten = lastDeliveredWritten.get(key);
   if (!alreadyDelivered) {
     patch[`lastDeliveredAt.${myUid}`] = safeReadAtMs;
     lastDeliveredMsgAt.set(key, safeMsgMs);
     lastDeliveredWritten.set(key, safeReadAtMs);
   }
-  await updateDoc(doc(db, "conversations", conversationId), patch);
+  try {
+    await updateDoc(doc(db, "conversations", conversationId), patch);
+  } catch (err) {
+    if (!alreadyDelivered) {
+      if (prevMsgAt === undefined) lastDeliveredMsgAt.delete(key);
+      else lastDeliveredMsgAt.set(key, prevMsgAt);
+      if (prevWritten === undefined) lastDeliveredWritten.delete(key);
+      else lastDeliveredWritten.set(key, prevWritten);
+    }
+    throw err;
+  }
 }
 
 const TYPING_IDLE_CLEAR_MS = 4_500;
@@ -3451,21 +3626,20 @@ export async function toggleMessageReaction(
   emoji: string,
   currentMyEmojis: string[]
 ): Promise<string[]> {
-  const cleanEmoji = emoji.trim().slice(0, 16);
+  const cleanEmoji = Array.from(emoji.trim()).slice(0, 8).join("");
   if (!cleanEmoji || !myUid || !threadId || !messageId) return currentMyEmojis;
   const queueKey = `${collectionRoot}:${threadId}:${messageId}`;
   const startEpoch = dmCacheEpoch;
   const hasActiveQueue = reactionQueues.has(queueKey);
 
   const execute = async (): Promise<string[]> => {
-    const incomingSig = emojiSetSig(currentMyEmojis);
     const cached = startEpoch === dmCacheEpoch ? reactionStateCache.get(queueKey) : undefined;
+    // Only reuse cached state when a local write is actively queued ahead of this one —
+    // never resurrect a reaction cleared from another device via staleSigs.
     const useCached =
       Boolean(cached) &&
       Date.now() - cached!.updatedAt < REACTION_STATE_HOLD_MS &&
-      (hasActiveQueue ||
-        reactionQueues.get(queueKey) !== tailPromise ||
-        cached!.staleSigs.has(incomingSig));
+      (hasActiveQueue || reactionQueues.get(queueKey) !== tailPromise);
     if (cached && !useCached) {
       reactionStateCache.delete(queueKey);
     }

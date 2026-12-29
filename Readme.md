@@ -17,6 +17,7 @@ docs/           # Cross-platform specs (e.g. docs/E2EE_SYNC_SPEC.md)
 
 - **Web / UI dev**: `npm install` → `npm run dev`
 - **Typecheck + production build**: `npm run build`
+- **Build server + run unit/guard tests**: `npm test`
 - **Desktop (Tauri)**: `npm run tauri dev` *(requires MSVC Desktop C++ tools on Windows)*
 - **Android (USB device)**: see [android/README.md](./android/README.md) (`npm run android:init` → `npm run android:dev`)
 

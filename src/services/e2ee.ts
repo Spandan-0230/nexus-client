@@ -350,11 +350,26 @@ export function isEncryptedEnvelope(value: unknown): value is EncryptedEnvelope 
 
 /* ================= Zero-Knowledge Sync Passphrase Vault ================= */
 
+const MIN_PBKDF2_ITERATIONS = 100_000;
+const MAX_PBKDF2_ITERATIONS = 1_000_000;
+let vaultAuthEpoch = 0;
+
+function assertSafePbkdf2Iterations(iterations: number): void {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < MIN_PBKDF2_ITERATIONS ||
+    iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    throw new Error("Invalid vault security parameters.");
+  }
+}
+
 export async function deriveVaultKey(
   passphrase: string,
   salt: Uint8Array<ArrayBuffer>,
   iterations: number = PBKDF2_ITERATIONS
 ): Promise<CryptoKey> {
+  assertSafePbkdf2Iterations(iterations);
   const baseKey = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(passphrase),
@@ -433,6 +448,7 @@ export async function deriveExtractableVaultKeyBytes(
   salt: Uint8Array<ArrayBuffer>,
   iterations: number = PBKDF2_ITERATIONS
 ): Promise<Uint8Array<ArrayBuffer>> {
+  assertSafePbkdf2Iterations(iterations);
   const baseKey = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(passphrase),
@@ -459,21 +475,27 @@ export function generateRecoveryKey(): { recoveryKey: string; keyId: string } {
   for (let i = 0; i < 32; i += 1) {
     chars += RECOVERY_ALPHABET[randomBytes[i] & 31];
   }
+  const idBytes = new Uint8Array(8);
+  crypto.getRandomValues(idBytes);
+  let idChars = "";
+  for (let i = 0; i < 8; i += 1) {
+    idChars += RECOVERY_ALPHABET[idBytes[i] & 31];
+  }
   const groups: string[] = [];
   for (let i = 0; i < 32; i += 4) {
     groups.push(chars.slice(i, i + 4));
   }
   return {
     recoveryKey: `NX-${groups.join("-")}`,
-    keyId: `${chars.slice(0, 4)}-${chars.slice(-4)}`,
+    keyId: `${idChars.slice(0, 4)}-${idChars.slice(4, 8)}`,
   };
 }
 
 export function normalizeRecoveryKey(raw: string): string {
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z2-9]/g, "");
-  const body = cleaned.startsWith("NX") ? cleaned.slice(2) : cleaned;
-  if (body.length !== 32) {
-    throw new Error("Recovery Key must look like NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX.");
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const body = cleaned.length === 34 && cleaned.startsWith("NX") ? cleaned.slice(2) : cleaned;
+  if (body.length !== 32 || !/^[A-HJ-NP-Z2-9]{32}$/.test(body)) {
+    throw new Error("Recovery Key must look like NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX (no 0, 1, I, or O).");
   }
   const groups: string[] = [];
   for (let i = 0; i < 32; i += 4) {
@@ -621,6 +643,7 @@ export async function saveCachedVaultKey(
 }
 
 export async function loadCachedVaultKey(uid: string): Promise<CryptoKey | null> {
+  const myEpoch = vaultAuthEpoch;
   const storeKey = `vault_v1:${uid}`;
   const inMemory = memoryKeyFallback.get(storeKey);
   if (inMemory) return inMemory;
@@ -631,6 +654,7 @@ export async function loadCachedVaultKey(uid: string): Promise<CryptoKey | null>
     KEYSTORE_STORE,
     storeKey
   );
+  if (myEpoch !== vaultAuthEpoch) return null;
   if (existing) {
     memoryKeyFallback.set(storeKey, existing);
     safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
@@ -648,8 +672,8 @@ export async function loadCachedVaultKey(uid: string): Promise<CryptoKey | null>
         return null;
       }
       const key = await importMasterKeyNonExtractable(rawBytes);
+      if (myEpoch !== vaultAuthEpoch) return null;
       memoryKeyFallback.set(storeKey, key);
-      // Opportunistically upgrade back to non-extractable IndexedDB storage.
       const upgraded = await idbSet(
         KEYSTORE_DB_NAME,
         KEYSTORE_DB_VERSION,
@@ -657,7 +681,7 @@ export async function loadCachedVaultKey(uid: string): Promise<CryptoKey | null>
         storeKey,
         key
       );
-      if (upgraded) {
+      if (upgraded && myEpoch === vaultAuthEpoch) {
         safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
         safeLsSet(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`, "idb");
       }
@@ -712,11 +736,13 @@ export async function clearCachedVaultKey(uid: string): Promise<void> {
  * Call on logout or explicit device lock.
  */
 export async function clearTrustedDeviceKeys(uid: string): Promise<void> {
+  vaultAuthEpoch += 1;
   const storeKey = `vault_v1:${uid}`;
+  const selfLocalKey = `aes_self_v1:${uid}`;
   const pairKey = `ecdh_id_v1:${uid}`;
   const pubKey = `ecdh_pub_v1:${uid}`;
-  // Clear all in-memory & localStorage secrets synchronously before awaiting IndexedDB.
   memoryKeyFallback.delete(storeKey);
+  memoryKeyFallback.delete(selfLocalKey);
   memoryPairFallback.delete(pairKey);
   memoryPubJwkFallback.delete(pubKey);
   clearSharedKeyCache(uid);
@@ -724,6 +750,7 @@ export async function clearTrustedDeviceKeys(uid: string): Promise<void> {
   safeLsRemove(`${TRUSTED_VAULT_MODE_PREFIX}${uid}`);
   await Promise.all([
     idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey),
+    idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, selfLocalKey),
     idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
     idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
   ]);
@@ -888,6 +915,14 @@ export async function decryptIdentityBundle(
 
   if (!payload.privateJwk || typeof payload.privateJwk.d !== "string") {
     throw new Error("Decrypted identity bundle is missing private key material.");
+  }
+  if (isValidIdentityPublicKeyJwk(payload.publicJwk)) {
+    if (
+      payload.publicJwk.x !== payload.privateJwk.x ||
+      payload.publicJwk.y !== payload.privateJwk.y
+    ) {
+      throw new Error("Decrypted identity bundle public/private key mismatch.");
+    }
   }
   const publicJwk = isValidIdentityPublicKeyJwk(payload.publicJwk)
     ? payload.publicJwk
@@ -1062,26 +1097,6 @@ export async function deriveConversationSharedKeyBytes(
   }
 }
 
-export async function deriveSharedChatKey(
-  myPrivateKey: CryptoKey,
-  peerPublicKeyJwk: JsonWebKey
-): Promise<CryptoKey> {
-  const peerPublicKey = await crypto.subtle.importKey(
-    "jwk",
-    peerPublicKeyJwk,
-    ECDH_ALGO,
-    false,
-    []
-  );
-  return crypto.subtle.deriveKey(
-    { name: "ECDH", public: peerPublicKey },
-    myPrivateKey,
-    AES_ALGO,
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
 /**
  * Computes a symmetric 24-hex-char Safety Code (SAS fingerprint) so both participants
  * can verify their ECDH P-256 public keys match without any MITM substitution.
@@ -1127,6 +1142,9 @@ export async function decryptBytes(
   ctB64: string
 ): Promise<ArrayBuffer> {
   const iv = base64ToBytes(ivB64);
+  if (iv.byteLength !== 12) {
+    throw new Error("Invalid encrypted data header.");
+  }
   const ciphertext = base64ToBytes(ctB64);
   return crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
 }
@@ -1194,6 +1212,7 @@ export async function readCachedMediaBlob(
   try {
     return await decryptBytes(key, entry.iv, entry.ct);
   } catch {
+    void deleteCachedMediaBlob(uid, mediaId).catch(() => undefined);
     return null;
   }
 }

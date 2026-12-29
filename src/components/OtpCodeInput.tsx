@@ -21,6 +21,15 @@ export function OtpCodeInput({
   idPrefix = "otp-digit",
 }: OtpCodeInputProps) {
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const focusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoFocus || disabled) return;
@@ -41,7 +50,9 @@ export function OtpCodeInput({
     });
     onChange(next);
     const focusIdx = Math.min(5, offset + chars.length - 1);
-    window.setTimeout(() => {
+    if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
       inputRefs.current[focusIdx]?.focus();
     }, 0);
   };

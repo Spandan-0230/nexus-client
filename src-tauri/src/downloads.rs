@@ -1,21 +1,220 @@
 #[cfg(target_os = "windows")]
-use std::fs::OpenOptions;
+use std::collections::{HashSet, VecDeque};
+#[cfg(target_os = "windows")]
+use std::fs::{self, OpenOptions};
 #[cfg(target_os = "windows")]
 use std::io::Write;
 #[cfg(target_os = "windows")]
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+#[cfg(target_os = "windows")]
+use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
 const MAX_SAVE_BYTES: usize = 12 * 1024 * 1024;
 #[cfg(target_os = "windows")]
 const MAX_BASE64_LEN: usize = 17_000_000;
+#[cfg(target_os = "windows")]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(target_os = "windows")]
+const MAX_RECORDED_DOWNLOADS: usize = 200;
+
+#[cfg(target_os = "windows")]
+struct DownloadAllowlists {
+    pending_save_paths: HashSet<PathBuf>,
+    allowed_folders: HashSet<PathBuf>,
+    recorded_files: VecDeque<PathBuf>,
+    loaded_from_disk: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn allowlists() -> &'static Mutex<DownloadAllowlists> {
+    static STATE: OnceLock<Mutex<DownloadAllowlists>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(DownloadAllowlists {
+            pending_save_paths: HashSet::new(),
+            allowed_folders: HashSet::new(),
+            recorded_files: VecDeque::new(),
+            loaded_from_disk: false,
+        })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn nexus_state_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    let dir = base.join("Nexus");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_allowlists_loaded(state: &mut DownloadAllowlists) {
+    if state.loaded_from_disk {
+        return;
+    }
+    state.loaded_from_disk = true;
+    let Some(dir) = nexus_state_dir() else {
+        return;
+    };
+    if let Ok(raw) = fs::read_to_string(dir.join("allowed_download_folders.txt")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && validate_local_abs_path(trimmed).is_ok() {
+                state.allowed_folders.insert(normalize_key(Path::new(trimmed)));
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("download_history_paths.txt")) {
+        for line in raw.lines().take(MAX_RECORDED_DOWNLOADS) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && validate_local_abs_path(trimmed).is_ok() {
+                state.recorded_files.push_back(normalize_key(Path::new(trimmed)));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn persist_allowed_folders(state: &DownloadAllowlists) {
+    let Some(dir) = nexus_state_dir() else {
+        return;
+    };
+    let mut lines: Vec<String> = state
+        .allowed_folders
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    lines.sort();
+    let _ = fs::write(dir.join("allowed_download_folders.txt"), lines.join("\n"));
+}
+
+#[cfg(target_os = "windows")]
+fn persist_recorded_files(state: &DownloadAllowlists) {
+    let Some(dir) = nexus_state_dir() else {
+        return;
+    };
+    let lines: Vec<String> = state
+        .recorded_files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let _ = fs::write(dir.join("download_history_paths.txt"), lines.join("\n"));
+}
+
+#[cfg(target_os = "windows")]
+fn record_downloaded_path(path: &Path) {
+    let Ok(mut state) = allowlists().lock() else {
+        return;
+    };
+    ensure_allowlists_loaded(&mut state);
+    let key = normalize_key(path);
+    state.recorded_files.retain(|p| p != &key);
+    state.recorded_files.push_front(key);
+    while state.recorded_files.len() > MAX_RECORDED_DOWNLOADS {
+        state.recorded_files.pop_back();
+    }
+    persist_recorded_files(&state);
+}
+
+#[cfg(target_os = "windows")]
+fn is_unc_or_device_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    // Reject colons anywhere except Windows drive letter position (e.g. `C:\...`),
+    // blocking NTFS Alternate Data Streams (`file.txt:stream`) and device prefixes.
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' && !(idx == 1 && bytes[0].is_ascii_alphabetic()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn validate_local_abs_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("Invalid file path.".to_string());
+    }
+    if is_unc_or_device_path(raw) {
+        return Err("Network and alternate stream paths are not allowed.".to_string());
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("Destination path must be absolute.".to_string());
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("Parent traversal segments are not allowed.".to_string());
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "windows")]
+fn has_reparse_point_in_chain(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return true;
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn normalized_extension(path: &Path) -> Option<String> {
+    let raw = path.file_name()?.to_str()?;
+    // Strip NTFS ADS suffix (if any ever slipped through) and trailing dots/spaces
+    // that Windows ShellExecuteW silently trims during resolution.
+    let no_ads = raw.split(':').next().unwrap_or(raw);
+    let trimmed = no_ads.trim_end_matches(['.', ' ']);
+    let (_, ext) = trimmed.rsplit_once('.')?;
+    let clean = ext.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn is_blocked_open_extension(path: &Path) -> bool {
-    let ext = match path.extension().and_then(|e| e.to_str()) {
-        Some(e) => e.to_ascii_lowercase(),
+    if path
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(idx, &b)| {
+            b == b':'
+                && !(idx == 1
+                    && path
+                        .to_string_lossy()
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_alphabetic()))
+        })
+    {
+        return true;
+    }
+    let ext = match normalized_extension(path) {
+        Some(e) => e,
         None => return false,
     };
     matches!(
@@ -28,7 +227,12 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "msi"
             | "msp"
             | "ps1"
+            | "ps2"
             | "psm1"
+            | "psd1"
+            | "ps1xml"
+            | "psc1"
+            | "cdxml"
             | "vbs"
             | "vbe"
             | "js"
@@ -40,9 +244,15 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "lnk"
             | "reg"
             | "dll"
+            | "sys"
             | "jar"
+            | "py"
+            | "pyw"
             | "appx"
+            | "appxbundle"
+            | "appinstaller"
             | "msix"
+            | "msixbundle"
             | "pif"
             | "scf"
             | "chm"
@@ -51,6 +261,44 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "msc"
             | "gadget"
             | "diagcab"
+            | "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
+            | "inf"
+            | "sct"
+            | "wsc"
+            | "xbap"
+            | "jnlp"
+            | "library-ms"
+            | "search-ms"
+            | "settingcontent-ms"
+            | "website"
+            | "docm"
+            | "xlsm"
+            | "pptm"
+            | "dotm"
+            | "xltm"
+            | "potm"
+            | "xlam"
+            | "ppam"
+            | "sldm"
+            | "html"
+            | "htm"
+            | "svg"
+            | "mht"
+            | "mhtml"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -59,25 +307,41 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if input.len() > MAX_BASE64_LEN {
         return Err("File exceeds allowed download size limit.".to_string());
     }
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err("File data could not be decoded.".to_string()),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("File data could not be decoded.".to_string());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx == (clean.len() / 4) - 1;
+        let a = val(chunk[0]).ok_or_else(|| "File data could not be decoded.".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "File data could not be decoded.".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| "File data could not be decoded.".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d =
+                    val(chunk[3]).ok_or_else(|| "File data could not be decoded.".to_string())?;
+                out.push((c << 6) | d);
+            } else if !is_last || (c & 0x03) != 0 {
+                return Err("File data could not be decoded.".to_string());
+            }
+        } else if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+            return Err("File data could not be decoded.".to_string());
         }
     }
     Ok(out)
@@ -94,9 +358,13 @@ fn is_windows_reserved_name(name: &str) -> bool {
     matches!(
         base.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -106,6 +374,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -123,6 +392,7 @@ fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .trim()
         .chars()
+        .filter(|c| !is_bidi_or_format_char(*c))
         .map(|c| {
             if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
                 '_'
@@ -135,12 +405,34 @@ fn sanitize_filename(name: &str) -> String {
     let base = if trimmed.is_empty() {
         "nexus_download".to_string()
     } else {
-        trimmed.chars().take(120).collect()
+        let mut s: String = trimmed.chars().take(120).collect();
+        while s.ends_with('.') || s.ends_with(' ') {
+            s.pop();
+        }
+        if s.is_empty() {
+            "nexus_download".to_string()
+        } else {
+            s
+        }
     };
     if is_windows_reserved_name(&base) {
-        format!("_{base}").chars().take(120).collect()
+        let mut s: String = format!("_{base}").chars().take(120).collect();
+        while s.ends_with('.') || s.ends_with(' ') {
+            s.pop();
+        }
+        s
     } else {
         base
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_mark_of_the_web(path: &Path) {
+    // Mark downloaded attachments as coming from the Internet zone (ZoneId=3)
+    // so SmartScreen and Office Protected View treat them safely.
+    let ads_path = format!("{}:Zone.Identifier", path.to_string_lossy());
+    if let Err(e) = fs::write(&ads_path, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        eprintln!("[NexusDownloads] Mark-of-the-Web skipped: {e}");
     }
 }
 
@@ -177,12 +469,14 @@ fn create_unique_file_and_write(
             Ok(mut file) => {
                 if let Err(e) = file.write_all(bytes) {
                     drop(file);
-                    let _ = std::fs::remove_file(&candidate);
+                    let _ = fs::remove_file(&candidate);
                     eprintln!("[NexusDownloads] write failed: {e}");
                     return Err(
                         "Could not save file. Check permissions and free space.".to_string(),
                     );
                 }
+                drop(file);
+                write_mark_of_the_web(&candidate);
                 Ok(Some(candidate))
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
@@ -206,8 +500,7 @@ fn create_unique_file_and_write(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let fallback = folder.join(format!("{stem}-{ts}{ext}"));
-    try_create(fallback)?
-        .ok_or_else(|| "Could not choose a unique file name.".to_string())
+    try_create(fallback)?.ok_or_else(|| "Could not choose a unique file name.".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -324,73 +617,115 @@ pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<St
         if path.trim().is_empty() {
             Ok(None)
         } else {
-            Ok(Some(path))
+            let validated = validate_local_abs_path(&path)?;
+            if has_reparse_point_in_chain(&validated) {
+                return Err("Saving through links or junctions is not allowed.".to_string());
+            }
+            if let Ok(mut state) = allowlists().lock() {
+                ensure_allowlists_loaded(&mut state);
+                state.pending_save_paths.insert(normalize_key(&validated));
+            }
+            Ok(Some(validated.to_string_lossy().to_string()))
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn pick_save_folder(hwnd_owner: isize) -> Result<Option<String>, String> {
-    let title = to_wide_null("Choose folder to save all attachments");
-    let mut display_buf = vec![0u16; 260];
-    let mut path_buf = vec![0u16; 1024];
+    // Run SHBrowseForFolderW on a dedicated STA thread so it never collides with
+    // MTA-initialized Tokio worker threads.
+    let handle = std::thread::spawn(move || -> Result<Option<String>, String> {
+        let title = to_wide_null("Choose folder to save all attachments");
+        let mut display_buf = vec![0u16; 260];
+        let mut path_buf = vec![0u16; 1024];
 
-    unsafe {
-        let hr = win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
-        let should_uninit = hr >= 0;
-        let mut bi: win_ffi::BROWSEINFOW = std::mem::zeroed();
-        bi.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
-        bi.psz_display_name = display_buf.as_mut_ptr();
-        bi.lpsz_title = title.as_ptr();
-        bi.ul_flags = win_ffi::BIF_RETURNONLYFSDIRS | win_ffi::BIF_NEWDIALOGSTYLE;
+        unsafe {
+            let hr =
+                win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
+            let should_uninit = hr >= 0;
+            let mut bi: win_ffi::BROWSEINFOW = std::mem::zeroed();
+            bi.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
+            bi.psz_display_name = display_buf.as_mut_ptr();
+            bi.lpsz_title = title.as_ptr();
+            bi.ul_flags = win_ffi::BIF_RETURNONLYFSDIRS | win_ffi::BIF_NEWDIALOGSTYLE;
 
-        let pidl = win_ffi::SHBrowseForFolderW(&mut bi);
-        let result = if pidl.is_null() {
-            Ok(None)
-        } else {
-            let ok = win_ffi::SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
-            win_ffi::CoTaskMemFree(pidl);
-            if ok == 0 {
+            let pidl = win_ffi::SHBrowseForFolderW(&mut bi);
+            let result = if pidl.is_null() {
                 Ok(None)
             } else {
-                let path = from_wide_buf(&path_buf);
-                if path.trim().is_empty() {
+                let ok = win_ffi::SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+                win_ffi::CoTaskMemFree(pidl);
+                if ok == 0 {
                     Ok(None)
                 } else {
-                    Ok(Some(path))
+                    let path = from_wide_buf(&path_buf);
+                    if path.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        let validated = validate_local_abs_path(&path)?;
+                        if has_reparse_point_in_chain(&validated) {
+                            return Err(
+                                "Saving through links or junctions is not allowed.".to_string(),
+                            );
+                        }
+                        if let Ok(mut state) = allowlists().lock() {
+                            ensure_allowlists_loaded(&mut state);
+                            state.allowed_folders.insert(normalize_key(&validated));
+                            persist_allowed_folders(&state);
+                        }
+                        Ok(Some(validated.to_string_lossy().to_string()))
+                    }
                 }
+            };
+            if should_uninit {
+                win_ffi::CoUninitialize();
             }
-        };
-        if should_uninit {
-            win_ffi::CoUninitialize();
+            result
         }
-        result
-    }
+    });
+    handle
+        .join()
+        .map_err(|_| "Could not open folder picker. Please try again.".to_string())?
 }
 
 #[cfg(target_os = "windows")]
 pub fn save_bytes_to_path(path: &str, data_base64: &str) -> Result<String, String> {
-    if path.trim().is_empty() || path.contains('\0') {
-        return Err("Invalid destination path.".to_string());
+    let dest = validate_local_abs_path(path)?;
+    if has_reparse_point_in_chain(&dest) {
+        return Err("Saving through links or junctions is not allowed.".to_string());
     }
-    let dest = PathBuf::from(path);
-    if !dest.is_absolute() {
-        return Err("Destination path must be absolute.".to_string());
+    let key = normalize_key(&dest);
+    let permitted = {
+        let Ok(mut state) = allowlists().lock() else {
+            return Err("Could not verify save destination.".to_string());
+        };
+        ensure_allowlists_loaded(&mut state);
+        state.pending_save_paths.remove(&key)
+    };
+    if !permitted {
+        return Err("Please choose a save location using the Save dialog.".to_string());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if normalize_key(&exe) == key {
+            return Err("Cannot overwrite the running Nexus executable.".to_string());
+        }
     }
     let bytes = decode_base64(data_base64)?;
     if bytes.is_empty() || bytes.len() > MAX_SAVE_BYTES {
         return Err("File size is outside allowed download limits.".to_string());
     }
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        fs::create_dir_all(parent).map_err(|e| {
             eprintln!("[NexusDownloads] create_dir_all failed: {e}");
             "Could not create destination folder.".to_string()
         })?;
     }
-    std::fs::write(&dest, &bytes).map_err(|e| {
+    fs::write(&dest, &bytes).map_err(|e| {
         eprintln!("[NexusDownloads] write failed: {e}");
         "Could not save file. Check permissions and free space.".to_string()
     })?;
+    write_mark_of_the_web(&dest);
+    record_downloaded_path(&dest);
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -400,14 +735,22 @@ pub fn save_bytes_in_folder(
     file_name: &str,
     data_base64: &str,
 ) -> Result<String, String> {
-    if folder.trim().is_empty() || folder.contains('\0') {
-        return Err("Invalid folder path.".to_string());
+    let dir = validate_local_abs_path(folder)?;
+    if has_reparse_point_in_chain(&dir) {
+        return Err("Saving through links or junctions is not allowed.".to_string());
     }
-    let dir = PathBuf::from(folder);
-    if !dir.is_absolute() {
-        return Err("Folder path must be absolute.".to_string());
+    let key = normalize_key(&dir);
+    let permitted = {
+        let Ok(mut state) = allowlists().lock() else {
+            return Err("Could not verify save folder.".to_string());
+        };
+        ensure_allowlists_loaded(&mut state);
+        state.allowed_folders.contains(&key)
+    };
+    if !permitted {
+        return Err("Please re-select your download folder in Settings.".to_string());
     }
-    std::fs::create_dir_all(&dir).map_err(|e| {
+    fs::create_dir_all(&dir).map_err(|e| {
         eprintln!("[NexusDownloads] folder access failed: {e}");
         "Could not access selected folder.".to_string()
     })?;
@@ -416,19 +759,36 @@ pub fn save_bytes_in_folder(
         return Err("File size is outside allowed download limits.".to_string());
     }
     let dest = create_unique_file_and_write(&dir, file_name, &bytes)?;
+    record_downloaded_path(&dest);
     Ok(dest.to_string_lossy().to_string())
 }
 
 #[cfg(target_os = "windows")]
+fn is_recorded_download(path: &Path) -> bool {
+    let key = normalize_key(path);
+    let Ok(mut state) = allowlists().lock() else {
+        return false;
+    };
+    ensure_allowlists_loaded(&mut state);
+    state.recorded_files.iter().any(|p| p == &key)
+}
+
+#[cfg(target_os = "windows")]
 pub fn open_downloaded_file(path: &str) -> Result<(), String> {
-    let dest = PathBuf::from(path);
+    let dest = validate_local_abs_path(path)?;
+    if !is_recorded_download(&dest) {
+        return Err("Only files downloaded by Nexus can be opened here.".to_string());
+    }
+    if has_reparse_point_in_chain(&dest) {
+        return Err("Opening links or junctions is not allowed.".to_string());
+    }
     if !dest.exists() || !dest.is_file() {
         return Err("File no longer exists at that location.".to_string());
     }
     if is_blocked_open_extension(&dest) {
         let _ = reveal_in_folder(path);
         return Err(
-            "Executable or script files cannot be opened directly. Review it in Explorer."
+            "Executable, script, or web files cannot be opened directly. Review it in Explorer."
                 .to_string(),
         );
     }
@@ -452,10 +812,18 @@ pub fn open_downloaded_file(path: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn reveal_in_folder(path: &str) -> Result<(), String> {
-    let dest = PathBuf::from(path);
-    if dest.exists() {
+    let dest = validate_local_abs_path(path)?;
+    if !is_recorded_download(&dest) {
+        return Err("Only folders for files downloaded by Nexus can be opened here.".to_string());
+    }
+    if has_reparse_point_in_chain(&dest) {
+        return Err("Opening links or junctions is not allowed.".to_string());
+    }
+    let dest_str = dest.to_string_lossy();
+    // Explorer's `/select,<path>` mishandles commas; fall back to opening the parent directory.
+    if dest.exists() && !dest_str.contains(',') {
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", dest.to_string_lossy()))
+            .arg(format!("/select,{dest_str}"))
             .spawn()
             .map_err(|e| {
                 eprintln!("[NexusDownloads] reveal failed: {e}");
@@ -483,46 +851,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_strips_separators_and_dots() {
+    fn sanitize_strips_separators_bidi_and_reserved() {
         assert_eq!(sanitize_filename("..my/bad:file*.png"), "my_bad_file_.png");
         assert_eq!(sanitize_filename("   "), "nexus_download");
         assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_filename("CLOCK$.txt"), "_CLOCK$.txt");
         assert_eq!(sanitize_filename("con.png"), "_con.png");
         assert_eq!(sanitize_filename("LPT1.tar.gz"), "_LPT1.tar.gz");
         assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("invoice\u{202E}fdp.bat"), "invoicefdp.bat");
     }
 
     #[test]
-    fn blocks_dangerous_extensions() {
+    fn blocks_dangerous_extensions_and_bypasses() {
         assert!(is_blocked_open_extension(Path::new("invoice.pdf.exe")));
+        assert!(is_blocked_open_extension(Path::new("foo.exe.")));
+        assert!(is_blocked_open_extension(Path::new("foo.bat   ")));
+        assert!(is_blocked_open_extension(Path::new("C:\\tmp\\foo.cmd::$DATA")));
         assert!(is_blocked_open_extension(Path::new("run.BAT")));
         assert!(is_blocked_open_extension(Path::new("script.ps1")));
+        assert!(is_blocked_open_extension(Path::new("tool.py")));
+        assert!(is_blocked_open_extension(Path::new("page.html")));
+        assert!(is_blocked_open_extension(Path::new("icon.svg")));
+        assert!(is_blocked_open_extension(Path::new("sheet.xlsm")));
+        assert!(is_blocked_open_extension(Path::new("disk.iso")));
+        assert!(is_blocked_open_extension(Path::new("app.msixbundle")));
         assert!(is_blocked_open_extension(Path::new("help.chm")));
         assert!(is_blocked_open_extension(Path::new("link.url")));
-        assert!(is_blocked_open_extension(Path::new("app.application")));
-        assert!(is_blocked_open_extension(Path::new("snap.msc")));
-        assert!(is_blocked_open_extension(Path::new("widget.gadget")));
-        assert!(is_blocked_open_extension(Path::new("fix.diagcab")));
-        assert!(!is_blocked_open_extension(Path::new("photo.png")));
-        assert!(!is_blocked_open_extension(Path::new("notes.pdf")));
+        assert!(!is_blocked_open_extension(Path::new("C:\\tmp\\photo.png")));
+        assert!(!is_blocked_open_extension(Path::new("C:\\tmp\\notes.pdf")));
+    }
+
+    #[test]
+    fn rejects_unc_ads_and_traversal_paths() {
+        assert!(validate_local_abs_path("\\\\evil\\share\\a.txt").is_err());
+        assert!(validate_local_abs_path("C:\\tmp\\a.txt:evil").is_err());
+        assert!(validate_local_abs_path("C:\\tmp\\..\\a.txt").is_err());
+        assert!(validate_local_abs_path("relative\\a.txt").is_err());
+        assert!(validate_local_abs_path("C:\\tmp\\ok.txt").is_ok());
     }
 
     #[test]
     fn create_unique_file_avoids_overwrite() {
         let dir = std::env::temp_dir().join(format!("nexus_dl_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let p1 = create_unique_file_and_write(&dir, "note.txt", b"first").unwrap();
         let p2 = create_unique_file_and_write(&dir, "note.txt", b"second").unwrap();
         assert_ne!(p1, p2);
-        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
-        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fs::read(&p1).unwrap(), b"first");
+        assert_eq!(fs::read(&p2).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn decode_base64_valid_and_caps() {
+    fn decode_base64_valid_strict_and_caps() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert!(decode_base64("aGVsbG8=junk").is_err());
+        assert!(decode_base64("aGVsbG8").is_err());
         assert!(decode_base64("!!!").is_err());
         let huge = "A".repeat(MAX_BASE64_LEN + 1);
         assert!(decode_base64(&huge).is_err());

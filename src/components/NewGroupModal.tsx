@@ -52,27 +52,37 @@ export function NewGroupModal({
   );
 
   useEffect(() => {
+    const valid = new Set(selectable.map((c) => c.peerUid));
+    setSelected((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [selectable]);
+
+  useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) onClose();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (!busy) onClose();
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [busy, onClose]);
 
   const toggle = (peerUid: string) => {
     if (busy) return;
-    setSelected((prev) => {
-      if (prev.includes(peerUid)) {
-        setError(null);
-        return prev.filter((id) => id !== peerUid);
-      }
-      if (prev.length >= MAX_SELECTABLE_FRIENDS) {
-        setError(`Groups support up to ${MAX_GROUP_MEMBERS} members (including you).`);
-        return prev;
-      }
+    if (selected.includes(peerUid)) {
       setError(null);
-      return [...prev, peerUid];
-    });
+      setSelected((prev) => prev.filter((id) => id !== peerUid));
+      return;
+    }
+    if (selected.length >= MAX_SELECTABLE_FRIENDS) {
+      setError(`Groups support up to ${MAX_GROUP_MEMBERS} members (including you).`);
+      return;
+    }
+    setError(null);
+    setSelected((prev) => (prev.includes(peerUid) ? prev : [...prev, peerUid]));
   };
 
   const handleSubmit = async (e: FormEvent) => {

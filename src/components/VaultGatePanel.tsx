@@ -34,11 +34,13 @@ export function VaultGatePanel({
   const [formError, setFormError] = useState<string | null>(null);
 
   const switchUnlockMode = (next: "unlock" | "recover" | "reset") => {
+    if (submitting) return;
     setUnlockMode(next);
     setPassInput("");
     setPassConfirm("");
     setRecoveryInput("");
     setResetConfirmText("");
+    setShowPass(false);
     setFormError(null);
   };
 
@@ -73,6 +75,7 @@ export function VaultGatePanel({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setFormError(null);
 
     if (vaultStatus === "needs_setup") {
@@ -183,7 +186,7 @@ export function VaultGatePanel({
                 ? "Paste your Emergency Recovery Key (NX-XXXX-...) to unlock this device and set a new Sync Passphrase."
                 : "No Recovery Key was saved yet. Unlock with your original passphrase or reset the vault below."
               : unlockMode === "reset"
-                ? "Permanently deletes all your encrypted messages, notes, and files and starts fresh."
+                ? "Permanently deletes all your encrypted Self DM, Friend DM, and Group DM messages, notes, and files and creates a brand-new vault key. This cannot be undone."
                 : "Enter your Sync Passphrase once on this device. Nexus remembers this device automatically so you won't be asked again."}
         </p>
 
@@ -194,6 +197,7 @@ export function VaultGatePanel({
                 className="input-control dash-vault-input dash-mono-input"
                 type="text"
                 autoFocus
+                disabled={submitting}
                 placeholder="NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
                 value={recoveryInput}
                 onChange={(e) => {
@@ -210,6 +214,7 @@ export function VaultGatePanel({
                 className="input-control dash-vault-input dash-mono-input"
                 type="text"
                 autoFocus
+                disabled={submitting}
                 placeholder="Type RESET to confirm"
                 value={resetConfirmText}
                 onChange={(e) => {
@@ -233,6 +238,7 @@ export function VaultGatePanel({
                     ? "new-password"
                     : "current-password"
                 }
+                disabled={submitting}
                 placeholder={
                   unlockMode === "recover"
                     ? "New sync passphrase (min 8 chars)"
@@ -262,6 +268,7 @@ export function VaultGatePanel({
                 className="input-control dash-vault-input"
                 type={showPass ? "text" : "password"}
                 autoComplete="new-password"
+                disabled={submitting}
                 placeholder={
                   unlockMode === "recover"
                     ? "Confirm new sync passphrase"
@@ -322,6 +329,7 @@ export function VaultGatePanel({
           <button
             type="button"
             className="dash-rec-email-btn dash-vault-alt-btn"
+            disabled={submitting}
             onClick={() => switchUnlockMode("recover")}
           >
             <KeyRound size={13} strokeWidth={2} />
@@ -341,6 +349,7 @@ export function VaultGatePanel({
                 <button
                   type="button"
                   className="dash-vault-link"
+                  disabled={submitting}
                   onClick={() => switchUnlockMode("recover")}
                 >
                   Forgot passphrase?
@@ -352,6 +361,7 @@ export function VaultGatePanel({
               <button
                 type="button"
                 className="dash-vault-link"
+                disabled={submitting}
                 onClick={() => switchUnlockMode("unlock")}
               >
                 Back to passphrase unlock
@@ -362,6 +372,7 @@ export function VaultGatePanel({
               <button
                 type="button"
                 className="dash-vault-link dash-vault-link--danger"
+                disabled={submitting}
                 onClick={() => switchUnlockMode("reset")}
               >
                 Reset vault

@@ -2101,7 +2101,7 @@
   }
 }
 
-@media (max-width: 900px) and (max-height: 500px) and (orientation: landscape) {
+@media (max-width: 932px) and (max-height: 500px) and (orientation: landscape) {
   .auth-stage {
     padding-top: max(8px, env(safe-area-inset-top));
     padding-bottom: max(12px, env(safe-area-inset-bottom));
@@ -2303,8 +2303,8 @@
   }
 
   .nx-dl-clear-btn {
-    min-height: 30px;
-    padding: 4px 8px;
+    min-height: 36px;
+    padding: 5px 10px;
     font-size: 11.5px;
   }
 
@@ -2327,8 +2327,8 @@
   }
 
   .nx-dl-folder-btn {
-    width: 34px;
-    height: 34px;
+    width: 40px;
+    height: 40px;
   }
 
   .dash-pending-img-tile {
@@ -2393,8 +2393,13 @@
 
   .nx-react-chip,
   .nx-react-add {
-    height: 28px;
-    min-width: 28px;
+    height: 32px;
+    min-width: 34px;
+  }
+
+  .nx-quick-react-pop {
+    max-width: calc(100vw - 24px);
+    overflow-x: auto;
   }
 
   .nx-quick-react-strip {
@@ -2402,8 +2407,10 @@
   }
 
   .nx-quick-react-btn {
-    width: 38px;
-    height: 36px;
+    flex: 1 1 0;
+    min-width: 38px;
+    min-height: 44px;
+    height: 44px;
     font-size: 20px;
   }
 
@@ -2423,7 +2430,8 @@
     padding: 0 13px;
   }
 
-  .nx-grp-receipt-pop {
+  .nx-grp-receipt-pop,
+  .nx-grp-receipt-pop.is-from-left {
     position: fixed;
     left: 14px;
     right: 14px;
@@ -2432,6 +2440,30 @@
     width: auto;
     max-height: 44dvh;
     z-index: 280;
+    transform: translateY(6px);
+  }
+
+  .nx-grp-receipt-wrap.is-open .nx-grp-receipt-pop,
+  .nx-grp-receipt-wrap.is-gutter.is-open .nx-grp-receipt-pop.is-from-left {
+    transform: translateY(0);
+  }
+
+  .dash-receipt-popover,
+  .dash-receipt-popover.is-from-left {
+    position: fixed;
+    left: 14px;
+    right: 14px;
+    top: auto;
+    bottom: max(76px, calc(env(safe-area-inset-bottom) + 72px));
+    min-width: 0;
+    max-width: none;
+    z-index: 280;
+    transform: translateY(6px);
+  }
+
+  .dash-row-status-right.is-open .dash-receipt-popover,
+  .dash-dm-gutter-status.is-interactive.is-open .dash-receipt-popover.is-from-left {
+    transform: translateY(0);
   }
 
   .nx-link-preview-img {
@@ -2443,13 +2475,90 @@
     min-height: 44px;
   }
 
+  .nx-rcpt-sym-btn {
+    min-height: 44px;
+  }
+
+  .nx-rcpt-color-dot {
+    width: 28px;
+    height: 28px;
+  }
+
   .nx-grp-add-toggle,
   .nx-grp-add-item,
   .nx-grp-member-row {
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .nx-grp-side-confirm-btns {
     flex-wrap: wrap;
+  }
+
+  .dash-dm-pin-btn {
+    display: none;
+  }
+
+  .nx-dm-menu-backdrop {
+    background: rgba(0, 0, 0, 0.72);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .nx-dm-menu {
+    position: static;
+    width: 100%;
+    max-width: 560px;
+    border-radius: 16px 16px 0 0;
+    border-bottom: none;
+    padding: 10px 12px max(16px, env(safe-area-inset-bottom));
+    background: #000000;
+  }
+
+  .nx-dm-menu-item {
+    height: 48px;
+    font-size: 14px;
+  }
+
+  /* Desktop parity: TOFU warning banner, receipt alignment, hover toolbar guard, modal soft-keyboard scroll & touch targets */
+  .dash-fdm-banner--warn {
+    background: #141005;
+    border-bottom: 1px solid rgba(250, 204, 21, 0.32);
+  }
+
+  .dash-fdm-banner--warn .dash-fdm-banner-copy strong {
+    color: #fde68a;
+  }
+
+  .dash-dm-sidebar-receipt {
+    flex-shrink: 0;
+    margin-right: 3px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .dash-dm-gutter-status.is-interactive {
+    min-height: 28px;
+  }
+
+  .dash-kb-toolbar {
+    display: none;
+  }
+
+  .ngd-card,
+  .dash-recovery-modal,
+  .modal-card {
+    max-height: 88dvh;
+    overflow-y: auto;
+  }
+
+  .nx-toast-main {
+    min-height: 44px;
+  }
+
+  .att-lightbox-btn {
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
   }
 }

@@ -97,15 +97,22 @@ export async function sendDeviceHeartbeat(): Promise<{ revoked: boolean }> {
 export async function listConnectedDevices(): Promise<ConnectedDevice[]> {
   const user = auth.currentUser;
   if (!user || !AUTH_API_URL) return [];
-  const idToken = await user.getIdToken();
-  const resp = await fetch(`${AUTH_API_URL}/api/auth/devices`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
-  if (!resp.ok) {
-    throw new Error("Could not load connected devices.");
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
+  try {
+    const idToken = await user.getIdToken();
+    const resp = await fetch(`${AUTH_API_URL}/api/auth/devices`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error("Could not load connected devices.");
+    }
+    const data = (await resp.json().catch(() => ({}))) as { devices?: ConnectedDevice[] };
+    return Array.isArray(data.devices) ? data.devices : [];
+  } finally {
+    window.clearTimeout(timer);
   }
-  const data = (await resp.json().catch(() => ({}))) as { devices?: ConnectedDevice[] };
-  return Array.isArray(data.devices) ? data.devices : [];
 }
 
 export async function renameConnectedDevice(deviceId: string, name: string): Promise<string> {
@@ -113,49 +120,63 @@ export async function renameConnectedDevice(deviceId: string, name: string): Pro
   if (!user || !AUTH_API_URL) {
     throw new Error("Sign in again to rename this device.");
   }
-  const idToken = await user.getIdToken();
-  const resp = await fetch(
-    `${AUTH_API_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`,
-    {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ name: name.trim().slice(0, 48) }),
-    }
-  );
-  const data = (await resp.json().catch(() => ({}))) as { name?: string; error?: string };
-  if (!resp.ok) {
-    throw new Error(
-      toUserErrorMessage(
-        data.error ? new Error(data.error) : null,
-        "Could not rename device."
-      )
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
+  try {
+    const idToken = await user.getIdToken();
+    const resp = await fetch(
+      `${AUTH_API_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ name: name.trim().slice(0, 48) }),
+        signal: controller.signal,
+      }
     );
+    const data = (await resp.json().catch(() => ({}))) as { name?: string; error?: string };
+    if (!resp.ok) {
+      throw new Error(
+        toUserErrorMessage(
+          data.error ? new Error(data.error) : null,
+          "Could not rename device."
+        )
+      );
+    }
+    return data.name || name.trim();
+  } finally {
+    window.clearTimeout(timer);
   }
-  return data.name || name.trim();
 }
 
 export async function revokeConnectedDevice(deviceId: string): Promise<void> {
   const user = auth.currentUser;
   if (!user || !AUTH_API_URL) return;
-  const idToken = await user.getIdToken();
-  const resp = await fetch(
-    `${AUTH_API_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`,
-    {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${idToken}` },
-    }
-  );
-  if (!resp.ok) {
-    const data = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(
-      toUserErrorMessage(
-        data.error ? new Error(data.error) : null,
-        "Could not disconnect device."
-      )
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), HEARTBEAT_TIMEOUT_MS);
+  try {
+    const idToken = await user.getIdToken();
+    const resp = await fetch(
+      `${AUTH_API_URL}/api/auth/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: controller.signal,
+      }
     );
+    if (!resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(
+        toUserErrorMessage(
+          data.error ? new Error(data.error) : null,
+          "Could not disconnect device."
+        )
+      );
+    }
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -172,6 +193,12 @@ export function startDeviceSessionHeartbeat(onRevoked: () => void): () => void {
     void sendDeviceHeartbeat()
       .then((res) => {
         if (!disposed && res.revoked) {
+          // Rotate local device ID on revoke so signing back in on this device never loops.
+          try {
+            localStorage.removeItem(DEVICE_ID_KEY);
+          } catch {
+            // ignore storage errors
+          }
           onRevoked();
         }
       })

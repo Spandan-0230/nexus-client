@@ -78,8 +78,9 @@ export function AccountSettingsModal({
   const [showEmailPw, setShowEmailPw] = useState(false);
   const [emailOtpDigits, setEmailOtpDigits] = useState<string[]>(EMPTY_OTP);
   const [emailStep, setEmailStep] = useState<"request" | "verify">("request");
-  const [emailResendCountdown, setEmailResendCountdown] = useState(0);
-  const [emailOtpExpiresSecs, setEmailOtpExpiresSecs] = useState(0);
+  const [emailResendEndsAt, setEmailResendEndsAt] = useState(0);
+  const [emailExpiresEndsAt, setEmailExpiresEndsAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [emailResending, setEmailResending] = useState(false);
   const [emailSubmitting, setEmailSubmitting] = useState(false);
   const [emailFeedback, setEmailFeedback] = useState<{
@@ -87,19 +88,20 @@ export function AccountSettingsModal({
     text: string;
   } | null>(null);
 
+  const emailResendCountdown = Math.max(0, Math.ceil((emailResendEndsAt - nowMs) / 1000));
+  const emailOtpExpiresSecs = Math.max(0, Math.ceil((emailExpiresEndsAt - nowMs) / 1000));
   const emailOtp = emailOtpDigits.join("");
   const pwStrength = evaluatePasswordStrength(nextPassword);
   const busy = unameSubmitting || pwSubmitting || resetEmailBusy || emailSubmitting || emailResending;
 
   useEffect(() => {
     if (tab !== "email" || emailStep !== "verify") return;
-    if (emailResendCountdown <= 0 && emailOtpExpiresSecs <= 0) return;
+    if (emailResendEndsAt <= Date.now() && emailExpiresEndsAt <= Date.now()) return;
     const timer = window.setInterval(() => {
-      setEmailResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-      setEmailOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [tab, emailStep, emailResendCountdown > 0, emailOtpExpiresSecs > 0]);
+  }, [tab, emailStep, emailResendEndsAt, emailExpiresEndsAt]);
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
@@ -108,8 +110,8 @@ export function AccountSettingsModal({
         if (!busy) onClose();
       }
     };
-    window.addEventListener("keydown", handleEsc);
-    return () => window.removeEventListener("keydown", handleEsc);
+    window.addEventListener("keydown", handleEsc, true);
+    return () => window.removeEventListener("keydown", handleEsc, true);
   }, [onClose, busy]);
 
   // Live username availability check
@@ -142,6 +144,7 @@ export function AccountSettingsModal({
 
   const handleUsernameSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setUnameSubmitting(true);
     setUnameFeedback(null);
     try {
@@ -164,7 +167,15 @@ export function AccountSettingsModal({
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setPwFeedback(null);
+    if (nextPassword.length < MIN_PASSWORD_LENGTH) {
+      setPwFeedback({
+        kind: "error",
+        text: `New password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
+      });
+      return;
+    }
     if (nextPassword !== confirmPassword) {
       setPwFeedback({ kind: "error", text: "New passwords do not match." });
       return;
@@ -187,6 +198,7 @@ export function AccountSettingsModal({
   };
 
   const handleSendResetLink = async () => {
+    if (busy) return;
     setResetEmailBusy(true);
     setPwFeedback(null);
     setUnameFeedback(null);
@@ -208,19 +220,23 @@ export function AccountSettingsModal({
   };
 
   const handleEmailResend = async () => {
-    if (emailResendCountdown > 0 || emailResending || emailSubmitting) return;
+    if (emailResendCountdown > 0 || busy) return;
     const trimmed = newEmail.trim().toLowerCase();
     setEmailResending(true);
     setEmailFeedback(null);
     try {
       const res = await requestEmailChangeOtp(trimmed, emailPw);
+      const t = Date.now();
       setEmailOtpDigits(EMPTY_OTP);
-      setEmailResendCountdown(res.resendAfterSecs);
-      setEmailOtpExpiresSecs(res.expiresInSecs ?? 600);
+      setNowMs(t);
+      setEmailResendEndsAt(t + res.resendAfterSecs * 1000);
+      setEmailExpiresEndsAt(t + (res.expiresInSecs ?? 600) * 1000);
       setEmailFeedback({ kind: "info", text: `New 6-digit code sent to ${res.email}.` });
     } catch (e2) {
       if (e2 instanceof AuthApiError && typeof e2.retryAfterSecs === "number") {
-        setEmailResendCountdown(e2.retryAfterSecs);
+        const t = Date.now();
+        setNowMs(t);
+        setEmailResendEndsAt(t + e2.retryAfterSecs * 1000);
       }
       setEmailFeedback({
         kind: "error",
@@ -236,6 +252,7 @@ export function AccountSettingsModal({
 
   const handleEmailChangeSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setEmailFeedback(null);
     const trimmed = newEmail.trim().toLowerCase();
     const err = validateEmailFormat(trimmed);
@@ -251,17 +268,19 @@ export function AccountSettingsModal({
     try {
       if (emailStep === "request") {
         const res = await requestEmailChangeOtp(trimmed, emailPw);
+        const t = Date.now();
         setEmailOtpDigits(EMPTY_OTP);
-        setEmailResendCountdown(res.resendAfterSecs);
-        setEmailOtpExpiresSecs(res.expiresInSecs ?? 600);
+        setNowMs(t);
+        setEmailResendEndsAt(t + res.resendAfterSecs * 1000);
+        setEmailExpiresEndsAt(t + (res.expiresInSecs ?? 600) * 1000);
         setEmailStep("verify");
         setEmailFeedback({ kind: "info", text: res.message });
       } else {
         const updated = await confirmEmailChange(trimmed, emailPw, emailOtp);
         onProfileUpdated(updated);
         setEmailOtpDigits(EMPTY_OTP);
-        setEmailResendCountdown(0);
-        setEmailOtpExpiresSecs(0);
+        setEmailResendEndsAt(0);
+        setEmailExpiresEndsAt(0);
         setEmailPw("");
         setNewEmail("");
         setEmailStep("request");
@@ -270,7 +289,9 @@ export function AccountSettingsModal({
     } catch (e2) {
       if (e2 instanceof AuthApiError) {
         if (typeof e2.retryAfterSecs === "number") {
-          setEmailResendCountdown(e2.retryAfterSecs);
+          const t = Date.now();
+          setNowMs(t);
+          setEmailResendEndsAt(t + e2.retryAfterSecs * 1000);
         }
         if (e2.code === "otp-invalid") {
           setEmailOtpDigits(EMPTY_OTP);
@@ -280,8 +301,8 @@ export function AccountSettingsModal({
           e2.code === "otp-missing"
         ) {
           setEmailOtpDigits(EMPTY_OTP);
-          setEmailOtpExpiresSecs(0);
-          setEmailResendCountdown(0);
+          setEmailExpiresEndsAt(0);
+          setEmailResendEndsAt(0);
         }
       }
       setEmailFeedback({
@@ -505,8 +526,8 @@ export function AccountSettingsModal({
                   if (emailStep === "verify") {
                     setEmailStep("request");
                     setEmailOtpDigits(EMPTY_OTP);
-                    setEmailResendCountdown(0);
-                    setEmailOtpExpiresSecs(0);
+                    setEmailResendEndsAt(0);
+                    setEmailExpiresEndsAt(0);
                     setEmailFeedback(null);
                   } else {
                     onClose();
@@ -570,6 +591,7 @@ export function AccountSettingsModal({
                   autoComplete="username"
                   placeholder="new_username"
                   maxLength={20}
+                  disabled={busy}
                   value={newUsername}
                   onChange={(e) => {
                     setNewUsername(e.target.value);
@@ -596,6 +618,7 @@ export function AccountSettingsModal({
                     type={showUnamePw ? "text" : "password"}
                     autoComplete="current-password"
                     placeholder="Enter your password"
+                    disabled={busy}
                     value={unamePassword}
                     onChange={(e) => {
                       setUnamePassword(e.target.value);
@@ -682,6 +705,7 @@ export function AccountSettingsModal({
                       type={showCurrPw ? "text" : "password"}
                       autoComplete="current-password"
                       placeholder="Current password"
+                      disabled={busy}
                       value={currPassword}
                       onChange={(e) => {
                         setCurrPassword(e.target.value);
@@ -717,6 +741,7 @@ export function AccountSettingsModal({
                       type={showNextPw ? "text" : "password"}
                       autoComplete="new-password"
                       placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+                      disabled={busy}
                       value={nextPassword}
                       onChange={(e) => {
                         setNextPassword(e.target.value);
@@ -760,6 +785,7 @@ export function AccountSettingsModal({
                       type={showNextPw ? "text" : "password"}
                       autoComplete="new-password"
                       placeholder="Re-enter new password"
+                      disabled={busy}
                       value={confirmPassword}
                       onChange={(e) => {
                         setConfirmPassword(e.target.value);

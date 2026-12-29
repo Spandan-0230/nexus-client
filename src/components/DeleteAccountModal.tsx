@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, AtSign, Eye, EyeOff, RefreshCw, Trash2, X } from "lucide-react";
 import {
   AuthApiError,
@@ -36,15 +37,18 @@ export function DeleteAccountModal({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [otpDigits, setOtpDigits] = useState<string[]>(EMPTY_OTP);
-  const [resendCountdown, setResendCountdown] = useState(0);
-  const [otpExpiresSecs, setOtpExpiresSecs] = useState(0);
+  const [resendEndsAt, setResendEndsAt] = useState(0);
+  const [expiresEndsAt, setExpiresEndsAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
   const [resetEmailBusy, setResetEmailBusy] = useState(false);
   const [resending, setResending] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
 
+  const resendCountdown = Math.max(0, Math.ceil((resendEndsAt - nowMs) / 1000));
+  const otpExpiresSecs = Math.max(0, Math.ceil((expiresEndsAt - nowMs) / 1000));
   const otpValue = otpDigits.join("");
-  const busy = submitting || resetEmailBusy;
+  const busy = submitting || resetEmailBusy || resending;
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
@@ -53,29 +57,31 @@ export function DeleteAccountModal({
         if (!busy) onClose();
       }
     };
-    window.addEventListener("keydown", handleEsc);
-    return () => window.removeEventListener("keydown", handleEsc);
+    window.addEventListener("keydown", handleEsc, true);
+    return () => window.removeEventListener("keydown", handleEsc, true);
   }, [onClose, busy]);
 
   useEffect(() => {
     if (step !== "otp") return;
-    if (resendCountdown <= 0 && otpExpiresSecs <= 0) return;
+    if (resendEndsAt <= Date.now() && expiresEndsAt <= Date.now()) return;
     const timer = window.setInterval(() => {
-      setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-      setOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [step, resendCountdown > 0, otpExpiresSecs > 0]);
+  }, [step, resendEndsAt, expiresEndsAt]);
 
   const handleSendOtp = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy || !password) return;
     setSubmitting(true);
     setFeedback(null);
     try {
       const dispatch = await requestAccountDeletionOtp(password);
+      const t = Date.now();
       setOtpDigits(EMPTY_OTP);
-      setResendCountdown(dispatch.resendAfterSecs);
-      setOtpExpiresSecs(dispatch.expiresInSecs);
+      setNowMs(t);
+      setResendEndsAt(t + dispatch.resendAfterSecs * 1000);
+      setExpiresEndsAt(t + dispatch.expiresInSecs * 1000);
       setStep("otp");
       setFeedback({
         kind: "info",
@@ -83,7 +89,9 @@ export function DeleteAccountModal({
       });
     } catch (err) {
       if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
-        setResendCountdown(err.retryAfterSecs);
+        const t = Date.now();
+        setNowMs(t);
+        setResendEndsAt(t + err.retryAfterSecs * 1000);
       }
       setFeedback({
         kind: "error",
@@ -95,6 +103,7 @@ export function DeleteAccountModal({
   };
 
   const handleSendPasswordSetupEmail = async () => {
+    if (busy) return;
     setResetEmailBusy(true);
     setFeedback(null);
     try {
@@ -111,21 +120,25 @@ export function DeleteAccountModal({
   };
 
   const handleResend = async () => {
-    if (resendCountdown > 0 || resending || submitting) return;
+    if (resendCountdown > 0 || busy) return;
     setResending(true);
     setFeedback(null);
     try {
       const dispatch = await requestAccountDeletionOtp(password);
+      const t = Date.now();
       setOtpDigits(EMPTY_OTP);
-      setResendCountdown(dispatch.resendAfterSecs);
-      setOtpExpiresSecs(dispatch.expiresInSecs);
+      setNowMs(t);
+      setResendEndsAt(t + dispatch.resendAfterSecs * 1000);
+      setExpiresEndsAt(t + dispatch.expiresInSecs * 1000);
       setFeedback({
         kind: "info",
         text: `New 6-digit code sent to ${dispatch.email}.`,
       });
     } catch (err) {
       if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
-        setResendCountdown(err.retryAfterSecs);
+        const t = Date.now();
+        setNowMs(t);
+        setResendEndsAt(t + err.retryAfterSecs * 1000);
       }
       setFeedback({
         kind: "error",
@@ -138,6 +151,7 @@ export function DeleteAccountModal({
 
   const handleConfirmDelete = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy || otpValue.length < 6) return;
     setSubmitting(true);
     setFeedback(null);
     try {
@@ -153,8 +167,8 @@ export function DeleteAccountModal({
           err.code === "otp-missing"
         ) {
           setOtpDigits(EMPTY_OTP);
-          setOtpExpiresSecs(0);
-          setResendCountdown(0);
+          setExpiresEndsAt(0);
+          setResendEndsAt(0);
         }
       }
       setFeedback({
@@ -165,7 +179,7 @@ export function DeleteAccountModal({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
@@ -229,6 +243,7 @@ export function DeleteAccountModal({
                     autoComplete="current-password"
                     placeholder="Enter your password"
                     autoFocus
+                    disabled={busy}
                     value={password}
                     onChange={(e) => {
                       setPassword(e.target.value);
@@ -391,6 +406,7 @@ export function DeleteAccountModal({
           </form>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

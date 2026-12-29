@@ -18,7 +18,6 @@ import {
   Bell,
   BellOff,
   Check,
-  CheckCheck,
   Clock,
   Copy,
   CornerUpLeft,
@@ -57,6 +56,7 @@ import {
   toggleMessageReaction,
   type ConversationSummary,
 } from "../services/dmService";
+import { isAndroidClient } from "../services/deviceSessionService";
 import { startBatchDownload } from "../services/downloadManager";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
@@ -65,7 +65,11 @@ import {
   removeOutboxMessage,
 } from "../services/offlineOutbox";
 import { setActiveConversationId } from "../services/notificationService";
-import { usePrivacyPrefs } from "../services/privacyService";
+import {
+  isGutterReceiptSymbol,
+  usePrivacyPrefs,
+  type ReceiptStateKey,
+} from "../services/privacyService";
 import {
   clearGroupTypingState,
   deleteGroupMessage,
@@ -95,6 +99,7 @@ import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem
 import { MessageReactionsBar, QuickReactStrip, useThreadReactions } from "./MessageReactions";
 import { MultiSelectBar } from "./MultiSelectBar";
 import { emitUiHint } from "./NotificationToast";
+import { GroupReceiptPopoverContent, ReceiptMark } from "./ReceiptMark";
 import { RichMessageBody } from "./RichMessageBody";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 
@@ -270,6 +275,8 @@ export function GroupDmView({
   const latestMsgMsRef = useRef(0);
   const groupLoadErrorRef = useRef(false);
   const uploadingRef = useRef(false);
+  const readReceiptsEnabledRef = useRef(privacyPrefs.readReceiptsEnabled);
+  readReceiptsEnabledRef.current = privacyPrefs.readReceiptsEnabled;
   const renameHandledRef = useRef(false);
   const prevTailIdRef = useRef<string | null>(null);
   const prevTypingCountRef = useRef(0);
@@ -378,22 +385,22 @@ export function GroupDmView({
 
   useEffect(() => {
     if (!muteOpen) return;
-    const onDown = (e: globalThis.MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (muteWrapRef.current && muteWrapRef.current.contains(e.target as Node)) return;
       setMuteOpen(false);
     };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
   }, [muteOpen]);
 
   useEffect(() => {
     if (!openReceiptId) return;
-    const onDown = (e: globalThis.MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (receiptPopWrapRef.current && receiptPopWrapRef.current.contains(e.target as Node)) return;
       setOpenReceiptId(null);
     };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
   }, [openReceiptId]);
 
   useEffect(() => {
@@ -425,12 +432,16 @@ export function GroupDmView({
   // Mark group read when tab/app returns to foreground, gains focus, reconnects, or resumes on Android.
   useEffect(() => {
     const syncReadIfNeeded = () => {
-      if (document.hidden || latestMsgMsRef.current <= 0) return;
+      const isVisible = !document.hidden && document.visibilityState === "visible";
+      const isFocused =
+        isVisible && (isAndroidClient() || typeof document.hasFocus !== "function" || document.hasFocus());
+      if (!isFocused || latestMsgMsRef.current <= 0) return;
       const g = groupRef.current;
       const myServerRead = privacyPrefs.readReceiptsEnabled
         ? (g.lastReadAt?.[myUid] ?? 0)
         : (g.lastDeliveredAt?.[myUid] ?? 0);
-      if (latestMsgMsRef.current > Math.min(lastReadRef.current, myServerRead)) {
+      const readWatermark = Math.max(lastReadRef.current, myServerRead);
+      if (latestMsgMsRef.current > readWatermark) {
         lastReadRef.current = latestMsgMsRef.current;
         markGroupRead(myUid, group.id, latestMsgMsRef.current);
       }
@@ -536,21 +547,24 @@ export function GroupDmView({
     };
   }, [myUid, vaultKey, group.id]);
 
-  // Keep hover reaction popover open while interacting with it (fix mousedown race)
+  // Keep hover reaction popover open while interacting with it (pointerdown works on desktop & touch)
   useEffect(() => {
     if (!reactPopId) return;
-    const onDown = (e: globalThis.MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (reactPopRef.current && reactPopRef.current.contains(e.target as Node)) return;
       setReactPopId(null);
     };
     const onEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setReactPopId(null);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setReactPopId(null);
+      }
     };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onEsc);
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onEsc, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onEsc, true);
     };
   }, [reactPopId]);
 
@@ -558,7 +572,7 @@ export function GroupDmView({
   useEffect(() => {
     if (!menuState) return;
     const close = () => setMenuState(null);
-    const handleDown = (e: globalThis.MouseEvent) => {
+    const handleDown = (e: PointerEvent) => {
       if (
         !menuState.asSheet &&
         contextMenuRef.current &&
@@ -568,14 +582,17 @@ export function GroupDmView({
       }
     };
     const handleEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setMenuState(null);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMenuState(null);
+      }
     };
-    window.addEventListener("mousedown", handleDown);
-    window.addEventListener("keydown", handleEsc);
+    window.addEventListener("pointerdown", handleDown);
+    window.addEventListener("keydown", handleEsc, true);
     window.addEventListener("resize", close);
     return () => {
-      window.removeEventListener("mousedown", handleDown);
-      window.removeEventListener("keydown", handleEsc);
+      window.removeEventListener("pointerdown", handleDown);
+      window.removeEventListener("keydown", handleEsc, true);
       window.removeEventListener("resize", close);
     };
   }, [menuState]);
@@ -606,6 +623,10 @@ export function GroupDmView({
       groupRef.current,
       (list) => {
         setMessages(list);
+        if (groupLoadErrorRef.current) {
+          groupLoadErrorRef.current = false;
+          setError(null);
+        }
         const confirmed = new Set(list.map((m) => m.id));
         setOptimisticMsgs((prev) => {
           const remaining: GroupMessage[] = [];
@@ -649,11 +670,19 @@ export function GroupDmView({
             curGroup.myWrappedKey
           );
         }
-        const newest = list[list.length - 1]?.createdAtMs ?? 0;
-        if (newest > latestMsgMsRef.current) latestMsgMsRef.current = newest;
-        if (newest > lastReadRef.current && !document.hidden) {
-          lastReadRef.current = newest;
-          markGroupRead(myUid, group.id, newest);
+        const lastIncoming = [...list].reverse().find((m) => m.authorUid !== myUid);
+        const newestIncomingMs = lastIncoming?.createdAtMs ?? 0;
+        if (newestIncomingMs > latestMsgMsRef.current) latestMsgMsRef.current = newestIncomingMs;
+        const isVisible = !document.hidden && document.visibilityState === "visible";
+        const isFocused =
+          isVisible && (isAndroidClient() || typeof document.hasFocus !== "function" || document.hasFocus());
+        const myServerRead = readReceiptsEnabledRef.current
+          ? (curGroup.lastReadAt?.[myUid] ?? 0)
+          : (curGroup.lastDeliveredAt?.[myUid] ?? 0);
+        const readWatermark = Math.max(lastReadRef.current, myServerRead);
+        if (newestIncomingMs > readWatermark && isFocused) {
+          lastReadRef.current = newestIncomingMs;
+          markGroupRead(myUid, group.id, newestIncomingMs);
         }
       },
       (err) => {
@@ -847,7 +876,7 @@ export function GroupDmView({
     : [];
 
   const deletableSelected = selectedMessages.filter(
-    (m) => m.authorUid === myUid || (isCreator && isSyncedMsg(m))
+    (m) => (m.authorUid === myUid || isCreator) && isSyncedMsg(m)
   );
 
   const buildSelectedBundleText = () => {
@@ -859,10 +888,11 @@ export function GroupDmView({
     }
     return selectedMessages
       .map((m) => {
+        const friend = friends.find((f) => f.peerUid === m.authorUid);
         const who =
           m.authorUid === myUid
             ? myDisplayName
-            : group.memberProfiles[m.authorUid]?.username || "Member";
+            : friend?.nickname?.trim() || group.memberProfiles[m.authorUid]?.username || "Member";
         return `[${m.timestamp}] ${who}: ${m.text.trim() || (m.attachments?.map((a) => a.name).join(", ") ?? "")}`;
       })
       .join("\n");
@@ -1004,20 +1034,22 @@ export function GroupDmView({
   }, [mergedMessages]);
 
   const peerMaxDeliveredAt = useMemo(() => {
+    const memberSet = new Set(group.memberUids);
     let max = 0;
     for (const [uid, ts] of Object.entries(group.lastDeliveredAt ?? {})) {
-      if (uid !== myUid && typeof ts === "number" && ts > max) max = ts;
+      if (uid !== myUid && memberSet.has(uid) && typeof ts === "number" && ts > max) max = ts;
     }
     return max;
-  }, [group.lastDeliveredAt, myUid]);
+  }, [group.lastDeliveredAt, group.memberUids, myUid]);
 
   const peerMaxReadAt = useMemo(() => {
+    const memberSet = new Set(group.memberUids);
     let max = 0;
     for (const [uid, ts] of Object.entries(group.lastReadAt ?? {})) {
-      if (uid !== myUid && typeof ts === "number" && ts > max) max = ts;
+      if (uid !== myUid && memberSet.has(uid) && typeof ts === "number" && ts > max) max = ts;
     }
     return max;
-  }, [group.lastReadAt, myUid]);
+  }, [group.lastReadAt, group.memberUids, myUid]);
 
   const addFiles = (files: FileList | File[]) => {
     const arr = Array.from(files);
@@ -1141,7 +1173,7 @@ export function GroupDmView({
     msg: GroupMessage,
     isRead: boolean,
     isDelivered: boolean,
-    groupedBadge = false
+    placement: "right" | "right-time-only" | "gutter"
   ) => {
     const others = group.memberUids.filter((u) => u !== myUid);
     const readMembers = privacyPrefs.readReceiptsEnabled
@@ -1158,131 +1190,109 @@ export function GroupDmView({
       .sort((a, b) => b.ts - a.ts);
     const delSet = new Set(deliveredMembers.map((e) => e.uid));
     const pendingMembers = others.filter((uid) => !readSet.has(uid) && !delSet.has(uid));
+    const rcptState: ReceiptStateKey = isRead ? "read" : isDelivered ? "delivered" : "sent";
+    const key = placement === "gutter" ? `${msg.id}:gutter` : msg.id;
+    const isOpen = openReceiptId === key;
+    const stateLabel = isRead ? "Read" : isDelivered ? "Delivered" : "Sent";
+
+    if (placement === "gutter") {
+      return (
+        <span
+          ref={isOpen ? receiptPopWrapRef : undefined}
+          className={`dash-dm-gutter-status nx-grp-receipt-wrap is-gutter is-interactive is-${rcptState} ${isOpen ? "is-open" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-expanded={isOpen}
+          aria-label={`${stateLabel} details`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpenReceiptId((cur) => (cur === key ? null : key));
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpenReceiptId((cur) => (cur === key ? null : key));
+            } else if (e.key === "Escape" && isOpen) {
+              e.stopPropagation();
+              setOpenReceiptId(null);
+            }
+          }}
+        >
+          <ReceiptMark
+            state={rcptState}
+            config={privacyPrefs.receiptConfig}
+            context="gutter"
+          />
+          <div
+            className="nx-grp-receipt-pop is-from-left"
+            role="tooltip"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <GroupReceiptPopoverContent
+              readReceiptsEnabled={privacyPrefs.readReceiptsEnabled}
+              totalOthers={others.length}
+              readMembers={readMembers}
+              deliveredMembers={deliveredMembers}
+              pendingMembers={pendingMembers}
+              sentAtMs={msg.createdAtMs}
+              receiptConfig={privacyPrefs.receiptConfig}
+              memberName={memberName}
+              memberAvatar={memberAvatar}
+              formatTime={formatReceiptTime}
+            />
+          </div>
+        </span>
+      );
+    }
 
     return (
       <span
-        ref={openReceiptId === msg.id ? receiptPopWrapRef : undefined}
-        className={`nx-grp-receipt-wrap nx-grp-status-grouped ${openReceiptId === msg.id ? "is-open" : ""}`}
+        ref={isOpen ? receiptPopWrapRef : undefined}
+        className={`nx-grp-receipt-wrap nx-grp-status-grouped ${isOpen ? "is-open" : ""}`}
         role="button"
         tabIndex={0}
-        aria-expanded={openReceiptId === msg.id}
-        aria-label={isRead ? "Read info" : isDelivered ? "Delivered info" : "Sent info"}
+        aria-expanded={isOpen}
+        aria-label={`${stateLabel} info`}
         onClick={(e) => {
           e.stopPropagation();
-          setOpenReceiptId((cur) => (cur === msg.id ? null : msg.id));
+          setOpenReceiptId((cur) => (cur === key ? null : key));
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             e.stopPropagation();
-            setOpenReceiptId((cur) => (cur === msg.id ? null : msg.id));
-          } else if (e.key === "Escape" && openReceiptId === msg.id) {
+            setOpenReceiptId((cur) => (cur === key ? null : key));
+          } else if (e.key === "Escape" && isOpen) {
             e.stopPropagation();
             setOpenReceiptId(null);
           }
         }}
       >
         <span className="dash-row-time">{msg.timestamp}</span>
-        <span
-          className={`dash-msg-status ${isRead ? "is-read" : isDelivered ? "is-delivered" : "is-sent"}`}
-        >
-          {privacyPrefs.readReceiptStyle === "dots" ||
-          privacyPrefs.readReceiptStyle === "line" ? (
-            !groupedBadge ? (
-              <span
-                className={`nx-receipt-inline-mark is-${privacyPrefs.readReceiptStyle} ${
-                  isRead ? "is-read" : isDelivered ? "is-delivered" : "is-sent"
-                }`}
-                aria-hidden="true"
-              />
-            ) : null
-          ) : isRead || isDelivered ? (
-            <CheckCheck size={12} strokeWidth={2.1} />
-          ) : (
-            <Check size={12} strokeWidth={2.1} />
-          )}
-        </span>
+        {placement === "right" && (
+          <span className={`dash-msg-status is-${rcptState}`}>
+            <ReceiptMark
+              state={rcptState}
+              config={privacyPrefs.receiptConfig}
+              context="inline"
+              size={12}
+            />
+          </span>
+        )}
         <div className="nx-grp-receipt-pop" role="tooltip" onClick={(e) => e.stopPropagation()}>
-          <div className="nx-grp-receipt-sec">
-            <div className="nx-grp-receipt-head is-read">
-              <span className="nx-grp-receipt-head-left">
-                <CheckCheck size={12} strokeWidth={2.2} />
-                <span>Read by</span>
-              </span>
-              <span className="nx-grp-receipt-count">
-                {privacyPrefs.readReceiptsEnabled ? readMembers.length : "Off"}
-              </span>
-            </div>
-            {!privacyPrefs.readReceiptsEnabled ? (
-              <span className="nx-grp-receipt-empty">Mutual read receipts disabled</span>
-            ) : readMembers.length === 0 ? (
-              <span className="nx-grp-receipt-empty">None yet</span>
-            ) : (
-              readMembers.map((m) => (
-                <div key={m.uid} className="nx-grp-receipt-row">
-                  <Avatar
-                    src={memberAvatar(m.uid)}
-                    label={memberName(m.uid)}
-                    className="dash-avatar dash-avatar--xs dash-avatar--on-black"
-                  />
-                  <span className="nx-grp-receipt-name">{memberName(m.uid)}</span>
-                  <span className="nx-grp-receipt-time">{formatReceiptTime(m.ts)}</span>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="nx-grp-receipt-sec">
-            <div className="nx-grp-receipt-head is-delivered">
-              <span className="nx-grp-receipt-head-left">
-                <CheckCheck size={12} strokeWidth={2.2} />
-                <span>Delivered to</span>
-              </span>
-              <span className="nx-grp-receipt-count">{deliveredMembers.length}</span>
-            </div>
-            {deliveredMembers.length === 0 ? (
-              <span className="nx-grp-receipt-empty">
-                {readMembers.length === others.length && others.length > 0 ? "All read" : "None yet"}
-              </span>
-            ) : (
-              deliveredMembers.map((m) => (
-                <div key={m.uid} className="nx-grp-receipt-row">
-                  <Avatar
-                    src={memberAvatar(m.uid)}
-                    label={memberName(m.uid)}
-                    className="dash-avatar dash-avatar--xs dash-avatar--on-black"
-                  />
-                  <span className="nx-grp-receipt-name">{memberName(m.uid)}</span>
-                  <span className="nx-grp-receipt-time">{formatReceiptTime(m.ts)}</span>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="nx-grp-receipt-sec">
-            <div className="nx-grp-receipt-head">
-              <span className="nx-grp-receipt-head-left">
-                <Check size={11.5} strokeWidth={2.2} />
-                <span>Sent · Pending</span>
-              </span>
-              <span className="nx-grp-receipt-count">{pendingMembers.length}</span>
-            </div>
-            {pendingMembers.length === 0 ? (
-              <span className="nx-grp-receipt-empty">Sent {formatReceiptTime(msg.createdAtMs)}</span>
-            ) : (
-              pendingMembers.map((uid) => (
-                <div key={uid} className="nx-grp-receipt-row">
-                  <Avatar
-                    src={memberAvatar(uid)}
-                    label={memberName(uid)}
-                    className="dash-avatar dash-avatar--xs dash-avatar--on-black"
-                  />
-                  <span className="nx-grp-receipt-name">{memberName(uid)}</span>
-                  <span className="nx-grp-receipt-time">Pending</span>
-                </div>
-              ))
-            )}
-          </div>
+          <GroupReceiptPopoverContent
+            readReceiptsEnabled={privacyPrefs.readReceiptsEnabled}
+            totalOthers={others.length}
+            readMembers={readMembers}
+            deliveredMembers={deliveredMembers}
+            pendingMembers={pendingMembers}
+            sentAtMs={msg.createdAtMs}
+            receiptConfig={privacyPrefs.receiptConfig}
+            memberName={memberName}
+            memberAvatar={memberAvatar}
+            formatTime={formatReceiptTime}
+          />
         </div>
       </span>
     );
@@ -1356,7 +1366,6 @@ export function GroupDmView({
         );
         attachments.push(meta);
       }
-      setUploadState(null);
       await sendGroupMessage(
         myUid,
         vaultKey,
@@ -1395,8 +1404,11 @@ export function GroupDmView({
       await removeOutboxMessage(myUid, clientMessageId).catch(() => undefined);
       setOptimisticMsgs((prev) => prev.filter((x) => x.id !== clientMessageId));
     } catch (err) {
-      setUploadState(null);
-      if (!hasFiles && trimmed) {
+      const errText = toUserErrorMessage(err, "");
+      const isNetworkIssue =
+        !navigator.onLine ||
+        /network|connection|offline|unavailable|timed out/i.test(errText);
+      if (!hasFiles && trimmed && isNetworkIssue) {
         await enqueueOutboxMessage(myUid, vaultKey, {
           id: clientMessageId,
           kind: "group",
@@ -1428,10 +1440,11 @@ export function GroupDmView({
         reportMutationError(
           "Send failed",
           err,
-          "Could not send attachment. Please try again."
+          "Could not send message. Please try again."
         );
       }
     } finally {
+      if (hasFiles) setUploadState(null);
       if (!retryMsg && hasFiles) uploadingRef.current = false;
       if (retryMsg) inFlightGroupRetryRef.current.delete(clientMessageId);
     }
@@ -1454,6 +1467,7 @@ export function GroupDmView({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       triggerSubmit();
@@ -1504,11 +1518,13 @@ export function GroupDmView({
   };
 
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
     e.preventDefault();
     dragDepthRef.current += 1;
-    if (e.dataTransfer?.types.includes("Files")) setIsDragging(true);
+    setIsDragging(true);
   };
   const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!isDragging && dragDepthRef.current === 0) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) setIsDragging(false);
@@ -1614,6 +1630,7 @@ export function GroupDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
+            setPendingDelete(null);
             setSelectMode(true);
             setSelectedIds(new Set([msg.id]));
             setMenuState(null);
@@ -1692,7 +1709,7 @@ export function GroupDmView({
             <span>Edit</span>
           </button>
         )}
-        {(isMine || (isCreator && synced)) && (
+        {(isMine && synced || (isCreator && synced) || (!synced && isMine)) && (
           <>
             <div className="dash-popover-divider" />
             <button
@@ -1716,7 +1733,7 @@ export function GroupDmView({
   const handleSelectCapture = (e: ReactMouseEvent<HTMLDivElement>, msgId: string) => {
     if (!selectMode) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest(".nx-select-check")) return;
+    if (target?.closest(".nx-select-check, .dash-inline-delete-bar")) return;
     e.preventDefault();
     e.stopPropagation();
     toggleSelectId(msgId);
@@ -1726,7 +1743,9 @@ export function GroupDmView({
     <div
       className="dash-dm-view dash-fdm-view"
       onDragEnter={handleDragEnter}
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+      }}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
@@ -1916,10 +1935,19 @@ export function GroupDmView({
             <Search size={13} strokeWidth={2} aria-hidden="true" />
             <input
               type="text"
+              autoFocus
               aria-label="Search messages, files, or notes"
               placeholder="Search messages, files, or notes..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setSearchQuery("");
+                  setFilterMode("all");
+                  setSearchOpen(false);
+                }
+              }}
             />
             {searchQuery && (
               <button
@@ -2033,6 +2061,16 @@ export function GroupDmView({
                 peerMaxReadAt >= msg.createdAtMs;
               const isDelivered =
                 isMine && synced && !isRead && peerMaxDeliveredAt >= msg.createdAtMs;
+              const receiptState: ReceiptStateKey = isRead
+                ? "read"
+                : isDelivered
+                  ? "delivered"
+                  : "sent";
+              const showInGutter =
+                isGrouped &&
+                isMine &&
+                synced &&
+                isGutterReceiptSymbol(privacyPrefs.receiptConfig[receiptState].symbol);
 
               return (
                 <div
@@ -2113,36 +2151,8 @@ export function GroupDmView({
                             label={memberName(msg.authorUid)}
                             className="dash-avatar dash-avatar--sm dash-avatar--on-black"
                           />
-                        ) : isMine &&
-                          (privacyPrefs.readReceiptStyle === "dots" ||
-                            privacyPrefs.readReceiptStyle === "line") ? (
-                          <span
-                            className={`dash-dm-gutter-status is-${privacyPrefs.readReceiptStyle} ${
-                              status === "error"
-                                ? "is-error"
-                                : status === "sending"
-                                  ? "is-sending"
-                                  : isRead
-                                    ? "is-read"
-                                    : isDelivered
-                                      ? "is-delivered"
-                                      : "is-sent"
-                            }`}
-                            title={
-                              status === "sending"
-                                ? "Sending..."
-                                : status === "error"
-                                  ? "Failed to send"
-                                  : isRead
-                                    ? "Read"
-                                    : isDelivered
-                                      ? "Delivered"
-                                      : "Sent"
-                            }
-                            aria-label={isRead ? "Read" : isDelivered ? "Delivered" : "Sent"}
-                          >
-                            <span className="dash-dm-gutter-glyph" aria-hidden="true" />
-                          </span>
+                        ) : showInGutter ? (
+                          renderGroupReceipt(msg, isRead, isDelivered, "gutter")
                         ) : (
                           <span className="dash-dm-avatar-spacer" aria-hidden="true" />
                         )}
@@ -2170,6 +2180,7 @@ export function GroupDmView({
                                 value={editDraft}
                                 onChange={(e) => setEditDraft(e.target.value)}
                                 onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                   if (e.key === "Enter" && !e.shiftKey) {
                                     e.preventDefault();
                                     void handleSaveEdit(msg);
@@ -2214,7 +2225,19 @@ export function GroupDmView({
                                     <span className="dash-dm-edited">(edited)</span>
                                   )}
                                 </div>
-                                {isMine && synced && renderGroupReceipt(msg, isRead, isDelivered, isGrouped)}
+                                {!isMine && isGrouped && (
+                                  <span className="dash-dm-gutter-time" aria-hidden="true">
+                                    {msg.timestamp}
+                                  </span>
+                                )}
+                                {isMine &&
+                                  synced &&
+                                  renderGroupReceipt(
+                                    msg,
+                                    isRead,
+                                    isDelivered,
+                                    showInGutter ? "right-time-only" : "right"
+                                  )}
                                 {isMine && status === "sending" && (
                                   <span
                                     className="dash-msg-status dash-msg-status--sending nx-grp-status-grouped"
@@ -2268,11 +2291,13 @@ export function GroupDmView({
                                 className="dash-dm-edit-input"
                                 rows={2}
                                 autoFocus
+                                maxLength={1000}
                                 value={noteDraft}
                                 placeholder="Add private note..."
                                 aria-label="Private note"
                                 onChange={(e) => setNoteDraft(e.target.value)}
                                 onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                   if (e.key === "Enter" && !e.shiftKey) {
                                     e.preventDefault();
                                     void handleSaveNote(msg.id, noteDraft);
@@ -2494,6 +2519,7 @@ export function GroupDmView({
                                 title="Select"
                                 aria-label="Select messages"
                                 onClick={() => {
+                                  setPendingDelete(null);
                                   setSelectMode(true);
                                   setSelectedIds(new Set([msg.id]));
                                 }}
@@ -2501,7 +2527,7 @@ export function GroupDmView({
                                 <ListChecks size={13} strokeWidth={1.9} />
                               </button>
                             </div>
-                            {(isMine || (isCreator && synced)) && (
+                            {(isMine && synced || (isCreator && synced) || (!synced && isMine)) && (
                               <button
                                 type="button"
                                 className="dash-kb-delete"
@@ -2588,7 +2614,13 @@ export function GroupDmView({
               <div className="dash-composer-reply-bar">
                 <div className="dash-composer-reply-info">
                   <Reply size={12} strokeWidth={2} />
-                  <span>Replying to: {replyTarget.snippet}</span>
+                  <span>
+                    Replying to{" "}
+                    <strong>
+                      {replyTarget.authorUid ? memberName(replyTarget.authorUid) : "message"}
+                    </strong>
+                    : {replyTarget.snippet}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -2696,6 +2728,7 @@ export function GroupDmView({
                       aria-label="Insert emoji"
                       aria-expanded={emojiOpen}
                       title="Emoji"
+                      onMouseDown={(e) => e.stopPropagation()}
                       onClick={() => setEmojiOpen((v) => !v)}
                     >
                       <Smile size={17} strokeWidth={1.9} />

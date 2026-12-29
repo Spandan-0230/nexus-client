@@ -19,7 +19,6 @@ import {
   Bell,
   BellOff,
   Check,
-  CheckCheck,
   Clock,
   Copy,
   CornerUpLeft,
@@ -53,6 +52,7 @@ import {
   UserMinus,
   X,
 } from "lucide-react";
+import { toUserErrorMessage } from "../services/authBridge";
 import {
   canEditMessage,
   classifyAttachment,
@@ -62,7 +62,6 @@ import {
   type AttachmentMeta,
   type ReplyRef,
 } from "../services/chatSync";
-import { isFirestoreAssertionError } from "../lib/firebase";
 import {
   acceptRequest,
   blockUser,
@@ -79,6 +78,7 @@ import {
   subscribeConversationMessages,
   toggleMessageReaction,
   togglePinDmMessage,
+  trustPeerNewKey,
   unblockUser,
   uploadEncryptedDmMedia,
   type ConversationSummary,
@@ -87,13 +87,19 @@ import {
 import { MessageReactionsBar, QuickReactStrip, useThreadReactions } from "./MessageReactions";
 import { MultiSelectBar } from "./MultiSelectBar";
 import { startBatchDownload } from "../services/downloadManager";
+import { isAndroidClient } from "../services/deviceSessionService";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
+  clearOutboxThread,
   enqueueOutboxMessage,
   listOutboxMessages,
   removeOutboxMessage,
 } from "../services/offlineOutbox";
-import { usePrivacyPrefs } from "../services/privacyService";
+import {
+  isGutterReceiptSymbol,
+  usePrivacyPrefs,
+  type ReceiptStateKey,
+} from "../services/privacyService";
 import {
   setActiveConversationId,
 } from "../services/notificationService";
@@ -104,6 +110,7 @@ import { Avatar } from "./Avatar";
 import { EmojiPicker } from "./EmojiPicker";
 import { MessageGestureItem, type MessageMenuCoords } from "./MessageGestureItem";
 import { emitUiHint } from "./NotificationToast";
+import { FriendReceiptPopoverContent, ReceiptMark } from "./ReceiptMark";
 import { RichMessageBody } from "./RichMessageBody";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 
@@ -153,42 +160,16 @@ function isCompactViewport(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
 }
 
-function isAndroidNative(): boolean {
-  if (typeof window === "undefined") return false;
-  const win = window as unknown as { NexusAndroidAuth?: { isAvailable?: () => boolean } };
-  if (win.NexusAndroidAuth) return true;
-  return typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
-}
-
 function isConversationVisibleForRead(): boolean {
   if (typeof document === "undefined") return false;
   const isVisible = !document.hidden && document.visibilityState === "visible";
   if (!isVisible) return false;
-  if (isAndroidNative()) return true;
+  if (isAndroidClient()) return true;
   return typeof document.hasFocus !== "function" || document.hasFocus();
 }
 
 function isSyncedDmMessage(msg: DmMessage): boolean {
   return (msg.deliveryStatus ?? "synced") === "synced" && !msg.id.startsWith("opt-");
-}
-
-const RAW_USER_ERR_RE =
-  /internal assertion|\bca9\b|\bb815\b|unexpected state|permission[- ]denied|insufficient permissions|missing or insufficient|firebase|firestore|googleapis|resource-exhausted|\bunavailable\b|deadline-exceeded|networkerror|failed to fetch|load failed|typeerror|referenceerror|syntaxerror|domexception|operationerror|invalidaccesserror|subtlecrypto|requires an index|\be2ee\b|\bplaintext\b|http\s*\d{3}|\bauth\/[a-z-]+|\bfirestore\/[a-z-]+/i;
-
-function toUserErrorMessage(err: unknown, fallback: string): string {
-  if (isFirestoreAssertionError(err)) {
-    return "Secure sync connection was interrupted. Tap Reconnect to retry.";
-  }
-  const msg =
-    typeof err === "string"
-      ? err.trim()
-      : err instanceof Error
-        ? err.message.trim()
-        : "";
-  if (!msg || msg.length > 180 || msg.includes("\n") || RAW_USER_ERR_RE.test(msg)) {
-    return fallback;
-  }
-  return msg;
 }
 
 function formatDateDivider(ms: number): string | null {
@@ -336,6 +317,11 @@ export function FriendDmView({
     conversation.peerLastDeliveredAt
   );
   const [decryptFailures, setDecryptFailures] = useState(0);
+  const [peerKeyChanged, setPeerKeyChanged] = useState<{
+    previousFingerprint: string;
+    currentFingerprint: string;
+  } | null>(null);
+  const [trustKeyBusy, setTrustKeyBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [streamError, setStreamError] = useState<string | null>(null);
 
@@ -392,12 +378,15 @@ export function FriendDmView({
   const lastMarkedAtRef = useRef<number>(0);
   const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
   const [openReceiptId, setOpenReceiptId] = useState<string | null>(null);
+  const receiptPopWrapRef = useRef<HTMLSpanElement | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [reactPopId, setReactPopId] = useState<string | null>(null);
   const privacyPrefs = usePrivacyPrefs();
+  const readReceiptsEnabledRef = useRef(privacyPrefs.readReceiptsEnabled);
+  readReceiptsEnabledRef.current = privacyPrefs.readReceiptsEnabled;
   const optimisticMsgsRef = useRef<DmMessage[]>([]);
   optimisticMsgsRef.current = optimisticMsgs;
   pendingFilesRef.current = pendingFiles;
@@ -429,9 +418,16 @@ export function FriendDmView({
   const blockedByMe = isBlocked && conversation.blockedBy === myUid;
   const isDeclined = conversation.status === "declined";
 
-  const canSend = !isBlocked && !isDeclined && peerHasKey;
+  const canSend = !isBlocked && !isDeclined && peerHasKey && !peerKeyChanged;
   const requiresAcceptToDeliver =
     conversation.status === "pending" && !conversation.peerProfile?.allowNonFriendMessages;
+
+  // Purge queued/offline non-friend messages immediately if the conversation transitions to declined/blocked.
+  useEffect(() => {
+    if (!isBlocked && !isDeclined) return;
+    setOptimisticMsgs((prev) => prev.filter((m) => m.deliveryStatus !== "queued"));
+    void clearOutboxThread(myUid, vaultKey, "dm", conversation.id).catch(() => undefined);
+  }, [isBlocked, isDeclined, myUid, vaultKey, conversation.id]);
 
   useEffect(() => {
     setVisibleLimit(120);
@@ -440,6 +436,26 @@ export function FriendDmView({
     setSelectedIds(new Set());
     setReactPopId(null);
   }, [conversation.id]);
+
+  useEffect(() => {
+    if (!openReceiptId) return;
+    const onDown = (e: PointerEvent) => {
+      if (receiptPopWrapRef.current && receiptPopWrapRef.current.contains(e.target as Node)) return;
+      setOpenReceiptId(null);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpenReceiptId(null);
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [openReceiptId]);
 
   // Hydrate persistent encrypted offline outbox & auto-flush queued-for-accept/offline msgs.
   useEffect(() => {
@@ -478,10 +494,11 @@ export function FriendDmView({
         if (added.length > 0) return [...updated, ...added];
         return changed ? updated : prev;
       });
-      // Only flush queued/offline messages once accepted (or peer allows non-friend msgs).
+      // Only flush queued/offline messages sequentially once accepted (or peer allows non-friend msgs).
       if (navigator.onLine && !requiresAcceptToDeliver) {
         for (const s of saved) {
-          void dispatchSend(s.text, s.replyTo, s.id);
+          if (!alive) break;
+          await dispatchSend(s.text, s.replyTo, s.id);
         }
       }
     };
@@ -496,9 +513,12 @@ export function FriendDmView({
             (!m.attachments || m.attachments.length === 0) &&
             m.text.trim()
         );
-        for (const m of failed) {
-          void dispatchSend(m.text, m.replyTo, m.id);
-        }
+        void (async () => {
+          for (const m of failed) {
+            if (!alive) break;
+            await dispatchSend(m.text, m.replyTo, m.id);
+          }
+        })();
       }
     };
     window.addEventListener("online", onOnline);
@@ -527,7 +547,9 @@ export function FriendDmView({
         return;
       }
       const meta = conversationMetaRef.current;
-      if (meta.unreadCount > 0 || meta.lastMessageAt > meta.myLastReadAt) {
+      const sendReceipts = readReceiptsEnabledRef.current;
+      const myReadWatermark = sendReceipts ? meta.myLastReadAt : meta.myLastDeliveredAt;
+      if (meta.unreadCount > 0 || meta.lastMessageAt > myReadWatermark) {
         const readAt = meta.lastMessageAt > 0 ? meta.lastMessageAt : undefined;
         if (readAt && readAt <= lastMarkedAtRef.current) {
           return;
@@ -541,6 +563,9 @@ export function FriendDmView({
           readAt,
           meta.myLastDeliveredAt
         ).catch((err) => {
+          if (readAt && lastMarkedAtRef.current === readAt) {
+            lastMarkedAtRef.current = 0;
+          }
           if (import.meta.env.DEV) {
             console.warn("[NexusDM] Could not mark conversation read on open/focus:", err);
           }
@@ -588,6 +613,7 @@ export function FriendDmView({
         setPeerLastReadAt((prev) => Math.max(prev, meta.peerLastReadAt));
         setPeerLastDeliveredAt((prev) => Math.max(prev, meta.peerLastDeliveredAt));
         setDecryptFailures(meta.decryptFailures);
+        setPeerKeyChanged(meta.peerKeyChanged ?? null);
         if (meta.peerHasKey && meta.safetyFingerprint) {
           setStreamError(null);
         }
@@ -638,11 +664,16 @@ export function FriendDmView({
           if (last.authorUid !== myUid) {
             const markKey = `${conversation.id}:${last.id}`;
             const convMeta = conversationMetaRef.current;
-            const readThreshold = Math.max(convMeta.myLastReadAt, lastMarkedAtRef.current);
+            const myWatermark = readReceiptsEnabledRef.current
+              ? convMeta.myLastReadAt
+              : convMeta.myLastDeliveredAt;
+            const readThreshold = Math.max(myWatermark, lastMarkedAtRef.current);
             const needsMark =
               lastMarkedKeyRef.current !== markKey &&
               (convMeta.unreadCount > 0 || last.createdAtMs > readThreshold);
             if (needsMark) {
+              const prevKey = lastMarkedKeyRef.current;
+              const prevAt = lastMarkedAtRef.current;
               lastMarkedKeyRef.current = markKey;
               lastMarkedAtRef.current = Math.max(lastMarkedAtRef.current, last.createdAtMs);
               void markConversationRead(
@@ -651,6 +682,12 @@ export function FriendDmView({
                 last.createdAtMs,
                 convMeta.myLastDeliveredAt
               ).catch((err) => {
+                if (lastMarkedKeyRef.current === markKey) {
+                  lastMarkedKeyRef.current = prevKey;
+                }
+                if (lastMarkedAtRef.current === Math.max(prevAt, last.createdAtMs)) {
+                  lastMarkedAtRef.current = prevAt;
+                }
                 if (import.meta.env.DEV) {
                   console.warn("[NexusDM] Could not mark incoming message read:", err);
                 }
@@ -684,35 +721,39 @@ export function FriendDmView({
   useEffect(() => {
     if (loading) return;
     let changed = false;
-    setReceiptTimes((prev) => {
-      let next = prev;
-      for (const msg of mergedMessages) {
-        if (msg.authorUid !== myUid) continue;
-        if ((msg.deliveryStatus ?? "synced") !== "synced") continue;
-        const read = peerLastReadAt >= msg.createdAtMs;
-        const delivered = peerLastDeliveredAt >= msg.createdAtMs;
-        if (!delivered && !read) continue;
-        const cur = next[msg.id];
-        const dTs = delivered ? peerLastDeliveredAt : read ? peerLastReadAt : 0;
-        const needD = dTs > 0 && !cur?.d;
-        const needR = read && peerLastReadAt > 0 && !cur?.r;
-        if (!needD && !needR) continue;
-        if (!changed) {
-          next = { ...prev };
-          changed = true;
-        }
-        next[msg.id] = {
-          ...(cur ?? {}),
-          ...(needD ? { d: dTs } : {}),
-          ...(needR ? { r: peerLastReadAt } : {}),
-        };
-      }
-      if (changed) {
-        saveReceiptTimes(myUid, conversation.id, next);
-      }
-      return next;
-    });
-  }, [loading, mergedMessages, myUid, conversation.id, peerLastDeliveredAt, peerLastReadAt]);
+    const next = { ...receiptTimes };
+    for (const msg of mergedMessages) {
+      if (msg.authorUid !== myUid) continue;
+      if ((msg.deliveryStatus ?? "synced") !== "synced") continue;
+      const read = privacyPrefs.readReceiptsEnabled && peerLastReadAt >= msg.createdAtMs;
+      const delivered = peerLastDeliveredAt >= msg.createdAtMs;
+      if (!delivered && !read) continue;
+      const cur = next[msg.id];
+      const dTs = delivered ? peerLastDeliveredAt : read ? peerLastReadAt : 0;
+      const needD = dTs > 0 && !cur?.d;
+      const needR = privacyPrefs.readReceiptsEnabled && read && peerLastReadAt > 0 && !cur?.r;
+      if (!needD && !needR) continue;
+      changed = true;
+      next[msg.id] = {
+        ...(cur ?? {}),
+        ...(needD ? { d: dTs } : {}),
+        ...(needR ? { r: peerLastReadAt } : {}),
+      };
+    }
+    if (changed) {
+      saveReceiptTimes(myUid, conversation.id, next);
+      setReceiptTimes(next);
+    }
+  }, [
+    loading,
+    mergedMessages,
+    myUid,
+    conversation.id,
+    peerLastDeliveredAt,
+    peerLastReadAt,
+    privacyPrefs.readReceiptsEnabled,
+    receiptTimes,
+  ]);
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -722,7 +763,8 @@ export function FriendDmView({
       if (q) {
         const inText = msg.text.toLowerCase().includes(q);
         const inNote = msg.note ? msg.note.toLowerCase().includes(q) : false;
-        if (!inText && !inNote) return false;
+        const inAtt = Boolean(msg.attachments?.some((a) => a.name.toLowerCase().includes(q)));
+        if (!inText && !inNote && !inAtt) return false;
       }
       return true;
     });
@@ -845,20 +887,23 @@ export function FriendDmView({
 
   useEffect(() => {
     if (!reactPopId) return;
-    const onDown = (e: globalThis.MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (reactWrapRef.current && reactWrapRef.current.contains(e.target as Node)) {
         return;
       }
       setReactPopId(null);
     };
     const onEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setReactPopId(null);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setReactPopId(null);
+      }
     };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onEsc);
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onEsc, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onEsc, true);
     };
   }, [reactPopId]);
 
@@ -892,11 +937,15 @@ export function FriendDmView({
   );
 
   useEffect(() => {
-    if ((mergedMessages.length > prevCountRef.current || peerTyping) && !isFiltered) {
+    const el = timelineRef.current;
+    const isNearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 180;
+    const lastMsg = mergedMessages[mergedMessages.length - 1];
+    const sentByMe = lastMsg?.authorUid === myUid;
+    if ((mergedMessages.length > prevCountRef.current || peerTyping) && !isFiltered && (isNearBottom || sentByMe)) {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
     prevCountRef.current = mergedMessages.length;
-  }, [mergedMessages.length, peerTyping, isFiltered]);
+  }, [mergedMessages.length, peerTyping, isFiltered, myUid]);
 
   useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus();
@@ -922,20 +971,23 @@ export function FriendDmView({
   useEffect(() => {
     if (!menuState) return;
     const close = () => setMenuState(null);
-    const handleDown = (e: globalThis.MouseEvent) => {
+    const handleDown = (e: PointerEvent) => {
       if (!menuState.asSheet && contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
         setMenuState(null);
       }
     };
     const handleEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setMenuState(null);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMenuState(null);
+      }
     };
-    window.addEventListener("mousedown", handleDown);
-    window.addEventListener("keydown", handleEsc);
+    window.addEventListener("pointerdown", handleDown);
+    window.addEventListener("keydown", handleEsc, true);
     window.addEventListener("resize", close);
     return () => {
-      window.removeEventListener("mousedown", handleDown);
-      window.removeEventListener("keydown", handleEsc);
+      window.removeEventListener("pointerdown", handleDown);
+      window.removeEventListener("keydown", handleEsc, true);
       window.removeEventListener("resize", close);
     };
   }, [menuState]);
@@ -1385,6 +1437,7 @@ export function FriendDmView({
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       triggerSubmit();
@@ -1431,6 +1484,10 @@ export function FriendDmView({
   };
 
   const startNoteEditing = (msg: DmMessage) => {
+    if (!isSyncedDmMessage(msg)) {
+      emitUiHint("Syncing", "Wait for this message to finish sending before adding a note.", "warning");
+      return;
+    }
     setNoteEditingId(msg.id);
     setNoteDraft(msg.note || "");
   };
@@ -1633,6 +1690,11 @@ export function FriendDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
+            if (!isSyncedDmMessage(msg)) {
+              emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+              setMenuState(null);
+              return;
+            }
             void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
               emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
             });
@@ -1952,6 +2014,38 @@ export function FriendDmView({
         </div>
       )}
 
+      {peerKeyChanged && !isBlocked && !isDeclined && (
+        <div className="dash-fdm-banner dash-fdm-banner--warn" role="alert">
+          <div className="dash-fdm-banner-copy">
+            <strong>Security code changed for {peerLabel}</strong>
+            <span>
+              Previous: {peerKeyChanged.previousFingerprint} · Current: {peerKeyChanged.currentFingerprint}. Verify outside Nexus before trusting.
+            </span>
+          </div>
+          {conversation.peerProfile?.identityPubKey && (
+            <button
+              type="button"
+              className="dash-pill-secondary dash-pill-secondary--sm"
+              disabled={trustKeyBusy}
+              onClick={() => {
+                const pubKey = conversation.peerProfile?.identityPubKey;
+                if (!pubKey) return;
+                setTrustKeyBusy(true);
+                void trustPeerNewKey(myUid, conversation.peerUid, pubKey)
+                  .then(() => {
+                    setPeerKeyChanged(null);
+                    emitUiHint("Key verified", `Trusted new safety code for ${peerLabel}.`);
+                  })
+                  .catch(() => emitUiHint("Verification failed", "Could not update trusted key.", "warning"))
+                  .finally(() => setTrustKeyBusy(false));
+              }}
+            >
+              Trust New Key
+            </button>
+          )}
+        </div>
+      )}
+
       {!peerHasKey && !isBlocked && !isDeclined && (
         <div className="dash-fdm-banner dash-fdm-banner--subtle" role="status">
           <div className="dash-fdm-banner-copy">
@@ -2078,6 +2172,39 @@ export function FriendDmView({
                 status === "synced" &&
                 !isRead &&
                 peerLastDeliveredAt >= msg.createdAtMs;
+              const receiptState: ReceiptStateKey = isRead
+                ? "read"
+                : isDelivered
+                  ? "delivered"
+                  : "sent";
+              const showInGutter =
+                isGrouped &&
+                isMine &&
+                status === "synced" &&
+                isGutterReceiptSymbol(privacyPrefs.receiptConfig[receiptState].symbol);
+              const rec = isMine ? receiptTimes[msg.id] : undefined;
+              const deliveredTs =
+                rec?.d ??
+                (peerLastDeliveredAt >= msg.createdAtMs
+                  ? peerLastDeliveredAt
+                  : isRead
+                    ? peerLastReadAt
+                    : 0);
+              const readTs = rec?.r ?? (isRead ? peerLastReadAt : 0);
+              const deliveredLabel =
+                isRead || isDelivered
+                  ? deliveredTs > 0
+                    ? formatReceiptTime(deliveredTs)
+                    : "Delivered"
+                  : "Pending";
+              const readLabel = !privacyPrefs.readReceiptsEnabled
+                ? "Off"
+                : isRead
+                  ? readTs > 0
+                    ? formatReceiptTime(readTs)
+                    : "Read"
+                  : "Pending";
+              const sentLabel = formatReceiptTime(msg.createdAtMs);
               const tickStateClass = isRead
                 ? "is-read"
                 : isDelivered
@@ -2176,25 +2303,51 @@ export function FriendDmView({
                         </button>
                       )}
                       {isGrouped ? (
-                        isMine &&
-                        (privacyPrefs.readReceiptStyle === "dots" ||
-                          privacyPrefs.readReceiptStyle === "line") ? (
+                        showInGutter ? (
                           <span
-                            className={`dash-dm-gutter-status is-${privacyPrefs.readReceiptStyle} ${
-                              status === "error"
-                                ? "is-error"
-                                : status === "sending" || status === "queued"
-                                  ? "is-sending"
-                                  : isRead
-                                    ? "is-read"
-                                    : isDelivered
-                                      ? "is-delivered"
-                                      : "is-sent"
+                            ref={
+                              openReceiptId === `${msg.id}:gutter` ? receiptPopWrapRef : undefined
+                            }
+                            className={`dash-dm-gutter-status is-interactive ${tickStateClass} ${
+                              openReceiptId === `${msg.id}:gutter` ? "is-open" : ""
                             }`}
-                            title={tickTitle}
-                            aria-label={tickTitle}
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={openReceiptId === `${msg.id}:gutter`}
+                            aria-label={`${tickTitle} details`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const key = `${msg.id}:gutter`;
+                              setOpenReceiptId((cur) => (cur === key ? null : key));
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const key = `${msg.id}:gutter`;
+                                setOpenReceiptId((cur) => (cur === key ? null : key));
+                              }
+                            }}
                           >
-                            <span className="dash-dm-gutter-glyph" aria-hidden="true" />
+                            <ReceiptMark
+                              state={receiptState}
+                              config={privacyPrefs.receiptConfig}
+                              context="gutter"
+                            />
+                            <span
+                              className="dash-receipt-popover is-from-left"
+                              role="tooltip"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <FriendReceiptPopoverContent
+                                readLabel={readLabel}
+                                deliveredLabel={deliveredLabel}
+                                sentLabel={sentLabel}
+                                isRead={isRead}
+                                isDelivered={isDelivered}
+                                receiptConfig={privacyPrefs.receiptConfig}
+                              />
+                            </span>
                           </span>
                         ) : (
                           <span className="dash-dm-avatar-spacer" aria-hidden="true" />
@@ -2232,12 +2385,14 @@ export function FriendDmView({
                               className="dash-dm-edit-input"
                               rows={2}
                               autoFocus
+                              maxLength={MAX_DM_TEXT_LENGTH}
                               value={editDraft}
                               onChange={(e) => {
                                 setEditDraft(e.target.value);
                                 if (editError) setEditError(null);
                               }}
                               onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                 if (e.key === "Enter" && !e.shiftKey) {
                                   e.preventDefault();
                                   void saveEdit(msg);
@@ -2294,95 +2449,62 @@ export function FriendDmView({
                                   {msg.timestamp}
                                 </span>
                               )}
-                              {isMine && (() => {
-                                const rec = receiptTimes[msg.id];
-                                const deliveredTs =
-                                  rec?.d ??
-                                  (peerLastDeliveredAt >= msg.createdAtMs
-                                    ? peerLastDeliveredAt
-                                    : isRead
-                                      ? peerLastReadAt
-                                      : 0);
-                                const readTs =
-                                  rec?.r ?? (isRead ? peerLastReadAt : 0);
-                                const deliveredLabel = isRead || isDelivered
-                                  ? deliveredTs > 0
-                                    ? formatReceiptTime(deliveredTs)
-                                    : "Delivered"
-                                  : "Pending";
-                                const readLabel = !privacyPrefs.readReceiptsEnabled
-                                  ? "Off"
-                                  : isRead
-                                    ? readTs > 0
-                                      ? formatReceiptTime(readTs)
-                                      : "Read"
-                                    : "Pending";
-                                return (
-                                  <span
-                                    className={`dash-row-status-right ${tickStateClass} ${openReceiptId === msg.id ? "is-open" : ""}`}
-                                    tabIndex={0}
-                                    aria-label={tickTitle}
-                                    onClick={(e) => {
+                              {isMine && (
+                                <span
+                                  ref={openReceiptId === msg.id ? receiptPopWrapRef : undefined}
+                                  className={`dash-row-status-right ${tickStateClass} ${openReceiptId === msg.id ? "is-open" : ""}`}
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-expanded={openReceiptId === msg.id}
+                                  aria-label={`${tickTitle} details`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenReceiptId((cur) => (cur === msg.id ? null : msg.id));
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
                                       e.stopPropagation();
                                       setOpenReceiptId((cur) => (cur === msg.id ? null : msg.id));
-                                    }}
-                                    onBlur={() =>
-                                      setOpenReceiptId((cur) => (cur === msg.id ? null : cur))
                                     }
-                                  >
-                                    <span className="dash-row-time">{msg.timestamp}</span>
+                                  }}
+                                >
+                                  <span className="dash-row-time">{msg.timestamp}</span>
+                                  {status === "sending" || status === "queued" ? (
+                                    <span className={`dash-msg-status dash-msg-status--${status}`}>
+                                      <Clock size={10.5} strokeWidth={2.1} />
+                                    </span>
+                                  ) : status === "error" ? (
+                                    <span className={`dash-msg-status dash-msg-status--${status}`}>
+                                      <AlertCircle size={11} strokeWidth={2.2} />
+                                    </span>
+                                  ) : !showInGutter ? (
                                     <span className={`dash-msg-status dash-msg-status--${status} ${tickStateClass}`}>
-                                      {status === "sending" || status === "queued" ? (
-                                        <Clock size={10.5} strokeWidth={2.1} />
-                                      ) : status === "error" ? (
-                                        <AlertCircle size={11} strokeWidth={2.2} />
-                                      ) : privacyPrefs.readReceiptStyle === "dots" ||
-                                        privacyPrefs.readReceiptStyle === "line" ? (
-                                        !isGrouped ? (
-                                          <span
-                                            className={`nx-receipt-inline-mark is-${privacyPrefs.readReceiptStyle} ${tickStateClass}`}
-                                            aria-hidden="true"
-                                          />
-                                        ) : null
-                                      ) : isRead || isDelivered ? (
-                                        <CheckCheck size={12.5} strokeWidth={2.25} />
-                                      ) : (
-                                        <Check size={11} strokeWidth={2.25} />
-                                      )}
+                                      <ReceiptMark
+                                        state={receiptState}
+                                        config={privacyPrefs.receiptConfig}
+                                        context="inline"
+                                        size={12.5}
+                                      />
                                     </span>
+                                  ) : null}
 
-                                    <span className="dash-receipt-popover" role="tooltip">
-                                      <span className="dash-receipt-row">
-                                        <span className="dash-receipt-key is-read">
-                                          <CheckCheck size={11} strokeWidth={2.25} />
-                                          <span>Read</span>
-                                        </span>
-                                        <span className={`dash-receipt-val ${isRead ? "" : "is-pending"}`}>
-                                          {readLabel}
-                                        </span>
-                                      </span>
-                                      <span className="dash-receipt-row">
-                                        <span className="dash-receipt-key">
-                                          <CheckCheck size={11} strokeWidth={2.25} />
-                                          <span>Delivered</span>
-                                        </span>
-                                        <span className={`dash-receipt-val ${isRead || isDelivered ? "" : "is-pending"}`}>
-                                          {deliveredLabel}
-                                        </span>
-                                      </span>
-                                      <span className="dash-receipt-row">
-                                        <span className="dash-receipt-key">
-                                          <Check size={11} strokeWidth={2.25} />
-                                          <span>Sent</span>
-                                        </span>
-                                        <span className="dash-receipt-val">
-                                          {formatReceiptTime(msg.createdAtMs)}
-                                        </span>
-                                      </span>
-                                    </span>
+                                  <span
+                                    className="dash-receipt-popover"
+                                    role="tooltip"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <FriendReceiptPopoverContent
+                                      readLabel={readLabel}
+                                      deliveredLabel={deliveredLabel}
+                                      sentLabel={sentLabel}
+                                      isRead={isRead}
+                                      isDelivered={isDelivered}
+                                      receiptConfig={privacyPrefs.receiptConfig}
+                                    />
                                   </span>
-                                );
-                              })()}
+                                </span>
+                              )}
                             </div>
 
                             {msg.attachments && msg.attachments.length > 0 && (
@@ -2425,10 +2547,12 @@ export function FriendDmView({
                               className="dash-dm-edit-input"
                               rows={2}
                               autoFocus
+                              maxLength={1000}
                               placeholder="Add private note..."
                               value={noteDraft}
                               onChange={(e) => setNoteDraft(e.target.value)}
                               onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                 if (e.key === "Enter" && !e.shiftKey) {
                                   e.preventDefault();
                                   void saveNoteEdit(msg.id);
@@ -2502,44 +2626,44 @@ export function FriendDmView({
                         role="toolbar"
                         aria-label="Message actions"
                       >
-                        <div className="dash-kb-island">
-                          {!isBlocked && !isDeclined && isSynced && (
-                            <div
-                              className="nx-react-add-wrap"
-                              ref={reactPopId === msg.id ? reactWrapRef : undefined}
+                        {!isBlocked && !isDeclined && isSynced && (
+                          <div
+                            className="nx-react-add-wrap"
+                            ref={reactPopId === msg.id ? reactWrapRef : undefined}
+                          >
+                            <button
+                              type="button"
+                              className={`dash-kb-react-chip ${reactPopId === msg.id ? "is-active" : ""}`}
+                              title="React"
+                              aria-label="React to message"
+                              aria-expanded={reactPopId === msg.id}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setReactPopId((cur) => (cur === msg.id ? null : msg.id));
+                              }}
                             >
-                              <button
-                                type="button"
-                                className={`dash-kb-btn ${reactPopId === msg.id ? "is-active" : ""}`}
-                                aria-label="React"
-                                aria-expanded={reactPopId === msg.id}
-                                title="React"
+                              <SmilePlus size={13} strokeWidth={1.95} />
+                            </button>
+                            {reactPopId === msg.id && (
+                              <div
+                                className="nx-quick-react-pop is-toolbar"
                                 onMouseDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setReactPopId((cur) => (cur === msg.id ? null : msg.id));
-                                }}
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                <SmilePlus size={13} strokeWidth={1.95} />
-                              </button>
-                              {reactPopId === msg.id && (
-                                <div
-                                  className="nx-quick-react-pop is-toolbar"
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <QuickReactStrip
-                                    myEmojis={reactionsByMsg[msg.id]?.[myUid] ?? []}
-                                    compact
-                                    onToggle={(emoji) => {
-                                      void handleToggleReaction(msg.id, emoji);
-                                      setReactPopId(null);
-                                    }}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          )}
+                                <QuickReactStrip
+                                  myEmojis={reactionsByMsg[msg.id]?.[myUid] ?? []}
+                                  compact
+                                  onToggle={(emoji) => {
+                                    void handleToggleReaction(msg.id, emoji);
+                                    setReactPopId(null);
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <div className="dash-kb-island">
                           <button
                             type="button"
                             className="dash-kb-btn dash-kb-btn--reply"
@@ -2602,11 +2726,15 @@ export function FriendDmView({
                             className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
                             title={msg.pinned ? "Unpin" : "Pin"}
                             aria-label="Pin message"
-                            onClick={() =>
+                            onClick={() => {
+                              if (!isSynced) {
+                                emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+                                return;
+                              }
                               void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
                                 emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
-                              })
-                            }
+                              });
+                            }}
                           >
                             {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
                           </button>
@@ -2903,6 +3031,7 @@ export function FriendDmView({
                 aria-label={`Message ${peerUsername}`}
                 value={draft}
                 onChange={(e) => handleDraftChange(e.target.value)}
+                onBlur={() => setTypingState(myUid, conversation.id, false)}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handlePaste}
               />
@@ -2915,6 +3044,7 @@ export function FriendDmView({
                   aria-label="Insert emoji"
                   aria-expanded={emojiOpen}
                   title="Emoji"
+                  onMouseDown={(e) => e.stopPropagation()}
                   onClick={() => setEmojiOpen((prev) => !prev)}
                 >
                   <Smile size={16.5} strokeWidth={1.85} />
@@ -3045,7 +3175,7 @@ export function FriendDmInfoPanel({
 
   useEffect(() => {
     if (!muteMenuOpen) return;
-    const onDown = (e: globalThis.MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (muteWrapRef.current && !muteWrapRef.current.contains(e.target as Node)) {
         setMuteMenuOpen(false);
       }
@@ -3056,10 +3186,10 @@ export function FriendDmInfoPanel({
         setMuteMenuOpen(false);
       }
     };
-    window.addEventListener("mousedown", onDown);
+    window.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onEsc, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onEsc, true);
     };
   }, [muteMenuOpen]);
@@ -3074,6 +3204,14 @@ export function FriendDmInfoPanel({
   }, [avatarPreviewOpen]);
   const holdRafRef = useRef<number | null>(null);
   const holdStartRef = useRef(0);
+
+  const [muteTick, setMuteTick] = useState(0);
+  useEffect(() => {
+    if (!conversation.muted || !conversation.mutedUntilMs || conversation.mutedUntilMs <= 0) return;
+    const t = window.setInterval(() => setMuteTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(t);
+  }, [conversation.muted, conversation.mutedUntilMs]);
+  void muteTick;
 
   const isMutedNow =
     conversation.muted &&
@@ -3165,6 +3303,8 @@ export function FriendDmInfoPanel({
     try {
       await onSaveNickname(nickDraft.trim() || null);
       setEditingNick(false);
+    } catch (err) {
+      emitUiHint("Nickname failed", toUserErrorMessage(err, "Could not save nickname."), "warning");
     } finally {
       setNickBusy(false);
     }
@@ -3440,7 +3580,7 @@ export function FriendDmInfoPanel({
                 <div key={msg.id} className="dash-ci-quote">
                   <div className="dash-ci-quote-head">
                     <span className="dash-ci-quote-meta">
-                      <strong>Private Note</strong>
+                      <strong>{buildReplySnippet(msg)}</strong>
                       <span>· {msg.timestamp}</span>
                     </span>
                     <button

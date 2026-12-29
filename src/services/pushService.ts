@@ -36,7 +36,7 @@ function getAndroidFcmBridge(): AndroidFcmBridge | null {
 function getStableDeviceId(): string {
   try {
     const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
-    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+    if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
       return existing;
     }
     const created = `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
@@ -48,12 +48,16 @@ function getStableDeviceId(): string {
 }
 
 let activePushUid: string | null = null;
+let lastKnownPushUid: string | null = null;
 let lastRegisteredToken: string | null = null;
 let pendingRegistration: { uid: string; token: string } | null = null;
+let pushEpoch = 0;
 
 async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
   const clean = token.trim();
   if (!uid || clean.length < 20 || clean.length > 4096) return;
+  if (activePushUid !== uid) return;
+  const epochAtStart = pushEpoch;
   if (lastRegisteredToken === `${uid}:${clean}`) {
     if (pendingRegistration?.uid === uid && pendingRegistration.token === clean) {
       pendingRegistration = null;
@@ -63,17 +67,23 @@ async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
 
   const deviceId = getStableDeviceId();
   try {
+    if (epochAtStart !== pushEpoch || activePushUid !== uid) return;
     await setDoc(doc(db, "users", uid, "devices", deviceId), {
       token: clean,
       platform: "android",
       updatedAt: serverTimestamp(),
     });
+    if (epochAtStart !== pushEpoch || activePushUid !== uid) {
+      // Logout happened mid-flight — best-effort cleanup.
+      void deleteDoc(doc(db, "users", uid, "devices", deviceId)).catch(() => undefined);
+      return;
+    }
     lastRegisteredToken = `${uid}:${clean}`;
     if (pendingRegistration?.uid === uid && pendingRegistration.token === clean) {
       pendingRegistration = null;
     }
   } catch (err) {
-    if (activePushUid === uid) {
+    if (epochAtStart === pushEpoch && activePushUid === uid) {
       pendingRegistration = { uid, token: clean };
     }
     if (import.meta.env.DEV) {
@@ -88,6 +98,7 @@ async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
  */
 export function startPushTokenRegistration(uid: string): () => void {
   activePushUid = uid;
+  lastKnownPushUid = uid;
   const bridge = getAndroidFcmBridge();
   if (!bridge?.getFcmToken) {
     return () => {
@@ -144,9 +155,11 @@ export function startPushTokenRegistration(uid: string): () => void {
 }
 
 registerLogoutHook(async (uid) => {
-  const targetUid = uid || activePushUid;
+  pushEpoch += 1;
+  const targetUid = uid || activePushUid || lastKnownPushUid;
   const hadRegisteredToken = Boolean(lastRegisteredToken);
   activePushUid = null;
+  lastKnownPushUid = null;
   lastRegisteredToken = null;
   pendingRegistration = null;
   const bridge = getAndroidFcmBridge();
@@ -186,6 +199,8 @@ export function triggerRemotePush(payload: RemotePushPayload): void {
   if (!user || payload.recipientUid === user.uid) return;
 
   void (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
     try {
       const idToken = await user.getIdToken();
       await fetch(`${AUTH_API_URL}/api/push/notify`, {
@@ -194,6 +209,7 @@ export function triggerRemotePush(payload: RemotePushPayload): void {
           "Content-Type": "application/json",
           Authorization: `Bearer ${idToken}`,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           recipientUid: payload.recipientUid,
           category: payload.category,
@@ -204,6 +220,8 @@ export function triggerRemotePush(payload: RemotePushPayload): void {
       });
     } catch {
       // Non-fatal: recipient still receives real-time Firestore sync + catch-up
+    } finally {
+      clearTimeout(timer);
     }
   })();
 }
@@ -221,6 +239,8 @@ export function triggerRemoteGroupPush(payload: {
   if (!user) return;
 
   void (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
     try {
       const idToken = await user.getIdToken();
       await fetch(`${AUTH_API_URL}/api/push/notify-group`, {
@@ -229,6 +249,7 @@ export function triggerRemoteGroupPush(payload: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${idToken}`,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           groupId: payload.groupId,
           messageId: payload.messageId,
@@ -237,6 +258,8 @@ export function triggerRemoteGroupPush(payload: {
       });
     } catch {
       // Non-fatal: members still receive real-time Firestore sync when open
+    } finally {
+      clearTimeout(timer);
     }
   })();
 }

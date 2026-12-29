@@ -104,12 +104,19 @@ export default function App() {
       e.preventDefault();
     };
 
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isTauri) return;
       const key = e.key.toLowerCase();
       const mod = e.ctrlKey || e.metaKey;
+      const target = e.target;
+      const inEditable =
+        target instanceof Element &&
+        Boolean(target.closest("input, textarea, [contenteditable='true']"));
       const isReload = e.key === "F5" || (mod && key === "r");
       const isBrowserUtil = mod && (key === "p" || key === "s" || key === "u");
-      const isAltNav = e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight");
+      const isAltNav =
+        !inEditable && e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight");
       const isDevTools =
         import.meta.env.PROD &&
         (e.key === "F12" || (mod && e.shiftKey && key === "i"));
@@ -134,6 +141,7 @@ export default function App() {
         setProfile(null);
         setAuthVerified(false);
         setPendingSetup(null);
+        setPendingDeletion(null);
         return;
       }
       if (state.status === "authenticated") {
@@ -164,6 +172,7 @@ export default function App() {
         setProfile(null);
         setAuthVerified(false);
         setPendingSetup(null);
+        setPendingDeletion(null);
       }
     });
 
@@ -183,6 +192,9 @@ export default function App() {
       if (!active) return;
       if (hasSession && auth.currentUser?.uid === profileUid) {
         setAuthVerified(true);
+      } else {
+        setProfile(null);
+        setAuthVerified(false);
       }
     });
     return () => {
@@ -204,7 +216,7 @@ export default function App() {
     setPointerOffset({ x: 0, y: 0 });
   };
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
       transitionTimerRef.current = null;
@@ -237,9 +249,9 @@ export default function App() {
         transitionTimerRef.current = null;
       }, 40);
     }
-  };
+  }, []);
 
-  const handleAccountDeleted = async (message: string) => {
+  const handleAccountDeleted = useCallback(async (message: string) => {
     if (transitionTimerRef.current) {
       window.clearTimeout(transitionTimerRef.current);
       transitionTimerRef.current = null;
@@ -257,7 +269,11 @@ export default function App() {
       setBlackout(false);
       transitionTimerRef.current = null;
     }, 40);
-  };
+  }, []);
+
+  const handleProfileUpdated = useCallback((nextProfile: NexusUserProfile) => {
+    setProfile(nextProfile);
+  }, []);
 
   return (
     <div
@@ -270,11 +286,12 @@ export default function App() {
       ) : profile ? (
         <Suspense fallback={<StartupSplash />}>
           <Dashboard
+            key={profile.uid}
             profile={profile}
             authVerified={authVerified}
             onLogout={handleLogout}
             onAccountDeleted={handleAccountDeleted}
-            onProfileUpdated={(nextProfile) => setProfile(nextProfile)}
+            onProfileUpdated={handleProfileUpdated}
           />
         </Suspense>
       ) : (

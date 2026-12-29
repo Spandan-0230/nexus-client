@@ -39,6 +39,7 @@ function DesktopCameraModal({
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
   const onCloseRef = useRef(onClose);
   const onErrorRef = useRef(onError);
   onCloseRef.current = onClose;
@@ -98,6 +99,7 @@ function DesktopCameraModal({
 
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       window.removeEventListener("keydown", onKey, true);
       stopStream();
     };
@@ -121,7 +123,9 @@ function DesktopCameraModal({
     canvas.toBlob(
       (blob) => {
         if (!blob) return;
+        if (!mountedRef.current) return;
         const url = URL.createObjectURL(blob);
+        videoRef.current?.pause();
         setShotBlob(blob);
         setShotUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
@@ -183,6 +187,7 @@ function DesktopCameraModal({
                     if (prev) URL.revokeObjectURL(prev);
                     return null;
                   });
+                  void videoRef.current?.play().catch(() => undefined);
                 }}
               >
                 <RotateCcw size={14} strokeWidth={2} />
@@ -263,7 +268,10 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
       }
     };
     window.addEventListener("nexus-camera-photo", onNativePhoto);
-    return () => window.removeEventListener("nexus-camera-photo", onNativePhoto);
+    return () => {
+      awaitingNativeCamRef.current = false;
+      window.removeEventListener("nexus-camera-photo", onNativePhoto);
+    };
   }, [onAddFiles, onError]);
 
   const openPhotos = () => {

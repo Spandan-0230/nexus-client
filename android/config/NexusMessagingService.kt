@@ -36,10 +36,12 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -199,21 +201,56 @@ class NexusMessagingService : FirebaseMessagingService() {
       return (h and 0x7FFFFFFFL).toInt()
     }
 
+    private fun sha256Short(input: String): String {
+      return MessageDigest.getInstance("SHA-256")
+        .digest(input.toByteArray(Charsets.UTF_8))
+        .take(8)
+        .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun dmChannelIdFor(convId: String): String = "nexus_dm_${sha256Short(convId)}"
+
+    private fun avatarFileFor(context: Context, convId: String): File {
+      val dir = File(context.filesDir, "notif_avatars").apply { mkdirs() }
+      return File(dir, "${sha256Short(convId)}.bin")
+    }
+
     fun saveConversationAvatar(context: Context, convId: String, avatarDataUrl: String) {
       if (!TARGET_PATTERN.matches(convId)) return
       val clean = avatarDataUrl.trim()
-      val prefs = context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE)
+      val file = avatarFileFor(context, convId)
       if (clean.isEmpty()) {
-        prefs.edit().remove(convId).apply()
+        try { file.delete() } catch (_: Exception) {}
+        context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
         return
       }
       if (clean.length in 32..80_000 && clean.startsWith("data:image/")) {
-        prefs.edit().putString(convId, clean).apply()
+        try {
+          val commaIdx = clean.indexOf(',')
+          if (commaIdx > 0) {
+            val bytes = Base64.decode(clean.substring(commaIdx + 1), Base64.DEFAULT)
+            if (bytes.isNotEmpty() && bytes.size <= 64 * 1024) {
+              file.writeBytes(bytes)
+              // Remove legacy SharedPreferences copy once migrated to file storage.
+              context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
+            }
+          }
+        } catch (_: Exception) {
+          // Ignore malformed avatar payloads
+        }
       }
     }
 
     fun loadConversationAvatar(context: Context, convId: String): String? {
-      if (convId.isEmpty()) return null
+      if (!TARGET_PATTERN.matches(convId)) return null
+      val file = avatarFileFor(context, convId)
+      if (file.exists() && file.length() in 1..(64 * 1024)) {
+        return try {
+          "data:image/png;base64,${Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)}"
+        } catch (_: Exception) {
+          null
+        }
+      }
       return context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE)
         .getString(convId, null)
     }
@@ -248,34 +285,43 @@ class NexusMessagingService : FirebaseMessagingService() {
           val commaIdx = avatarDataUrl.indexOf(',')
           if (commaIdx > 0 && avatarDataUrl.startsWith("data:image/")) {
             val rawBytes = Base64.decode(avatarDataUrl.substring(commaIdx + 1), Base64.DEFAULT)
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-            if (decoded != null && decoded.width > 0 && decoded.height > 0) {
-              val side = minOf(decoded.width, decoded.height)
-              val sx = (decoded.width - side) / 2
-              val sy = (decoded.height - side) / 2
-              val square = Bitmap.createBitmap(decoded, sx, sy, side, side)
-              val scaled = Bitmap.createScaledBitmap(square, size, size, true)
-              val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0 && boundsOpts.outWidth <= 4096 && boundsOpts.outHeight <= 4096) {
+              var sample = 1
+              while (boundsOpts.outWidth / sample > size * 2 && boundsOpts.outHeight / sample > size * 2) {
+                sample *= 2
               }
-              canvas.drawRoundRect(rect, cornerRadius, cornerRadius, imgPaint)
-              val borderStroke = size * 0.014f
-              val borderHalf = borderStroke * 0.5f
-              val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = borderStroke
-                color = 0x2EFFFFFF
+              val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+              val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+              if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+                val side = minOf(decoded.width, decoded.height)
+                val sx = (decoded.width - side) / 2
+                val sy = (decoded.height - side) / 2
+                val square = Bitmap.createBitmap(decoded, sx, sy, side, side)
+                val scaled = Bitmap.createScaledBitmap(square, size, size, true)
+                val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                }
+                canvas.drawRoundRect(rect, cornerRadius, cornerRadius, imgPaint)
+                val borderStroke = size * 0.014f
+                val borderHalf = borderStroke * 0.5f
+                val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = borderStroke
+                  color = 0x2EFFFFFF
+                }
+                canvas.drawRoundRect(
+                  RectF(borderHalf, borderHalf, size - borderHalf, size - borderHalf),
+                  cornerRadius - borderHalf,
+                  cornerRadius - borderHalf,
+                  borderPaint
+                )
+                if (square !== decoded) square.recycle()
+                if (scaled !== square) scaled.recycle()
+                decoded.recycle()
+                return bmp
               }
-              canvas.drawRoundRect(
-                RectF(borderHalf, borderHalf, size - borderHalf, size - borderHalf),
-                cornerRadius - borderHalf,
-                cornerRadius - borderHalf,
-                borderPaint
-              )
-              if (square !== decoded) square.recycle()
-              if (scaled !== square) scaled.recycle()
-              decoded.recycle()
-              return bmp
             }
           }
         } catch (_: Exception) {
@@ -379,10 +425,15 @@ class NexusMessagingService : FirebaseMessagingService() {
         displaySender.lowercase().replace(Regex("[^a-z0-9_:-]"), "_").ifEmpty { "general" }
       }
       val shortcutId = "nexus_conv_${safeKey}".take(64)
+      val senderKey = if (isGroup) {
+        "${shortcutId}_${sha256Short(displaySender.lowercase())}"
+      } else {
+        shortcutId
+      }
       val avatarIcon = IconCompat.createWithBitmap(avatarBmp)
       val senderPerson = Person.Builder()
         .setName(displaySender)
-        .setKey(shortcutId)
+        .setKey(senderKey)
         .setIcon(avatarIcon)
         .setImportant(true)
         .build()
@@ -452,12 +503,13 @@ class NexusMessagingService : FirebaseMessagingService() {
         val master = getOrCreateKeystoreKey() ?: return
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, master)
+        cipher.updateAAD(convId.toByteArray(Charsets.UTF_8))
         val wrapped = cipher.doFinal(rawKey)
         val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
         val ctB64 = Base64.encodeToString(wrapped, Base64.NO_WRAP)
         context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
           .edit()
-          .putString(convId, "$ivB64:$ctB64")
+          .putString(convId, "v2:$ivB64:$ctB64")
           .apply()
       } catch (e: Exception) {
         Log.w(TAG, "Failed wrapping conv key: ${e.message}")
@@ -471,14 +523,26 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences("nexus_updater", Context.MODE_PRIVATE).edit().clear().apply()
+      try {
+        File(context.filesDir, "notif_avatars").deleteRecursively()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
+      try {
+        File(context.cacheDir, "updates/nexus-update.apk").delete()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
       val dmPrefs = context.getSharedPreferences(PREFS_DM_CHANNELS, Context.MODE_PRIVATE)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         try {
           val manager = context.getSystemService(NotificationManager::class.java)
           if (manager != null) {
-            for (convId in dmPrefs.all.keys) {
-              val channelId = "nexus_dm_${hashSeed(convId).toString(16)}"
-              manager.deleteNotificationChannel(channelId)
+            for (ch in manager.notificationChannels) {
+              if (ch.id.startsWith("nexus_dm_")) {
+                manager.deleteNotificationChannel(ch.id)
+              }
             }
           }
         } catch (_: Exception) {
@@ -494,19 +558,23 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     private fun decryptPreviewLocally(context: Context, convId: String, ivB64: String, ctB64: String): String? {
-      if (convId.isEmpty() || ivB64.isEmpty() || ctB64.isEmpty()) return null
+      if (!TARGET_PATTERN.matches(convId) || ivB64.isEmpty() || ctB64.isEmpty()) return null
       val stored = context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
         .getString(convId, null) ?: return null
       val parts = stored.split(":")
-      if (parts.size != 2) return null
+      val isV2 = parts.size == 3 && parts[0] == "v2"
+      if (!isV2 && parts.size != 2) return null
 
       var convKeyBytes: ByteArray? = null
       return try {
         val master = getOrCreateKeystoreKey() ?: return null
-        val wrapIv = Base64.decode(parts[0], Base64.NO_WRAP)
-        val wrapCt = Base64.decode(parts[1], Base64.NO_WRAP)
+        val wrapIv = Base64.decode(if (isV2) parts[1] else parts[0], Base64.NO_WRAP)
+        val wrapCt = Base64.decode(if (isV2) parts[2] else parts[1], Base64.NO_WRAP)
         val unwrapCipher = Cipher.getInstance("AES/GCM/NoPadding")
         unwrapCipher.init(Cipher.DECRYPT_MODE, master, GCMParameterSpec(128, wrapIv))
+        if (isV2) {
+          unwrapCipher.updateAAD(convId.toByteArray(Charsets.UTF_8))
+        }
         convKeyBytes = unwrapCipher.doFinal(wrapCt)
         if (convKeyBytes.size != 32) return null
 
@@ -726,7 +794,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       if (cleanId == "me" || cleanId.startsWith("friends:") || cleanId.startsWith("app:")) {
         return CHANNEL_SOCIAL
       }
-      val channelId = "nexus_dm_${hashSeed(cleanId).toString(16)}"
+      val channelId = dmChannelIdFor(cleanId)
       val prefs = context.getSharedPreferences(PREFS_DM_CHANNELS, Context.MODE_PRIVATE)
       val cleanName = displayName.trim().take(48).ifEmpty { prefs.getString(cleanId, "") ?: "" }
       if (cleanName.isNotEmpty()) {
@@ -860,9 +928,19 @@ class NexusMessagingService : FirebaseMessagingService() {
         when (category) {
           "message", "group_message" -> {
             if (!obj.optBoolean("messagesEnabled", true)) return false
-            val mutedArr = obj.optJSONArray("mutedConversationIds") ?: JSONArray()
-            for (i in 0 until mutedArr.length()) {
-              if (mutedArr.optString(i) == target && target.isNotEmpty()) return false
+            if (target.isNotEmpty()) {
+              val mutedMap = obj.optJSONObject("mutedUntilByConv")
+              if (mutedMap != null && mutedMap.has(target)) {
+                val untilVal = mutedMap.opt(target)
+                if (untilVal == null || untilVal == JSONObject.NULL) return false
+                val untilMs = mutedMap.optLong(target, 0L)
+                if (untilMs <= 0L || System.currentTimeMillis() < untilMs) return false
+                return true
+              }
+              val mutedArr = obj.optJSONArray("mutedConversationIds") ?: JSONArray()
+              for (i in 0 until mutedArr.length()) {
+                if (mutedArr.optString(i) == target) return false
+              }
             }
             true
           }
@@ -894,7 +972,8 @@ class NexusMessagingService : FirebaseMessagingService() {
     val category = (data["category"] ?: "message").trim().lowercase()
     val rawTarget = (data["target"] ?: data["conversationId"] ?: "").trim()
     val safeTarget = if (TARGET_PATTERN.matches(rawTarget)) rawTarget else ""
-    val conversationId = (data["conversationId"] ?: safeTarget).trim()
+    val rawConvId = (data["conversationId"] ?: safeTarget).trim()
+    val conversationId = if (TARGET_PATTERN.matches(rawConvId)) rawConvId else safeTarget
     val sentAtMs = data["sentAtMs"]?.toLongOrNull()?.takeIf { it > 1_600_000_000_000L }
       ?: remoteMessage.sentTime.takeIf { it > 1_600_000_000_000L }
       ?: System.currentTimeMillis()
@@ -948,7 +1027,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         ?: (data["senderName"] ?: title).trim()
       var body = (data["body"] ?: "New notification").trim().take(500)
 
-      if (category == "message" && shouldShowPreview(applicationContext)) {
+      if ((category == "message" || category == "group_message") && shouldShowPreview(applicationContext)) {
         val encIv = (data["encIv"] ?: "").trim()
         val encCt = (data["encCt"] ?: "").trim()
         val decrypted = decryptPreviewLocally(applicationContext, conversationId, encIv, encCt)
@@ -987,7 +1066,16 @@ class NexusMessagingService : FirebaseMessagingService() {
       val smallIcon = R.drawable.ic_stat_nexus
 
       val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
-      val groupKey = "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
+      val groupKey = if (
+        category == "friend_request_received" ||
+        category == "friend_request_accepted" ||
+        category == "friend_request_sent" ||
+        category == "friend_request_declined"
+      ) {
+        "nexus_friend_requests"
+      } else {
+        "nexus_${category}_${safeTarget.ifEmpty { "general" }}"
+      }
 
       val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
         action = ACTION_OPEN_CONVERSATION

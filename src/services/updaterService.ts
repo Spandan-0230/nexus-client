@@ -69,25 +69,45 @@ export function isAndroidUpdater(): boolean {
   return Boolean(getAndroidBridge()?.checkAppUpdate && getAndroidBridge()?.downloadAndInstallUpdate);
 }
 
+function parseSemverParts(v: string): { core: number[]; pre: string[] } {
+  const clean = v.trim().replace(/^[vV]/, "").split("+")[0];
+  const dashIdx = clean.indexOf("-");
+  const coreStr = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+  const preStr = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+  const core = coreStr.split(".").map((p) => Number.parseInt(p, 10) || 0);
+  const pre = preStr ? preStr.split(".").filter(Boolean) : [];
+  return { core, pre };
+}
+
 export function parseSemver(v: string): number[] {
-  return v
-    .trim()
-    .replace(/^[vV]/, "")
-    .split(/[-+]/)[0]
-    .split(".")
-    .map((p) => Number.parseInt(p, 10) || 0);
+  return parseSemverParts(v).core;
 }
 
 export function isNewerVersion(remote: string, current: string): boolean {
-  const a = parseSemver(remote);
-  const b = parseSemver(current);
-  const len = Math.max(a.length, b.length);
+  const a = parseSemverParts(remote);
+  const b = parseSemverParts(current);
+  const len = Math.max(a.core.length, b.core.length);
   for (let i = 0; i < len; i += 1) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
+    const av = a.core[i] ?? 0;
+    const bv = b.core[i] ?? 0;
     if (av !== bv) return av > bv;
   }
-  return false;
+  if (a.pre.length === 0 && b.pre.length === 0) return false;
+  if (a.pre.length === 0) return true;
+  if (b.pre.length === 0) return false;
+  const preLen = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < preLen; i += 1) {
+    const ap = a.pre[i];
+    const bp = b.pre[i];
+    if (ap === bp) continue;
+    const aNum = /^\d+$/.test(ap) ? Number(ap) : null;
+    const bNum = /^\d+$/.test(bp) ? Number(bp) : null;
+    if (aNum !== null && bNum !== null) return aNum > bNum;
+    if (aNum !== null) return false;
+    if (bNum !== null) return true;
+    return ap > bp;
+  }
+  return a.pre.length > b.pre.length;
 }
 
 export function formatUpdateBytes(bytes: number): string {
@@ -308,7 +328,6 @@ function notifyDesktopUpdateAvailable(info: UpdateCheckResult): void {
   if (!isTauriDesktopUpdater() || !info.updateAvailable) return;
   const cleanVer = info.latestVersion.trim().replace(/^[vV]/, "");
   if (!cleanVer || readNotifiedUpdateVersion() === cleanVer) return;
-  writeNotifiedUpdateVersion(cleanVer);
   const badge = generateNotificationBadge({
     category: "system",
     senderName: "Nexus",
@@ -325,8 +344,14 @@ function notifyDesktopUpdateAvailable(info: UpdateCheckResult): void {
     badgeKey: badge?.key ?? null,
     badgePngBase64: badge?.pngBase64 ?? null,
     silent: false,
-  }).catch(() => undefined);
+  })
+    .then(() => {
+      writeNotifiedUpdateVersion(cleanVer);
+    })
+    .catch(() => undefined);
 }
+
+const UPDATE_EVENT_COOLDOWN_MS = 60_000;
 
 /**
  * Periodically checks for updates while the app runs (including Desktop minimized to tray).
@@ -337,10 +362,13 @@ export function startBackgroundUpdateWatcher(
 ): () => void {
   let cancelled = false;
   let running = false;
+  let lastRunAt = 0;
 
-  const runCheck = () => {
+  const runCheck = (respectCooldown = false) => {
     if (cancelled || running) return;
+    if (respectCooldown && Date.now() - lastRunAt < UPDATE_EVENT_COOLDOWN_MS) return;
     running = true;
+    lastRunAt = Date.now();
     void checkForAppUpdate()
       .then((res) => {
         if (cancelled) return;
@@ -355,10 +383,10 @@ export function startBackgroundUpdateWatcher(
       });
   };
 
-  const bootTimer = window.setTimeout(runCheck, INITIAL_UPDATE_CHECK_DELAY_MS);
-  const intervalId = window.setInterval(runCheck, UPDATE_CHECK_INTERVAL_MS);
-  const onOnline = () => runCheck();
-  const onResume = () => runCheck();
+  const bootTimer = window.setTimeout(() => runCheck(false), INITIAL_UPDATE_CHECK_DELAY_MS);
+  const intervalId = window.setInterval(() => runCheck(false), UPDATE_CHECK_INTERVAL_MS);
+  const onOnline = () => runCheck(true);
+  const onResume = () => runCheck(true);
   window.addEventListener("online", onOnline);
   window.addEventListener("nexus-app-resume", onResume);
 

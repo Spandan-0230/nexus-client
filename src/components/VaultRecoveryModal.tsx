@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   Copy,
@@ -54,27 +55,55 @@ export function VaultRecoveryModal({
   const [generating, setGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
   const [emailing, setEmailing] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [savedActionDone, setSavedActionDone] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const busy = generating || emailing;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const attemptClose = () => {
+    if (busy) return;
+    if (issuedKey && !savedActionDone && !confirmClose) {
+      setConfirmClose(true);
+      setFeedback({
+        kind: "error",
+        text: "You haven't copied, downloaded, or emailed this key yet. Click \"Close anyway\" to dismiss it.",
+      });
+      return;
+    }
+    onClose();
+  };
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        if (!generating && !emailing) onClose();
+        attemptClose();
       }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
-  }, [onClose, generating, emailing]);
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [onClose, busy, issuedKey, savedActionDone, confirmClose]);
 
   const handleGenerate = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     if (!passphrase) {
       setFeedback({ kind: "error", text: "Enter your current Sync Passphrase." });
       return;
     }
     setGenerating(true);
     setFeedback(null);
+    setConfirmClose(false);
+    setSavedActionDone(false);
     try {
       const created = await onGenerateKey(passphrase);
       setIssuedKey(created);
@@ -98,7 +127,13 @@ export function VaultRecoveryModal({
     try {
       await navigator.clipboard.writeText(issuedKey.recoveryKey);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setSavedActionDone(true);
+      setConfirmClose(false);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     } catch {
       setFeedback({ kind: "error", text: "Clipboard unavailable. Select and copy the key manually." });
     }
@@ -148,10 +183,16 @@ export function VaultRecoveryModal({
             // Keep default path label if response was non-JSON
           }
           setFeedback({ kind: "info", text: `Saved recovery key to ${displayPath}.` });
+          setSavedActionDone(true);
+          setConfirmClose(false);
           return;
         }
         if (bridge?.saveFileBase64) {
           const ok = bridge.saveFileBase64(fileName, "text/plain", b64);
+          if (ok) {
+            setSavedActionDone(true);
+            setConfirmClose(false);
+          }
           setFeedback(
             ok
               ? { kind: "info", text: `Saved recovery key to Downloads/Nexus/${fileName}.` }
@@ -185,14 +226,18 @@ export function VaultRecoveryModal({
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setSavedActionDone(true);
+    setConfirmClose(false);
   };
 
   const handleEmailKey = async () => {
-    if (!issuedKey || emailing) return;
+    if (!issuedKey || busy) return;
     setEmailing(true);
     setFeedback(null);
     try {
       const res = await sendRecoveryKeyByEmail(issuedKey.recoveryKey, issuedKey.keyId);
+      setSavedActionDone(true);
+      setConfirmClose(false);
       setFeedback({ kind: "info", text: res.message });
     } catch (err) {
       setFeedback({
@@ -204,12 +249,12 @@ export function VaultRecoveryModal({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !generating && !emailing) onClose();
+        if (e.target === e.currentTarget && !busy) attemptClose();
       }}
     >
       <div
@@ -227,8 +272,8 @@ export function VaultRecoveryModal({
           type="button"
           className="win-btn modal-close-btn"
           aria-label="Close"
-          disabled={generating || emailing}
-          onClick={onClose}
+          disabled={busy}
+          onClick={attemptClose}
         >
           <X size={16} strokeWidth={2} />
         </button>
@@ -283,10 +328,28 @@ export function VaultRecoveryModal({
               </div>
             )}
 
-            <button type="button" className="dash-primary-pill dash-vault-submit" onClick={onClose}>
-              <ShieldCheck size={14} strokeWidth={2} />
-              <span>I&apos;ve saved my Recovery Key</span>
-            </button>
+            {confirmClose ? (
+              <div className="modal-actions dash-confirm-actions">
+                <button
+                  type="button"
+                  className="modal-secondary-btn dash-confirm-btn"
+                  onClick={() => {
+                    setConfirmClose(false);
+                    setFeedback(null);
+                  }}
+                >
+                  Go Back &amp; Save
+                </button>
+                <button type="button" className="danger-btn dash-confirm-btn" onClick={onClose}>
+                  Close anyway
+                </button>
+              </div>
+            ) : (
+              <button type="button" className="dash-primary-pill dash-vault-submit" onClick={onClose}>
+                <ShieldCheck size={14} strokeWidth={2} />
+                <span>I&apos;ve saved my Recovery Key</span>
+              </button>
+            )}
           </div>
         ) : (
           <form className="dash-rec-content" onSubmit={(e) => void handleGenerate(e)}>
@@ -306,6 +369,7 @@ export function VaultRecoveryModal({
                 className="input-control dash-vault-input"
                 type={showPass ? "text" : "password"}
                 autoFocus
+                disabled={busy}
                 placeholder="Current Sync Passphrase"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
@@ -345,6 +409,7 @@ export function VaultRecoveryModal({
           </form>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

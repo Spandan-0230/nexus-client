@@ -156,7 +156,7 @@ Files up to **10 MB** are sliced into **512 KB** (`524288` bytes) raw chunks and
 
 **Download order:** Query `chunks` ordered by `index ASC` -> decrypt each chunk -> concatenate bytes -> cache encrypted locally on-device -> create blob/URI with `attachment.mimeType`.
 
-**Delete order:** Delete all chunk docs -> delete `self_media/{mediaId}` -> delete `self_messages/{msgId}`.
+**Delete order:** Delete the referencing `self_messages/{msgId}` doc first -> then delete all chunk docs -> delete `self_media/{mediaId}` (so mid-delete failures never leave dangling broken attachments in timelines).
 
 ## 4. Trusted-Device Silent Auto-Unlock
 
@@ -179,12 +179,15 @@ Once a user creates or unlocks their vault on a device, the derived 256-bit `mas
 - **Shared Key:** `ECDH(myPrivateKey, peerPublicKey)` (256-bit secret) → `HKDF-SHA256(salt="nexus-dm-salt-v1", info="nexus-dm-e2ee-v1:" + convId)` → non-extractable `AES-GCM-256` key.
 - **No silent plaintext fallback:** If a peer has not published `identityPubKey` yet, sending throws an actionable error instead of sending plaintext.
 - **Safety Fingerprint (SAS):** First 12 bytes of `SHA-256("nexus-sas-v1:" + min(pubA, pubB) + "|" + max(pubA, pubB))`, formatted as `XXXX XXXX XXXX XXXX XXXX XXXX`.
+- **TOFU Peer Key Pinning:** First observed `identityPubKey` per `(myUid, peerUid)` is pinned locally. Unexpected key changes pause sending and display a warning banner until the user explicitly verifies and trusts the new key.
 
 ### C. Friend DM Firestore Paths
 - `conversations/{convId}`: `{ id, participants[2], initiatorUid, recipientUid, status ('pending'|'accepted'|'declined'|'blocked'), blockedBy, lastMessageAt, lastMessageId, lastMessageSenderUid, lastMessagePreview (E2EE AES-GCM envelope | null), lastReadAt, unreadCounts, typing, createdAt, updatedAt }`. `list` requires `request.auth.uid in resource.data.participants`; `delete: false`.
 - `conversations/{convId}/messages/{msgId}`: `{ v: 1, alg: "AES-GCM-256", iv, ct, authorUid, pinned, editedAt (int|null), clientUpdatedAt, createdAt, updatedAt }`. Only `text`, `replyTo`, `timestamp`, `createdAtMs`, `editedAt`, and optional metadata sit inside `ct`.
-- `users/{uid}/dm_prefs/{convId}` (owner-only): `{ muted, pinned, hidden, updatedAt }`.
+- `users/{uid}/dm_prefs/{convId}` (owner-only): `{ muted, mutedUntilMs, pinned, hidden, lastSeenAt, updatedAt }`.
+- `users/{uid}/group_prefs/{groupId}` (owner-only): `{ muted, mutedUntilMs, pinned, lastSeenAt, updatedAt }` (`lastSeenAt` tracks private read watermarks when Read Receipts are disabled).
 - `users/{uid}/dm_notes/{convId_msgId}` (owner-only, encrypted with user's `masterKey`): `{ v: 1, alg: "AES-GCM-256", iv, ct, convId, msgId, updatedAt }`.
+- `groups/{groupId}` (max 5 members): `memberKeys[uid]` carries an encrypted envelope `{ k, prev? }` binding `{ groupId, targetUid, fromUid }`. Removing a member rotates the symmetric group key for remaining members while preserving up to 3 prior epochs inside `prev` so remaining members retain history and removed members cannot decrypt future messages.
 - `presence/{uid}` (authenticated `get`, `list: false`, owner writes): `{ uid, online, lastSeenAt }`.
 
 ## 6. 15-Minute Edit Rule & Optimistic Sync

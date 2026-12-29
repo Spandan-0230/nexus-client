@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock, Search } from "lucide-react";
 import { registerLogoutHook } from "../services/authBridge";
+import { isAndroidClient } from "../services/deviceSessionService";
 
 interface EmojiItem {
   ch: string;
@@ -323,8 +324,7 @@ function saveRecent(emoji: string, uid?: string): void {
 
 function isAndroidOrTouchDevice(): boolean {
   if (typeof window === "undefined") return false;
-  if ((window as unknown as { NexusAndroidAuth?: unknown }).NexusAndroidAuth) return true;
-  if (typeof navigator !== "undefined" && /android/i.test(navigator.userAgent)) return true;
+  if (isAndroidClient()) return true;
   return Boolean(window.matchMedia?.("(pointer: coarse)").matches);
 }
 
@@ -368,7 +368,7 @@ export function EmojiPicker({ uid, onSelect, onClose }: EmojiPickerProps) {
     if (!isAndroidOrTouchDevice()) {
       inputRef.current?.focus();
     }
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         onCloseRef.current();
       }
@@ -380,12 +380,12 @@ export function EmojiPicker({ uid, onSelect, onClose }: EmojiPickerProps) {
       }
     };
     const timer = window.setTimeout(() => {
-      window.addEventListener("mousedown", onDown);
+      window.addEventListener("pointerdown", onDown);
     }, 0);
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.clearTimeout(timer);
-      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey, true);
     };
   }, []);

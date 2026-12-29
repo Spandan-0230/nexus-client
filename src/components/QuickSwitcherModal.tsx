@@ -7,9 +7,11 @@ export interface QuickSwitchEntry {
   id: string;
   label: string;
   sublabel?: string;
+  searchKeywords?: string;
   kind: "me" | "dm" | "group" | "friend";
   avatarUrl?: string | null;
   online?: boolean;
+  pinned?: boolean;
   onSelect: () => void;
 }
 
@@ -32,8 +34,8 @@ export function QuickSwitcherModal({ entries, onClose }: QuickSwitcherModalProps
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
   const filtered = useMemo(() => {
@@ -43,7 +45,8 @@ export function QuickSwitcherModal({ entries, onClose }: QuickSwitcherModalProps
       .filter(
         (e) =>
           e.label.toLowerCase().includes(q) ||
-          (e.sublabel && e.sublabel.toLowerCase().includes(q))
+          (e.sublabel && e.sublabel.toLowerCase().includes(q)) ||
+          (e.searchKeywords && e.searchKeywords.toLowerCase().includes(q))
       )
       .slice(0, 20);
   }, [entries, query]);
@@ -90,6 +93,13 @@ export function QuickSwitcherModal({ entries, onClose }: QuickSwitcherModalProps
             placeholder="Jump to Me, friend, nickname, or group..."
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Tab") {
+                // Keep focus inside quick switcher
+                e.preventDefault();
+                inputRef.current?.focus();
+                return;
+              }
               if (filtered.length === 0) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();

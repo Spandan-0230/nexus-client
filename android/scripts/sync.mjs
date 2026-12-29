@@ -22,7 +22,10 @@ const GRADLE_RELEASE_SIGNING_BLOCK = `    ${SIGNING_MARKER_START}
             val sf = nexusKeystoreProperties.getProperty("storeFile")?.trim()
             if (!sf.isNullOrEmpty()) {
                 storeFile = rootProject.file(sf)
-                storePassword = nexusKeystoreProperties.getProperty("password") ?: ""
+                storePassword =
+                    nexusKeystoreProperties.getProperty("storePassword")
+                        ?: nexusKeystoreProperties.getProperty("password")
+                        ?: ""
                 keyAlias = nexusKeystoreProperties.getProperty("keyAlias") ?: ""
                 keyPassword = nexusKeystoreProperties.getProperty("keyPassword") ?: ""
             }
@@ -36,14 +39,27 @@ function removeMarkedBlock(content, startMarker, endMarker) {
   if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return content;
   let lineStart = content.lastIndexOf("\n", startIdx);
   if (lineStart === -1) lineStart = 0;
-  const afterEnd = endIdx + endMarker.length;
+  let afterEnd = endIdx + endMarker.length;
+  if (content[afterEnd] === "\r") afterEnd += 1;
   return `${content.slice(0, lineStart)}${content.slice(afterEnd)}`;
 }
 
 function updateReleaseBuildTypeSigning(content, desiredSigning) {
-  const match = /getByName\("release"\)\s*\{/.exec(content);
+  const btMatch = /buildTypes\s*\{/.exec(content);
+  if (!btMatch) return content;
+  const btBodyStart = btMatch.index + btMatch[0].length;
+  let btDepth = 1;
+  let k = btBodyStart;
+  while (k < content.length && btDepth > 0) {
+    if (content[k] === "{") btDepth += 1;
+    else if (content[k] === "}") btDepth -= 1;
+    k += 1;
+  }
+  if (btDepth !== 0) return content;
+  const btSlice = content.slice(btBodyStart, k - 1);
+  const match = /getByName\("release"\)\s*\{/.exec(btSlice);
   if (!match) return content;
-  const bodyStart = match.index + match[0].length;
+  const bodyStart = btBodyStart + match.index + match[0].length;
   let depth = 1;
   let i = bodyStart;
   while (i < content.length && depth > 0) {
@@ -81,10 +97,15 @@ function syncRootGradleGoogleServices() {
   let content = readFileSync(rootGradlePath, "utf8");
   const original = content;
   if (!content.includes("com.google.gms:google-services")) {
-    content = content.replace(
+    const next = content.replace(
       /(classpath\("org\.jetbrains\.kotlin:kotlin-gradle-plugin:[^"]+"\))/,
       `$1\n        classpath("com.google.gms:google-services:4.4.2")`
     );
+    if (next === content) {
+      console.error(`Could not find kotlin-gradle-plugin classpath anchor in ${rootGradlePath}`);
+      return false;
+    }
+    content = next;
   }
   if (content !== original) {
     writeFileSync(rootGradlePath, content, "utf8");
@@ -120,6 +141,15 @@ function syncGradleDependencies() {
   content = removeMarkedBlock(content, SIGNING_MARKER_START, SIGNING_MARKER_END);
 
   if (hasKeystoreProps) {
+    const propsText = readFileSync(keystoreProps, "utf8");
+    const storeFileLine = propsText
+      .split(/\r?\n/)
+      .find((line) => /^\s*storeFile\s*=/.test(line));
+    const storeFileVal = storeFileLine ? storeFileLine.split("=").slice(1).join("=").trim() : "";
+    if (!storeFileVal) {
+      console.error(`[NexusAndroid] keystore.properties is missing a non-empty storeFile entry: ${keystoreProps}`);
+      return false;
+    }
     const buildTypesIdx = content.indexOf("buildTypes {");
     if (buildTypesIdx === -1) {
       console.error(`Could not find 'buildTypes {' in ${gradlePath}`);

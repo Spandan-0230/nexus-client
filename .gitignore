@@ -24,6 +24,8 @@ latest.json
 firebase-debug.log*
 firestore-debug.log*
 .env*
+!.env.example
+!server/.env.example
 *firebase-adminsdk*.json
 service-account*.json
 

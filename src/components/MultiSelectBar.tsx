@@ -5,6 +5,8 @@ interface MultiSelectBarProps {
   selectedCount: number;
   deletableCount: number;
   busy?: boolean;
+  allSelected?: boolean;
+  onSelectAll?: () => void;
   onCopy: () => void;
   onForward?: () => void;
   onDelete: () => Promise<void>;
@@ -15,6 +17,8 @@ export function MultiSelectBar({
   selectedCount,
   deletableCount,
   busy = false,
+  allSelected = false,
+  onSelectAll,
   onCopy,
   onForward,
   onDelete,
@@ -38,8 +42,8 @@ export function MultiSelectBar({
         }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [busy, confirmingDelete, onCancel]);
 
   return (
@@ -89,6 +93,16 @@ export function MultiSelectBar({
           </>
         ) : (
           <>
+            {onSelectAll && (
+              <button
+                type="button"
+                className="nx-select-btn"
+                disabled={busy}
+                onClick={onSelectAll}
+              >
+                <span>{allSelected ? "None" : "All"}</span>
+              </button>
+            )}
             <button
               type="button"
               className="nx-select-btn"

@@ -47,6 +47,7 @@ import {
   PBKDF2_ITERATIONS,
   readCachedMediaBlob,
   saveCachedVaultKey,
+  saveEncryptedList,
   unwrapMasterBytesWithPassphrase,
   unwrapMasterKeyBytes,
   VAULT_CANARY,
@@ -82,9 +83,6 @@ function formatSyncError(err: unknown, fallback: string): string {
   }
   if (isFirestoreAssertionError(err)) {
     return "Secure sync connection was interrupted. Tap Reconnect to restore messaging.";
-  }
-  if (err instanceof Error && !code && err.name !== "FirebaseError") {
-    return err.message || fallback;
   }
   return fallback;
 }
@@ -410,6 +408,7 @@ const inFlightIdentity = new Map<
 >();
 const verifiedIdentityByVaultKey = new WeakMap<CryptoKey, Set<string>>();
 let lastActiveVaultUid: string | null = null;
+let identityEpoch = 0;
 
 function isIdentityVerifiedForKey(uid: string, vaultKey: CryptoKey): boolean {
   return verifiedIdentityByVaultKey.get(vaultKey)?.has(uid) ?? false;
@@ -444,6 +443,8 @@ function extractVaultIdentityEnvelope(
 // Automatically wipe trusted-device vault keys, cached ECDH keys, and derived
 // conversation keys whenever authBridge logs out or forces sign-out on deletion.
 registerLogoutHook(async (uid) => {
+  identityEpoch += 1;
+  inFlightIdentity.clear();
   const target = uid || lastActiveVaultUid;
   lastActiveVaultUid = null;
   if (target) {
@@ -476,6 +477,7 @@ export async function ensureVaultIdentityKeyPair(
 
   const existingPromise = inFlightIdentity.get(uid);
   if (existingPromise) return existingPromise;
+  const startEpoch = identityEpoch;
 
   const work = (async () => {
     const idRef = doc(db, "users", uid, "vault", "identity");
@@ -484,6 +486,9 @@ export async function ensureVaultIdentityKeyPair(
     ): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk }> => {
       const envelope = extractVaultIdentityEnvelope(data);
       const decrypted = await decryptIdentityBundle(vaultKey, envelope);
+      if (startEpoch !== identityEpoch) {
+        return decrypted;
+      }
       if (cached && !sameIdentityPublicKey(cached.publicJwk, decrypted.publicJwk)) {
         clearSharedKeyCache(uid);
       }
@@ -864,7 +869,7 @@ export async function sendRecoveryKeyByEmail(
   };
 
   if (!resp.ok) {
-    throw new Error(data.error || "Could not email Recovery Key right now.");
+    throw new Error("Could not email Recovery Key right now.");
   }
   return {
     email: data.email || user.email || "",
@@ -882,15 +887,17 @@ export async function purgeAndResetVault(uid: string): Promise<void> {
     await deleteEncryptedMedia(uid, mediaDoc.id);
   }
 
-  const msgSnap = await getDocs(collection(db, "users", uid, "self_messages"));
-  if (!msgSnap.empty) {
-    const docs = msgSnap.docs;
-    for (let i = 0; i < docs.length; i += 400) {
-      const batch = writeBatch(db);
-      for (const docSnap of docs.slice(i, i + 400)) {
-        batch.delete(docSnap.ref);
+  for (const subName of ["self_messages", "dm_notes", "group_notes"] as const) {
+    const snap = await getDocs(collection(db, "users", uid, subName));
+    if (!snap.empty) {
+      const docs = snap.docs;
+      for (let i = 0; i < docs.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const docSnap of docs.slice(i, i + 400)) {
+          batch.delete(docSnap.ref);
+        }
+        await batch.commit();
       }
-      await batch.commit();
     }
   }
 
@@ -919,6 +926,7 @@ export async function migrateLegacyLocalMessages(
   if (legacy.items.length === 0) return 0;
 
   let migratedCount = 0;
+  const remaining: SelfMessage[] = [];
   for (const msg of legacy.items) {
     try {
       const existing = await getDoc(doc(db, "users", uid, "self_messages", msg.id));
@@ -929,15 +937,17 @@ export async function migrateLegacyLocalMessages(
       await upsertEncryptedSelfMessage(uid, vaultKey, msg, true);
       migratedCount += 1;
     } catch {
-      // Keep continuing for remaining messages
+      remaining.push(msg);
     }
   }
-  if (migratedCount > 0) {
-    try {
+  try {
+    if (remaining.length === 0) {
       localStorage.removeItem(storageKey);
-    } catch {
-      // ignore storage cleanup errors
+    } else if (migratedCount > 0) {
+      await saveEncryptedList(uid, storageKey, remaining);
     }
+  } catch {
+    // Keep remaining legacy items intact if rewrite fails.
   }
   return migratedCount;
 }
@@ -1117,12 +1127,13 @@ export async function deleteEncryptedSelfMessage(
   uid: string,
   message: SelfMessage
 ): Promise<void> {
+  // Delete the parent message document first so a failed delete never leaves orphaned dead attachments.
+  await deleteDoc(doc(db, "users", uid, "self_messages", message.id));
   if (message.attachments && message.attachments.length > 0) {
     await Promise.allSettled(
       message.attachments.map((att) => deleteEncryptedMedia(uid, att.id))
     );
   }
-  await deleteDoc(doc(db, "users", uid, "self_messages", message.id));
 }
 
 export async function uploadEncryptedMedia(
@@ -1218,12 +1229,20 @@ export async function downloadEncryptedMedia(
   if (chunksSnap.empty) {
     throw new Error("This file is still uploading or unavailable.");
   }
+  if (meta.chunkCount > 0 && chunksSnap.size < meta.chunkCount) {
+    throw new Error("This file is incomplete or still uploading.");
+  }
 
   const decryptedParts: Uint8Array[] = [];
   let totalLength = 0;
 
-  for (const chunkDoc of chunksSnap.docs) {
+  for (let i = 0; i < chunksSnap.docs.length; i += 1) {
+    const chunkDoc = chunksSnap.docs[i];
     const data = chunkDoc.data();
+    const expectedIdx = i;
+    if (chunkDoc.id !== String(expectedIdx) || data.index !== expectedIdx) {
+      throw new Error("This file appears corrupted and could not be opened.");
+    }
     const iv = typeof data.iv === "string" ? data.iv : "";
     const ct = typeof data.ct === "string" ? data.ct : "";
     if (!iv || !ct) {
@@ -1233,6 +1252,10 @@ export async function downloadEncryptedMedia(
     decryptedParts.push(plain);
     totalLength += plain.byteLength;
     onProgress?.(totalLength, Math.max(meta.size, totalLength));
+  }
+
+  if (meta.size > 0 && totalLength !== meta.size) {
+    throw new Error("This file appears corrupted and could not be opened.");
   }
 
   const combined = new Uint8Array(new ArrayBuffer(totalLength));

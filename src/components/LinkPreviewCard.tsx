@@ -20,6 +20,7 @@ const API_BASE =
 const POSITIVE_CACHE_TTL_MS = 30 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 200;
+const MAX_THUMB_CACHE_ENTRIES = 60;
 
 interface CacheEntry {
   data: LinkPreviewData | null;
@@ -27,7 +28,30 @@ interface CacheEntry {
 }
 
 const previewCache = new Map<string, CacheEntry>();
+const thumbBlobCache = new Map<string, { blob: Blob; expiresAt: number }>();
 const inflight = new Map<string, Promise<LinkPreviewData | null>>();
+
+function getCachedThumbBlob(url: string): Blob | null {
+  const entry = thumbBlobCache.get(url);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    thumbBlobCache.delete(url);
+    return null;
+  }
+  thumbBlobCache.delete(url);
+  thumbBlobCache.set(url, entry);
+  return entry.blob;
+}
+
+function setCachedThumbBlob(url: string, blob: Blob): void {
+  if (thumbBlobCache.has(url)) thumbBlobCache.delete(url);
+  while (thumbBlobCache.size >= MAX_THUMB_CACHE_ENTRIES) {
+    const oldestKey = thumbBlobCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    thumbBlobCache.delete(oldestKey);
+  }
+  thumbBlobCache.set(url, { blob, expiresAt: Date.now() + POSITIVE_CACHE_TTL_MS });
+}
 
 function getCachedPreview(url: string): { hit: true; data: LinkPreviewData | null } | { hit: false } {
   const entry = previewCache.get(url);
@@ -59,6 +83,7 @@ function setCachedPreview(url: string, data: LinkPreviewData | null): void {
 
 registerLogoutHook(() => {
   previewCache.clear();
+  thumbBlobCache.clear();
   inflight.clear();
 });
 
@@ -151,6 +176,7 @@ export function LinkPreviewCard({ text }: { text: string }) {
       setData(cached.data);
       return;
     }
+    setData(null);
     let alive = true;
     void fetchLinkPreview(url).then((res) => {
       if (alive) setData(res);
@@ -169,6 +195,17 @@ export function LinkPreviewCard({ text }: { text: string }) {
     }
     let alive = true;
     let objectUrl: string | null = null;
+    const cachedBlob = getCachedThumbBlob(imageUrl);
+    if (cachedBlob) {
+      objectUrl = URL.createObjectURL(cachedBlob);
+      setThumbUrl(objectUrl);
+      return () => {
+        alive = false;
+        setThumbUrl(null);
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      };
+    }
+
     const controller = new AbortController();
 
     void (async () => {
@@ -188,6 +225,7 @@ export function LinkPreviewCard({ text }: { text: string }) {
         if (!blob.type.startsWith("image/") || blob.type.toLowerCase().includes("svg")) {
           return;
         }
+        setCachedThumbBlob(imageUrl, blob);
         objectUrl = URL.createObjectURL(blob);
         setThumbUrl(objectUrl);
       } catch {

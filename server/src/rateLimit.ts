@@ -2,13 +2,20 @@ import crypto from "node:crypto";
 import admin from "firebase-admin";
 
 const RATE_COLLECTION = "_rate_limits";
+const MAX_FALLBACK_BUCKETS = 2000;
 const fallbackBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function inMemoryLimited(key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
-  if (fallbackBuckets.size > 1000) {
+  if (fallbackBuckets.size >= MAX_FALLBACK_BUCKETS) {
     for (const [k, v] of fallbackBuckets.entries()) {
       if (now > v.resetAt) fallbackBuckets.delete(k);
+    }
+    // Bound memory even under floods of active unique IPs within the same window.
+    while (fallbackBuckets.size >= MAX_FALLBACK_BUCKETS) {
+      const oldest = fallbackBuckets.keys().next().value;
+      if (!oldest) break;
+      fallbackBuckets.delete(oldest);
     }
   }
   const entry = fallbackBuckets.get(key);

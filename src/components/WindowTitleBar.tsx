@@ -11,17 +11,29 @@ interface WindowControlsProps {
 export function WindowControls({ variant = "default" }: WindowControlsProps) {
   const handleMinimize = async () => {
     if (!isTauriRuntime()) return;
-    await getCurrentWindow().minimize();
+    try {
+      await getCurrentWindow().minimize();
+    } catch {
+      // ignore window IPC errors
+    }
   };
 
   const handleToggleMaximize = async () => {
     if (!isTauriRuntime()) return;
-    await getCurrentWindow().toggleMaximize();
+    try {
+      await getCurrentWindow().toggleMaximize();
+    } catch {
+      // ignore window IPC errors
+    }
   };
 
   const handleClose = async () => {
     if (!isTauriRuntime()) return;
-    await getCurrentWindow().close();
+    try {
+      await getCurrentWindow().close();
+    } catch {
+      // ignore window IPC errors
+    }
   };
 
   const isSegmented = variant === "segmented";
@@ -90,7 +102,7 @@ export function WindowTitleBar() {
         </div>
       </div>
 
-      <div className="titlebar-right">
+      <div className="titlebar-right" data-tauri-drag-region>
         <WindowControls />
       </div>
     </header>

@@ -12,10 +12,26 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm --prefix server ci
+      - run: npx tsc --noEmit
+      - run: npx vite build
+      - run: npm --prefix server run build
+      - run: npm test
+
   build-windows:
+    needs: [verify]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +44,7 @@ jobs:
         with:
           workspaces: src-tauri -> target
       - run: npm ci
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: npx tauri build --no-bundle
       - uses: actions/upload-artifact@v4
         with:
@@ -35,6 +52,7 @@ jobs:
           path: src-tauri/target/release/nexus-client.exe
 
   build-android:
+    needs: [verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,28 +71,47 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - run: npm ci
-      - name: Configure optional release keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      - name: Init Android project & configure release keystore
         env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p src-tauri/gen/android
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > src-tauri/gen/android/release.keystore
-          cat > src-tauri/gen/android/keystore.properties <<EOF
-          password=$ANDROID_KEYSTORE_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          keyPassword=$ANDROID_KEY_PASSWORD
-          storeFile=release.keystore
-          EOF
-      - name: Init & build universal release APK
+          set -euo pipefail
+          node android/scripts/run-device.mjs --init
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Missing required ANDROID_KEYSTORE_* release secrets."
+            exit 1
+          fi
+          case "$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Keystore secret contains invalid newline characters."
+              exit 1
+              ;;
+          esac
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > src-tauri/gen/android/release.keystore
+          python3 - <<'PY'
+          import os
+          def esc(val):
+              return val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:")
+          lines = [
+              f"storePassword={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
+              f"password={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
+              f"keyAlias={esc(os.environ['ANDROID_KEY_ALIAS'])}",
+              f"keyPassword={esc(os.environ['ANDROID_KEY_PASSWORD'])}",
+              "storeFile=release.keystore",
+          ]
+          with open("src-tauri/gen/android/keystore.properties", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+      - name: Build universal release APK
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           NEXUS_REQUIRE_RELEASE_KEYSTORE: "1"
         run: |
-          node android/scripts/run-device.mjs --init
+          node android/scripts/sync.mjs
           npx tauri android build --apk
       - name: Stage APK
         run: |
@@ -88,6 +125,8 @@ jobs:
   publish-release:
     needs: [build-windows, build-android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

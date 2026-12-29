@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitUiHint } from "../components/NotificationToast";
+import { onAuthStateChanged } from "firebase/auth";
+import { auth } from "../lib/firebase";
 import { registerLogoutHook, toUserErrorMessage } from "./authBridge";
 import { downloadEncryptedMedia, formatFileSize, type AttachmentMeta } from "./chatSync";
 import { isAndroidClient } from "./deviceSessionService";
@@ -39,11 +41,31 @@ function getAndroidBridge(): AndroidDownloadBridge | undefined {
   return (window as unknown as { NexusAndroidAuth?: AndroidDownloadBridge }).NexusAndroidAuth;
 }
 
-const HISTORY_STORAGE_KEY = "nexus_dl_history_v1";
+const LEGACY_HISTORY_STORAGE_KEY = "nexus_dl_history_v1";
+const HISTORY_STORAGE_KEY_PREFIX = "nexus_dl_history_v2:";
 const MAX_HISTORY = 24;
 const cancelledIds = new Set<string>();
 const downloadControllers = new Map<string, AbortController>();
+const retryMeta = new Map<string, { attachment: AttachmentMeta; ctx: DownloadContext }>();
 const listeners = new Set<() => void>();
+let dlAuthEpoch = 0;
+let activeDlUid: string | null = null;
+
+function historyKeyForUid(uid: string): string {
+  return `${HISTORY_STORAGE_KEY_PREFIX}${uid}`;
+}
+
+function isPersistentSession(): boolean {
+  try {
+    return !(
+      typeof sessionStorage !== "undefined" &&
+      Boolean(sessionStorage.getItem("nexus_cached_profile_v1")) &&
+      !localStorage.getItem("nexus_cached_profile_v1")
+    );
+  } catch {
+    return true;
+  }
+}
 
 function formatPreviewPath(folder: string, fileName: string): string {
   const cleanFolder = folder.replace(/[\\/]+$/, "");
@@ -52,9 +74,13 @@ function formatPreviewPath(folder: string, fileName: string): string {
   return `${cleanFolder}${sep}${cleanName}`;
 }
 
-function loadPersistedHistory(): DownloadItem[] {
+function loadPersistedHistory(uid: string | null): DownloadItem[] {
+  if (!uid) return [];
   try {
-    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
+    const raw =
+      (typeof sessionStorage !== "undefined" ? sessionStorage.getItem(historyKeyForUid(uid)) : null) ??
+      localStorage.getItem(historyKeyForUid(uid));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -70,30 +96,67 @@ function loadPersistedHistory(): DownloadItem[] {
 }
 
 function persistHistory(): void {
+  if (!activeDlUid) return;
   try {
+    const key = historyKeyForUid(activeDlUid);
     const finished = itemsState
       .filter((i) => i.status !== "downloading")
       .slice(0, MAX_HISTORY);
-    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(finished));
+    const serialized = JSON.stringify(finished);
+    if (isPersistentSession()) {
+      localStorage.setItem(key, serialized);
+      if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(key);
+    } else if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(key, serialized);
+      localStorage.removeItem(key);
+    }
   } catch {
     // ignore quota errors
   }
 }
 
-const itemsState: DownloadItem[] = loadPersistedHistory();
+const itemsState: DownloadItem[] = [];
 
-registerLogoutHook(() => {
+function syncDownloadUid(uid: string | null): void {
+  const nextUid = uid && uid.trim() ? uid.trim() : null;
+  if (nextUid === activeDlUid) return;
+  activeDlUid = nextUid;
+  itemsState.length = 0;
+  itemsState.push(...loadPersistedHistory(nextUid));
+  for (const l of listeners) l();
+}
+
+try {
+  syncDownloadUid(auth.currentUser?.uid ?? null);
+  if (typeof window !== "undefined") {
+    onAuthStateChanged(auth, (user) => syncDownloadUid(user?.uid ?? null));
+  }
+} catch {
+  // ignore non-browser init
+}
+
+registerLogoutHook((uid) => {
+  dlAuthEpoch += 1;
   cancelledIds.clear();
+  retryMeta.clear();
   for (const ctrl of downloadControllers.values()) {
     ctrl.abort();
   }
   downloadControllers.clear();
   itemsState.length = 0;
   try {
-    localStorage.removeItem(HISTORY_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
+    const targetUid = uid || activeDlUid;
+    if (targetUid) {
+      localStorage.removeItem(historyKeyForUid(targetUid));
+      if (typeof sessionStorage !== "undefined") {
+        sessionStorage.removeItem(historyKeyForUid(targetUid));
+      }
+    }
   } catch {
     // ignore
   }
+  activeDlUid = null;
   for (const l of listeners) l();
 });
 
@@ -111,6 +174,7 @@ export function cancelDownloadItem(id: string): void {
   }
   patchItem(id, {
     status: "cancelled",
+    path: null,
     speedBps: 0,
     etaSecs: null,
     error: "Cancelled",
@@ -223,10 +287,29 @@ export function useDownloads(): DownloadItem[] {
 export function clearFinishedDownloads(): void {
   for (let i = itemsState.length - 1; i >= 0; i -= 1) {
     if (itemsState[i].status !== "downloading") {
-      itemsState.splice(i, 1);
+      const removed = itemsState.splice(i, 1)[0];
+      cancelledIds.delete(removed.id);
+      retryMeta.delete(removed.id);
     }
   }
   emit();
+}
+
+export function canRetryDownloadItem(id: string): boolean {
+  return retryMeta.has(id);
+}
+
+export async function retryDownloadItem(id: string): Promise<void> {
+  const saved = retryMeta.get(id);
+  if (!saved) return;
+  const idx = itemsState.findIndex((i) => i.id === id);
+  if (idx !== -1 && itemsState[idx].status !== "downloading") {
+    itemsState.splice(idx, 1);
+    retryMeta.delete(id);
+    cancelledIds.delete(id);
+    emit();
+  }
+  await startAttachmentDownload(saved.attachment, saved.ctx);
 }
 
 export async function openDownloadItem(item: DownloadItem): Promise<void> {
@@ -435,10 +518,15 @@ async function runSingleDownloadTask(
       }
     } else {
       triggerBrowserBlobDownload(blob, attachment.name);
-      savedPath = attachment.name;
+      savedPath = null;
+    }
+
+    if (isCancelled()) {
+      return "cancelled";
     }
 
     const totalSize = blob.size || attachment.size;
+    retryMeta.delete(itemId);
     patchItem(itemId, {
       status: "completed",
       name: savedName,
@@ -463,12 +551,12 @@ async function runSingleDownloadTask(
     return "completed";
   } catch (err) {
     if (isCancelled()) {
-      cancelledIds.delete(itemId);
       return "cancelled";
     }
     const msg = toUserErrorMessage(err, "Download failed.");
     patchItem(itemId, {
       status: "failed",
+      path: null,
       speedBps: 0,
       etaSecs: null,
       error: msg,
@@ -482,6 +570,7 @@ async function runSingleDownloadTask(
     if (signal) {
       signal.removeEventListener("abort", onParentAbort);
     }
+    cancelledIds.delete(itemId);
     downloadControllers.delete(itemId);
   }
 }
@@ -490,6 +579,8 @@ export async function startAttachmentDownload(
   attachment: AttachmentMeta,
   ctx: DownloadContext
 ): Promise<void> {
+  const startEpoch = dlAuthEpoch;
+  syncDownloadUid(ctx.uid);
   let target:
     | { mode: "path"; path: string }
     | { mode: "folder"; folder: string }
@@ -504,7 +595,7 @@ export async function startAttachmentDownload(
         const chosen = await invoke<string | null>("pick_save_path", {
           defaultName: attachment.name,
         });
-        if (!chosen) return;
+        if (!chosen || startEpoch !== dlAuthEpoch) return;
         target = { mode: "path", path: chosen };
       } catch (err) {
         emitUiHint(
@@ -516,8 +607,10 @@ export async function startAttachmentDownload(
       }
     }
   }
+  if (startEpoch !== dlAuthEpoch) return;
 
   const itemId = `dl-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  retryMeta.set(itemId, { attachment, ctx: { ...ctx, cachedBlob: undefined } });
   addItem({
     id: itemId,
     name: attachment.name,
@@ -550,6 +643,8 @@ export async function startBatchDownload(
     return;
   }
 
+  const startEpoch = dlAuthEpoch;
+  syncDownloadUid(ctx.uid);
   let target:
     | { mode: "folder"; folder: string }
     | { mode: "platform" } = { mode: "platform" };
@@ -561,7 +656,7 @@ export async function startBatchDownload(
     } else {
       try {
         const chosenFolder = await invoke<string | null>("pick_save_folder");
-        if (!chosenFolder) return;
+        if (!chosenFolder || startEpoch !== dlAuthEpoch) return;
         target = { mode: "folder", folder: chosenFolder };
       } catch (err) {
         emitUiHint(
@@ -573,9 +668,11 @@ export async function startBatchDownload(
       }
     }
   }
+  if (startEpoch !== dlAuthEpoch) return;
 
   const queued = attachments.map((att, idx) => {
     const id = `dl-${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}`;
+    retryMeta.set(id, { attachment: att, ctx });
     addItem({
       id,
       name: att.name,

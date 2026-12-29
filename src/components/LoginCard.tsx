@@ -108,8 +108,9 @@ export function LoginCard({
     "idle" | "checking" | "available" | "taken" | "invalid"
   >("idle");
   const [otpDigits, setOtpDigits] = useState<string[]>(EMPTY_OTP);
-  const [resendCountdown, setResendCountdown] = useState(0);
-  const [otpExpiresSecs, setOtpExpiresSecs] = useState(0);
+  const [resendEndsAt, setResendEndsAt] = useState(0);
+  const [expiresEndsAt, setExpiresEndsAt] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [otpUsernameConflict, setOtpUsernameConflict] = useState(false);
   const [deletionInfo, setDeletionInfo] = useState<PendingDeletionInfo | null>(
     initialPendingDeletion ?? null
@@ -119,6 +120,8 @@ export function LoginCard({
     initialNotice ?? null
   );
 
+  const resendCountdown = Math.max(0, Math.ceil((resendEndsAt - nowMs) / 1000));
+  const otpExpiresSecs = Math.max(0, Math.ceil((expiresEndsAt - nowMs) / 1000));
   const otpValue = otpDigits.join("");
   const passwordStrength = evaluatePasswordStrength(password);
 
@@ -157,13 +160,12 @@ export function LoginCard({
   useEffect(() => {
     const isOtpScreen = mode === "verify-otp" || (mode === "recover-account" && recoverStep === "otp");
     if (!isOtpScreen) return;
-    if (resendCountdown <= 0 && otpExpiresSecs <= 0) return;
+    if (resendEndsAt <= Date.now() && expiresEndsAt <= Date.now()) return;
     const timer = window.setInterval(() => {
-      setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
-      setOtpExpiresSecs((prev) => (prev > 0 ? prev - 1 : 0));
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [mode, recoverStep, resendCountdown > 0, otpExpiresSecs > 0]);
+  }, [mode, recoverStep, resendEndsAt, expiresEndsAt]);
 
   useEffect(() => {
     if (mode !== "register" && mode !== "complete-setup") {
@@ -214,8 +216,8 @@ export function LoginCard({
       setPassword("");
       setConfirmPassword("");
       setOtpDigits(EMPTY_OTP);
-      setResendCountdown(0);
-      setOtpExpiresSecs(0);
+      setResendEndsAt(0);
+      setExpiresEndsAt(0);
     }
   };
 
@@ -259,17 +261,21 @@ export function LoginCard({
         setFeedback({ kind: "info", text: dispatch.message });
         return;
       }
+      const t = Date.now();
       setEmail(dispatch.email);
       setOtpDigits(EMPTY_OTP);
-      setResendCountdown(dispatch.resendAfterSecs);
-      setOtpExpiresSecs(dispatch.expiresInSecs);
+      setNowMs(t);
+      setResendEndsAt(t + dispatch.resendAfterSecs * 1000);
+      setExpiresEndsAt(t + dispatch.expiresInSecs * 1000);
       setFeedback({
         kind: "info",
         text: `New 6-digit code sent to ${dispatch.email}. Check your inbox or spam folder.`,
       });
     } catch (err) {
       if (err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
-        setResendCountdown(err.retryAfterSecs);
+        const t = Date.now();
+        setNowMs(t);
+        setResendEndsAt(t + err.retryAfterSecs * 1000);
       }
       setFeedback({
         kind: "error",
@@ -282,6 +288,7 @@ export function LoginCard({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting || resendingOtp) return;
     if (mode === "recover-account" && recoverStep === "prompt") {
       setRecoverStep("password");
       setFeedback(null);
@@ -317,10 +324,12 @@ export function LoginCard({
           password,
           confirmPassword
         );
+        const t = Date.now();
         setEmail(dispatch.email);
         setOtpDigits(EMPTY_OTP);
-        setResendCountdown(dispatch.resendAfterSecs);
-        setOtpExpiresSecs(dispatch.expiresInSecs);
+        setNowMs(t);
+        setResendEndsAt(t + dispatch.resendAfterSecs * 1000);
+        setExpiresEndsAt(t + dispatch.expiresInSecs * 1000);
         setMode("verify-otp");
         setFeedback({
           kind: "info",
@@ -345,9 +354,11 @@ export function LoginCard({
             setFeedback({ kind: "info", text: dispatch.message });
             return;
           }
+          const t = Date.now();
           setOtpDigits(EMPTY_OTP);
-          setResendCountdown(dispatch.resendAfterSecs);
-          setOtpExpiresSecs(dispatch.expiresInSecs);
+          setNowMs(t);
+          setResendEndsAt(t + dispatch.resendAfterSecs * 1000);
+          setExpiresEndsAt(t + dispatch.expiresInSecs * 1000);
           setRecoverStep("otp");
           setFeedback({
             kind: "info",
@@ -375,7 +386,9 @@ export function LoginCard({
       }
     } catch (err) {
       if (mode === "register" && err instanceof AuthApiError && typeof err.retryAfterSecs === "number") {
-        setResendCountdown(err.retryAfterSecs);
+        const t = Date.now();
+        setNowMs(t);
+        setResendEndsAt(t + err.retryAfterSecs * 1000);
       }
       if ((mode === "verify-otp" || (mode === "recover-account" && recoverStep === "otp")) && err instanceof AuthApiError) {
         if (err.code === "username-taken") {
@@ -392,8 +405,8 @@ export function LoginCard({
           err.code === "otp-missing"
         ) {
           setOtpDigits(EMPTY_OTP);
-          setOtpExpiresSecs(0);
-          setResendCountdown(0);
+          setExpiresEndsAt(0);
+          setResendEndsAt(0);
         }
       }
       if (mode === "recover-account" && err instanceof AuthApiError && err.code === "account-purged") {
@@ -411,6 +424,7 @@ export function LoginCard({
   };
 
   const handleOAuthSignIn = async (provider: "google" | "github") => {
+    if (submitting || resendingOtp) return;
     const label = provider === "github" ? "GitHub" : "Google";
     setSubmitting(true);
     setOauthWaiting(provider);
@@ -456,6 +470,7 @@ export function LoginCard({
   };
 
   const handleSwitchAccount = async () => {
+    if (submitting) return;
     setSubmitting(true);
     try {
       clearPendingOAuthLink();
@@ -588,7 +603,7 @@ export function LoginCard({
           <span>Nexus Access</span>
         </div>
 
-        <div className="auth-grid">
+        <div className={`auth-grid ${mode !== "login" ? "auth-grid--single" : ""}`}>
           {/* Left Column: Email, Username, Password, OTP Verification, Recovery, OAuth */}
           <div>
             <div className="auth-header">
@@ -1076,8 +1091,8 @@ export function LoginCard({
             </form>
           </div>
 
-          {/* Right Column: Floating QR Login Panel */}
-          <QrLoginPanel onAuthenticated={onAuthenticated} />
+          {/* Right Column: Floating QR Login Panel (only mounted while on Login view) */}
+          {mode === "login" && <QrLoginPanel onAuthenticated={onAuthenticated} />}
         </div>
       </section>
     </div>

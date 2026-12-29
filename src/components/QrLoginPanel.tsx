@@ -20,9 +20,16 @@ interface QrLoginPanelProps {
 }
 
 export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
-  const [isMobile] = useState(
+  const [isMobile, setIsMobile] = useState(
     () => typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches
   );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 820px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [status, setStatus] = useState<QrPanelStatus>("loading");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -167,15 +174,21 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
             sessionRef.current = null;
             setPanelStatus("approving");
             setErrorMsg(null);
-            window.clearInterval(poll);
             try {
               const authRes = await completeQrSignIn(res.customToken);
               if (!activeRef.current) return;
               if (authRes.status === "authenticated") {
                 onAuthRef.current?.(authRes.profile);
+              } else if (authRes.status === "pending_deletion" || authRes.status === "purged") {
+                setPanelStatus("error");
+                setErrorMsg(
+                  authRes.status === "pending_deletion"
+                    ? "This account is scheduled for deletion. Sign in with email/password to recover it."
+                    : "This account has been deleted."
+                );
               } else {
                 setPanelStatus("error");
-                setErrorMsg("Account setup incomplete. Click QR to retry.");
+                setErrorMsg("Finish account setup using email/OAuth sign-in, then retry QR login.");
               }
             } catch (err) {
               if (!activeRef.current) return;

@@ -32,8 +32,11 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -65,6 +68,7 @@ import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,14 +76,14 @@ import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   @Volatile private var attachedWebView: WebView? = null
+  @Volatile private var lastKnownWebViewOrigin: String = ""
   @Volatile private var credentialManager: CredentialManager? = null
-  @Volatile private var cachedClientId: String? = null
-  @Volatile private var cachedGoogleRequest: GetCredentialRequest? = null
   @Volatile private var pendingConversationId: String? = null
   @Volatile private var pendingUpdateApkPath: String? = null
   @Volatile private var pendingCameraFile: java.io.File? = null
   @Volatile private var pendingCameraUri: Uri? = null
   private val updateInProgress = AtomicBoolean(false)
+  private val secureRandom = SecureRandom()
 
   private val cameraPermissionLauncher = registerForActivityResult(
     ActivityResultContracts.RequestPermission()
@@ -94,7 +98,13 @@ class MainActivity : TauriActivity() {
   private val takePictureLauncher = registerForActivityResult(
     ActivityResultContracts.TakePicture()
   ) { success ->
-    val file = pendingCameraFile
+    val savedPath = getSharedPreferences("nexus_camera", Context.MODE_PRIVATE)
+      .getString("pending_camera_path", null)
+    getSharedPreferences("nexus_camera", Context.MODE_PRIVATE)
+      .edit()
+      .remove("pending_camera_path")
+      .apply()
+    val file = pendingCameraFile ?: savedPath?.let { java.io.File(it) }
     pendingCameraFile = null
     pendingCameraUri = null
     if (!success || file == null || !file.exists() || file.length() <= 0L) {
@@ -139,12 +149,20 @@ class MainActivity : TauriActivity() {
         val uri = FileProvider.getUriForFile(this@MainActivity, authority, photoFile)
         pendingCameraFile = photoFile
         pendingCameraUri = uri
+        getSharedPreferences("nexus_camera", Context.MODE_PRIVATE)
+          .edit()
+          .putString("pending_camera_path", photoFile.absolutePath)
+          .apply()
         takePictureLauncher.launch(uri)
       } catch (e: Exception) {
         Log.w(TAG, "launchNativeCamera failed: ${e.message}")
         try { pendingCameraFile?.delete() } catch (_: Exception) {}
         pendingCameraFile = null
         pendingCameraUri = null
+        getSharedPreferences("nexus_camera", Context.MODE_PRIVATE)
+          .edit()
+          .remove("pending_camera_path")
+          .apply()
         dispatchCameraPhotoError("Could not open camera.")
       }
     }
@@ -224,6 +242,24 @@ class MainActivity : TauriActivity() {
       "objects.githubusercontent.com",
       "release-assets.githubusercontent.com"
     )
+    private val ALLOWED_AUTH_CUSTOM_TAB_HOSTS = setOf(
+      "studio-9065238273-1cb46.firebaseapp.com",
+      "studio-9065238273-1cb46.web.app",
+      "accounts.google.com",
+      "github.com",
+      "nexus-client-eta.vercel.app"
+    )
+    private val BLOCKED_OPEN_MIMES = setOf(
+      "application/vnd.android.package-archive",
+      "text/html",
+      "application/xhtml+xml",
+      "image/svg+xml",
+      "application/javascript",
+      "text/javascript",
+      "application/x-javascript",
+      "application/x-sh",
+      "text/x-shellscript"
+    )
     private val SHA256_HEX_RE = Regex("^[a-fA-F0-9]{64}$")
 
     @Volatile private var activeInstanceRef: WeakReference<MainActivity>? = null
@@ -282,6 +318,47 @@ class MainActivity : TauriActivity() {
     }
     ViewCompat.requestApplyInsets(contentView)
 
+    savedInstanceState?.getString("pending_camera_path")?.let { path ->
+      val f = File(path)
+      if (f.canonicalPath.startsWith(File(cacheDir, "camera").canonicalPath)) {
+        pendingCameraFile = f
+      }
+    }
+    savedInstanceState?.getString("pending_update_apk_path")?.let { path ->
+      val f = File(path)
+      if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath)) {
+        pendingUpdateApkPath = f.absolutePath
+      }
+    } ?: run {
+      getSharedPreferences("nexus_updater", Context.MODE_PRIVATE)
+        .getString("pending_update_apk_path", null)?.let { path ->
+          val f = File(path)
+          if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath)) {
+            pendingUpdateApkPath = f.absolutePath
+          }
+        }
+    }
+
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val wv = attachedWebView
+        if (wv == null) {
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+          return
+        }
+        wv.evaluateJavascript(
+          "(function(){var ev=new CustomEvent('nexus-android-back',{cancelable:true});return !window.dispatchEvent(ev);})()"
+        ) { result ->
+          if (result == "true") return@evaluateJavascript
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+        }
+      }
+    })
+
     extractConversationId(intent)?.let { convId ->
       pendingConversationId = convId
       if (NexusMessagingService.isDebugBuild(applicationContext)) {
@@ -311,6 +388,134 @@ class MainActivity : TauriActivity() {
       dispatchOpenConversation(convId)
     } else if (intent.data?.scheme == "nexus") {
       Log.i(TAG, "onNewIntent auth redirect scheme=${intent.data?.scheme} host=${intent.data?.host}")
+    } else if (intent.action == Intent.ACTION_MAIN || intent.action == ACTION_OPEN_CONVERSATION) {
+      pendingConversationId = null
+    }
+  }
+
+  override fun onSaveInstanceState(outState: Bundle) {
+    super.onSaveInstanceState(outState)
+    pendingCameraFile?.absolutePath?.let { outState.putString("pending_camera_path", it) }
+    pendingUpdateApkPath?.let { outState.putString("pending_update_apk_path", it) }
+  }
+
+  private fun isAllowedAppOrigin(rawUrl: String?): Boolean {
+    if (rawUrl.isNullOrBlank()) return false
+    if (rawUrl == "about:blank") return true
+    return try {
+      val uri = Uri.parse(rawUrl)
+      val scheme = uri.scheme?.lowercase() ?: return false
+      val host = uri.host?.lowercase() ?: return false
+      if (host == "tauri.localhost" && (scheme == "https" || scheme == "http")) return true
+      val isDebug = NexusMessagingService.isDebugBuild(applicationContext)
+      if (isDebug && scheme == "http" && (host == "localhost" || host == "127.0.0.1")) return true
+      false
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun isAllowedBridgeOrigin(): Boolean {
+    val origin = lastKnownWebViewOrigin
+    return origin.isEmpty() || isAllowedAppOrigin(origin)
+  }
+
+  private fun openExternalUrlInCustomTab(rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    val parsed = try { URL(trimmed) } catch (_: Exception) { return }
+    if (!parsed.protocol.equals("https", ignoreCase = true) || parsed.userInfo != null) return
+    val host = parsed.host.lowercase()
+    if (!ALLOWED_AUTH_CUSTOM_TAB_HOSTS.contains(host)) return
+    runOnUiThread {
+      val uri = Uri.parse(trimmed)
+      val openStartMs = SystemClock.elapsedRealtime()
+      try {
+        val colorParams = CustomTabColorSchemeParams.Builder()
+          .setToolbarColor(Color.BLACK)
+          .setNavigationBarColor(Color.BLACK)
+          .setSecondaryToolbarColor(Color.BLACK)
+          .build()
+
+        val builder = customTabsSession?.let { CustomTabsIntent.Builder(it) }
+          ?: CustomTabsIntent.Builder()
+
+        val customTabsIntent = builder
+          .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+          .setDefaultColorSchemeParams(colorParams)
+          .setShowTitle(true)
+          .setUrlBarHidingEnabled(false)
+          .build()
+
+        customTabsIntent.launchUrl(this@MainActivity, uri)
+        Log.i(
+          TAG,
+          "CustomTab launched (warmSession=${customTabsSession != null}) in ${SystemClock.elapsedRealtime() - openStartMs}ms"
+        )
+      } catch (_: Exception) {
+        try {
+          startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (_: Exception) {
+          // No browser installed to handle OAuth URL
+        }
+      }
+    }
+  }
+
+  private fun installWebViewOriginGuard(webView: WebView) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val prev = webView.webViewClient
+    webView.webViewClient = object : WebViewClient() {
+      override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        val url = request?.url?.toString() ?: return true
+        if (isAllowedAppOrigin(url)) {
+          return prev.shouldOverrideUrlLoading(view, request)
+        }
+        if (url.startsWith("https://", ignoreCase = true)) {
+          try {
+            val uri = Uri.parse(url)
+            if (ALLOWED_AUTH_CUSTOM_TAB_HOSTS.contains(uri.host?.lowercase())) {
+              openExternalUrlInCustomTab(url)
+            } else {
+              startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              })
+            }
+          } catch (_: Exception) {
+            // No handler available
+          }
+        }
+        return true
+      }
+
+      override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        if (url != null) lastKnownWebViewOrigin = url
+        prev.onPageStarted(view, url, favicon)
+      }
+
+      override fun onPageFinished(view: WebView?, url: String?) {
+        if (url != null) lastKnownWebViewOrigin = url
+        prev.onPageFinished(view, url)
+      }
+
+      override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        if (url != null) lastKnownWebViewOrigin = url
+        prev.doUpdateVisitedHistory(view, url, isReload)
+      }
+
+      override fun onReceivedError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: android.webkit.WebResourceError?
+      ) {
+        prev.onReceivedError(view, request, error)
+      }
+
+      override fun shouldInterceptRequest(
+        view: WebView?,
+        request: WebResourceRequest?
+      ): android.webkit.WebResourceResponse? {
+        return prev.shouldInterceptRequest(view, request)
+      }
     }
   }
 
@@ -318,6 +523,7 @@ class MainActivity : TauriActivity() {
     val attachStartMs = SystemClock.elapsedRealtime()
     super.onWebViewCreate(webView)
     attachedWebView = webView
+    installWebViewOriginGuard(webView)
     webView.addJavascriptInterface(NexusAuthBridge(), "NexusAndroidAuth")
     Log.i(TAG, "NexusAndroidAuth JS bridge attached in ${SystemClock.elapsedRealtime() - attachStartMs}ms")
 
@@ -356,22 +562,39 @@ class MainActivity : TauriActivity() {
       evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-resume'));")
     }
     // Resume staged APK install automatically once user returns from enabling "Install unknown apps"
+    // — re-verifying SHA-256 + package/cert signature before launching PackageInstaller!
     val stagedPath = pendingUpdateApkPath
     if (stagedPath != null && canInstallUnknownApps()) {
       pendingUpdateApkPath = null
+      val prefs = getSharedPreferences("nexus_updater", Context.MODE_PRIVATE)
+      val expectedSha = prefs.getString("pending_update_sha256", null)?.trim()?.lowercase()
+      prefs.edit().remove("pending_update_apk_path").remove("pending_update_sha256").apply()
       val apkFile = File(stagedPath)
-      if (apkFile.exists()) {
-        launchApkInstaller(apkFile)
+      val allowedDir = File(cacheDir, "updates")
+      if (apkFile.exists() && expectedSha != null && apkFile.canonicalPath.startsWith(allowedDir.canonicalPath)) {
+        lifecycleScope.launch(Dispatchers.IO) {
+          val ok = try {
+            computeSha256Hex(apkFile) == expectedSha && verifyApkArchive(apkFile)
+          } catch (_: Exception) {
+            false
+          }
+          if (ok) {
+            launchApkInstaller(apkFile)
+          } else {
+            try { apkFile.delete() } catch (_: Exception) {}
+            emitUpdateProgress("error", 0L, 0L, 0, "Security check failed — update discarded.")
+          }
+        }
       }
     }
   }
 
-  override fun onPause() {
+  override fun onStop() {
     isActivityForeground = false
     if (attachedWebView != null) {
       evaluateJs("window.dispatchEvent(new CustomEvent('nexus-app-pause'));")
     }
-    super.onPause()
+    super.onStop()
   }
 
   override fun onDestroy() {
@@ -394,8 +617,6 @@ class MainActivity : TauriActivity() {
     customTabsConnection = null
     customTabsSession = null
     credentialManager = null
-    cachedGoogleRequest = null
-    cachedClientId = null
     super.onDestroy()
   }
 
@@ -407,20 +628,16 @@ class MainActivity : TauriActivity() {
     return created
   }
 
-  @Synchronized
-  private fun getOrBuildGoogleRequest(cleanClientId: String): GetCredentialRequest {
-    val existing = cachedGoogleRequest
-    if (existing != null && cachedClientId == cleanClientId) {
-      return existing
-    }
-    // Explicit "Continue with Google" button option (never blocked by One Tap cooldown)
-    val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(cleanClientId).build()
-    val request = GetCredentialRequest.Builder()
+  private fun buildGoogleRequest(cleanClientId: String): GetCredentialRequest {
+    val nonceBytes = ByteArray(24)
+    secureRandom.nextBytes(nonceBytes)
+    val nonce = Base64.encodeToString(nonceBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(cleanClientId)
+      .setNonce(nonce)
+      .build()
+    return GetCredentialRequest.Builder()
       .addCredentialOption(signInWithGoogleOption)
       .build()
-    cachedClientId = cleanClientId
-    cachedGoogleRequest = request
-    return request
   }
 
   private fun warmCustomTabs() {
@@ -468,6 +685,7 @@ class MainActivity : TauriActivity() {
 
   private fun extractConversationId(intent: Intent?): String? {
     if (intent == null) return null
+    if (intent.action != ACTION_OPEN_CONVERSATION) return null
     if (intent.data?.scheme == "nexus") return null
     val raw = intent.getStringExtra(EXTRA_CONVERSATION_ID)?.trim() ?: return null
     return if (conversationIdPattern.matches(raw)) raw else null
@@ -507,10 +725,81 @@ class MainActivity : TauriActivity() {
   private fun isAllowedUpdateUrl(rawUrl: String): Boolean {
     return try {
       val parsed = URL(rawUrl)
-      parsed.protocol.equals("https", ignoreCase = true) &&
-        parsed.userInfo == null &&
-        ALLOWED_UPDATE_HOSTS.contains(parsed.host.lowercase())
+      val host = parsed.host.lowercase()
+      val effectivePort = if (parsed.port == -1) parsed.defaultPort else parsed.port
+      if (!parsed.protocol.equals("https", ignoreCase = true) || parsed.userInfo != null || effectivePort != 443) {
+        return false
+      }
+      if (host == "github.com") {
+        parsed.path.startsWith("/Spandan-0230/nexus-client/releases/download/") ||
+          parsed.path == "/Spandan-0230/nexus-client/releases/latest/download/latest.json"
+      } else {
+        ALLOWED_UPDATE_HOSTS.contains(host)
+      }
     } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun computeSha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+      val buf = ByteArray(32 * 1024)
+      while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        md.update(buf, 0, n)
+      }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+  }
+
+  private fun verifyApkArchive(apkFile: File): Boolean {
+    if (!apkFile.exists() || apkFile.length() < MIN_UPDATE_APK_BYTES) return false
+    val magic = ByteArray(4)
+    val read = apkFile.inputStream().use { it.read(magic) }
+    if (read < 4 || magic[0] != 0x50.toByte() || magic[1] != 0x4b.toByte() || magic[2] != 0x03.toByte() || magic[3] != 0x04.toByte()) {
+      return false
+    }
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val archiveInfo = packageManager.getPackageArchiveInfo(
+          apkFile.absolutePath,
+          PackageManager.GET_SIGNING_CERTIFICATES
+        ) ?: return false
+        if (archiveInfo.packageName != packageName) return false
+        val currentInfo = packageManager.getPackageInfo(
+          packageName,
+          PackageManager.GET_SIGNING_CERTIFICATES
+        )
+        val newSigs = archiveInfo.signingInfo?.apkContentsSigners?.map {
+          MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }?.toSet() ?: return false
+        val curSigs = currentInfo.signingInfo?.apkContentsSigners?.map {
+          MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }?.toSet() ?: return false
+        newSigs.isNotEmpty() && curSigs.isNotEmpty() && newSigs.intersect(curSigs).isNotEmpty()
+      } else {
+        @Suppress("DEPRECATION")
+        val archiveInfo = packageManager.getPackageArchiveInfo(
+          apkFile.absolutePath,
+          PackageManager.GET_SIGNATURES
+        ) ?: return false
+        if (archiveInfo.packageName != packageName) return false
+        @Suppress("DEPRECATION")
+        val currentInfo = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        @Suppress("DEPRECATION")
+        val newSigs = archiveInfo.signatures?.map {
+          MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }?.toSet() ?: return false
+        @Suppress("DEPRECATION")
+        val curSigs = currentInfo.signatures?.map {
+          MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }?.toSet() ?: return false
+        newSigs.isNotEmpty() && curSigs.isNotEmpty() && newSigs.intersect(curSigs).isNotEmpty()
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "APK verification failed: ${e.message}")
       false
     }
   }
@@ -539,7 +828,7 @@ class MainActivity : TauriActivity() {
           currentUrl = loc
           continue
         }
-        if (loc.startsWith("/")) {
+        if (loc.startsWith("/") && !loc.startsWith("//")) {
           val base = URL(currentUrl)
           currentUrl = "https://${base.host}$loc"
           continue
@@ -739,6 +1028,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun signInWithGoogle(webClientId: String, callbackId: String) {
+      if (!isAllowedBridgeOrigin()) return
       val tapMs = SystemClock.elapsedRealtime()
       if (!callbackIdPattern.matches(callbackId)) return
       val cleanClientId = webClientId.trim()
@@ -756,8 +1046,7 @@ class MainActivity : TauriActivity() {
       }
 
       val warmCM = credentialManager != null
-      val cachedReq = cachedGoogleRequest != null && cachedClientId == cleanClientId
-      Log.i(TAG, "[$callbackId] signInWithGoogle tap warmCM=$warmCM cachedReq=$cachedReq")
+      Log.i(TAG, "[$callbackId] signInWithGoogle tap warmCM=$warmCM")
 
       // Dispatch directly onto Main.immediate via thread-safe lifecycleScope (no redundant runOnUiThread hop).
       lifecycleScope.launch(Dispatchers.Main.immediate) {
@@ -765,7 +1054,7 @@ class MainActivity : TauriActivity() {
         try {
           val cm = getOrCreateCredentialManager()
           val cmReadyMs = SystemClock.elapsedRealtime() - tapMs
-          val request = getOrBuildGoogleRequest(cleanClientId)
+          val request = buildGoogleRequest(cleanClientId)
           val getCredStartMs = SystemClock.elapsedRealtime()
           Log.i(
             TAG,
@@ -873,41 +1162,8 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun openCustomTab(url: String) {
-      val trimmed = url.trim()
-      if (!trimmed.startsWith("https://")) return
-      runOnUiThread {
-        val uri = Uri.parse(trimmed)
-        val openStartMs = SystemClock.elapsedRealtime()
-        try {
-          val colorParams = CustomTabColorSchemeParams.Builder()
-            .setToolbarColor(Color.BLACK)
-            .setNavigationBarColor(Color.BLACK)
-            .setSecondaryToolbarColor(Color.BLACK)
-            .build()
-
-          val builder = customTabsSession?.let { CustomTabsIntent.Builder(it) }
-            ?: CustomTabsIntent.Builder()
-
-          val customTabsIntent = builder
-            .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
-            .setDefaultColorSchemeParams(colorParams)
-            .setShowTitle(true)
-            .setUrlBarHidingEnabled(false)
-            .build()
-
-          customTabsIntent.launchUrl(this@MainActivity, uri)
-          Log.i(
-            TAG,
-            "CustomTab launched (warmSession=${customTabsSession != null}) in ${SystemClock.elapsedRealtime() - openStartMs}ms"
-          )
-        } catch (_: Exception) {
-          try {
-            startActivity(Intent(Intent.ACTION_VIEW, uri))
-          } catch (_: Exception) {
-            // No browser installed to handle OAuth URL
-          }
-        }
-      }
+      if (!isAllowedBridgeOrigin()) return
+      openExternalUrlInCustomTab(url)
     }
 
     @JavascriptInterface
@@ -915,6 +1171,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun requestNotificationPermission() {
+      if (!isAllowedBridgeOrigin()) return
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         dispatchNotificationPermissionEvent(hasNotificationPermissionInternal())
         return
@@ -994,6 +1251,7 @@ class MainActivity : TauriActivity() {
       messageId: String,
       senderName: String
     ) {
+      if (!isAllowedBridgeOrigin()) return
       if (!hasNotificationPermissionInternal()) return
       ensureNotificationChannel()
 
@@ -1040,7 +1298,16 @@ class MainActivity : TauriActivity() {
 
       // Share exact notification ID seed (with messageId) with NexusMessagingService
       val notificationId = NexusMessagingService.computeNotificationId(normCat, safeTarget, safeWhen, safeMsgId)
-      val groupKey = "nexus_${normCat}_${safeTarget.ifEmpty { "general" }}"
+      val groupKey = if (
+        normCat == "friend_request_received" ||
+        normCat == "friend_request_accepted" ||
+        normCat == "friend_request_sent" ||
+        normCat == "friend_request_declined"
+      ) {
+        "nexus_friend_requests"
+      } else {
+        "nexus_${normCat}_${safeTarget.ifEmpty { "general" }}"
+      }
 
       val openIntent = Intent(this@MainActivity, MainActivity::class.java).apply {
         action = ACTION_OPEN_CONVERSATION
@@ -1117,6 +1384,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun consumePendingConversation(): String {
+      if (!isAllowedBridgeOrigin()) return ""
       val convId = pendingConversationId ?: return ""
       pendingConversationId = null
       return convId
@@ -1124,6 +1392,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun getFcmToken(): String {
+      if (!isAllowedBridgeOrigin()) return ""
       val cached = NexusMessagingService.getCachedToken(applicationContext)
       if (cached.isEmpty()) {
         fetchAndCacheFcmToken()
@@ -1133,11 +1402,13 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun refreshFcmToken() {
+      if (!isAllowedBridgeOrigin()) return
       fetchAndCacheFcmToken()
     }
 
     @JavascriptInterface
     fun clearFcmToken() {
+      if (!isAllowedBridgeOrigin()) return
       NexusMessagingService.clearToken(applicationContext)
       NexusMessagingService.clearAllNotificationState(applicationContext)
       try {
@@ -1154,16 +1425,19 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun syncConversationKey(convId: String, rawKeyBase64: String) {
+      if (!isAllowedBridgeOrigin()) return
       NexusMessagingService.saveConversationKey(applicationContext, convId.trim(), rawKeyBase64)
     }
 
     @JavascriptInterface
     fun syncConversationAvatar(convId: String, avatarDataUrl: String) {
+      if (!isAllowedBridgeOrigin()) return
       NexusMessagingService.saveConversationAvatar(applicationContext, convId.trim(), avatarDataUrl)
     }
 
     @JavascriptInterface
     fun syncConversationChannel(convId: String, displayName: String) {
+      if (!isAllowedBridgeOrigin()) return
       NexusMessagingService.getOrCreateConversationChannel(
         applicationContext,
         convId.trim(),
@@ -1172,11 +1446,14 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
-    fun consumeDeliveredNotifIds(): String =
-      NexusMessagingService.consumeDeliveredNotifIds(applicationContext)
+    fun consumeDeliveredNotifIds(): String {
+      if (!isAllowedBridgeOrigin()) return "[]"
+      return NexusMessagingService.consumeDeliveredNotifIds(applicationContext)
+    }
 
     @JavascriptInterface
     fun setActiveConversation(conversationId: String) {
+      if (!isAllowedBridgeOrigin()) return
       val raw = conversationId.trim()
       activeOpenConversationId = if (raw.isNotEmpty() && conversationIdPattern.matches(raw)) raw else null
     }
@@ -1186,6 +1463,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun checkAppUpdate(callbackId: String) {
+      if (!isAllowedBridgeOrigin()) return
       if (!callbackIdPattern.matches(callbackId)) return
       lifecycleScope.launch(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
@@ -1230,23 +1508,47 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun downloadAndInstallUpdate(url: String, expectedSha256: String, expectedSize: Double) {
-      val cleanHash = expectedSha256.trim().lowercase()
-      if (!isAllowedUpdateUrl(url) || !SHA256_HEX_RE.matches(cleanHash)) {
-        emitUpdateProgress("error", 0L, 0L, 0, "Update details were invalid. Please try again.")
-        return
-      }
+      if (!isAllowedBridgeOrigin()) return
+      val _ignoredUrl = url
+      val _ignoredHash = expectedSha256
+      val _ignoredSize = expectedSize
       if (!updateInProgress.compareAndSet(false, true)) return
 
       lifecycleScope.launch(Dispatchers.IO) {
+        var manifestConn: HttpURLConnection? = null
         var conn: HttpURLConnection? = null
         val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
         val apkFile = File(updatesDir, "nexus-update.apk")
         try {
           if (apkFile.exists()) apkFile.delete()
-          emitUpdateProgress("downloading", 0L, expectedSize.toLong().coerceAtLeast(0L), 0)
-          conn = openSafeUpdateConnection(url)
+          manifestConn = openSafeUpdateConnection(UPDATE_MANIFEST_URL)
+          val rawManifest = manifestConn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val sb = StringBuilder()
+            val buf = CharArray(4096)
+            while (true) {
+              val n = reader.read(buf)
+              if (n <= 0) break
+              if (sb.length + n > 262_144) throw UserFacingUpdateException("Update details were too large. Please try again later.")
+              sb.append(buf, 0, n)
+            }
+            sb.toString()
+          }
+          manifestConn.disconnect()
+          manifestConn = null
+
+          val manifest = JSONObject(rawManifest)
+          val androidAsset = manifest.optJSONObject("platforms")?.optJSONObject("android-universal")
+          val verifiedUrl = androidAsset?.optString("url", "")?.trim() ?: ""
+          val cleanHash = androidAsset?.optString("sha256", "")?.trim()?.lowercase() ?: ""
+          val manifestSize = androidAsset?.optLong("size", 0L) ?: 0L
+          if (!isAllowedUpdateUrl(verifiedUrl) || !SHA256_HEX_RE.matches(cleanHash)) {
+            throw UserFacingUpdateException("Update details could not be verified.")
+          }
+
+          emitUpdateProgress("downloading", 0L, manifestSize.coerceAtLeast(0L), 0)
+          conn = openSafeUpdateConnection(verifiedUrl)
           val headerLen = conn.contentLengthLong
-          val total = if (headerLen > 0L) headerLen else expectedSize.toLong().coerceAtLeast(0L)
+          val total = if (headerLen > 0L) headerLen else manifestSize.coerceAtLeast(0L)
           if (total > MAX_UPDATE_APK_BYTES) {
             throw UserFacingUpdateException("Update package exceeds size limit.")
           }
@@ -1281,12 +1583,17 @@ class MainActivity : TauriActivity() {
             throw UserFacingUpdateException("Downloaded update is incomplete. Please try again.")
           }
           val actualHash = md.digest().joinToString("") { "%02x".format(it) }
-          if (actualHash != cleanHash) {
+          if (actualHash != cleanHash || !verifyApkArchive(apkFile)) {
             throw UserFacingUpdateException("Security check failed — update discarded.")
           }
 
           if (!canInstallUnknownApps()) {
             pendingUpdateApkPath = apkFile.absolutePath
+            getSharedPreferences("nexus_updater", Context.MODE_PRIVATE)
+              .edit()
+              .putString("pending_update_apk_path", apkFile.absolutePath)
+              .putString("pending_update_sha256", cleanHash)
+              .apply()
             emitUpdateProgress("permission_required", downloaded, downloaded, 100)
             runOnUiThread {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1318,6 +1625,7 @@ class MainActivity : TauriActivity() {
           }
           emitUpdateProgress("error", 0L, 0L, 0, safeMsg)
         } finally {
+          manifestConn?.disconnect()
           conn?.disconnect()
           updateInProgress.set(false)
         }
@@ -1326,6 +1634,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun syncNotificationPrefs(prefsJson: String) {
+      if (!isAllowedBridgeOrigin()) return
       val trimmed = prefsJson.trim()
       if (trimmed.length > 16_384) return
       try {
@@ -1342,6 +1651,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun hapticTick(kind: String) {
+      if (!isAllowedBridgeOrigin()) return
       val effectId: Int
       val fallbackConst: Int
       when (kind.trim().lowercase()) {
@@ -1403,6 +1713,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun captureCameraPhoto(): Boolean {
+      if (!isAllowedBridgeOrigin()) return false
       return try {
         runOnUiThread {
           if (
@@ -1427,6 +1738,7 @@ class MainActivity : TauriActivity() {
       base64Data: String,
       showToast: Boolean
     ): JSONObject? {
+      if (!isAllowedBridgeOrigin()) return null
       return try {
         val rawB64 = base64Data.trim()
         // 12 MB binary encoded in base64 is ~16.78M chars.
@@ -1441,7 +1753,7 @@ class MainActivity : TauriActivity() {
           .ifEmpty { "nexus_file" }
           .take(96)
         val safeMime = mimeType.trim().lowercase().ifEmpty { "application/octet-stream" }
-        val isImage = safeMime.startsWith("image/")
+        val isImage = safeMime.startsWith("image/") && safeMime != "image/svg+xml"
         val folderLabel = if (isImage) "Pictures/Nexus" else "Downloads/Nexus"
         var resolvedName = cleanName
         var savedUriString = ""
@@ -1565,12 +1877,24 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun openSavedFile(uriString: String, mimeType: String): Boolean {
+      if (!isAllowedBridgeOrigin()) return false
       val trimmed = uriString.trim()
       if (!trimmed.startsWith("content://")) return false
       val safeMime = mimeType.substringBefore(';').trim().lowercase().ifEmpty { "*/*" }
-      if (safeMime == "application/vnd.android.package-archive") return false
+      if (BLOCKED_OPEN_MIMES.contains(safeMime)) return false
       return try {
         val uri = Uri.parse(trimmed)
+        val authority = uri.authority?.lowercase() ?: return false
+        val ownAuthority = "${packageName}.fileprovider".lowercase()
+        val allowedAuthority =
+          authority == ownAuthority ||
+            authority == "media" ||
+            authority == "com.android.providers.media.documents"
+        if (!allowedAuthority) return false
+        if (authority == ownAuthority) {
+          val firstSeg = uri.pathSegments.firstOrNull()?.lowercase() ?: ""
+          if (firstSeg == "camera" || firstSeg == "updates") return false
+        }
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
           setDataAndType(uri, safeMime)
           addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1585,6 +1909,7 @@ class MainActivity : TauriActivity() {
 
     @JavascriptInterface
     fun openSavedFolder(isImage: Boolean): Boolean {
+      if (!isAllowedBridgeOrigin()) return false
       val candidates = mutableListOf<Intent>()
       if (isImage) {
         candidates.add(

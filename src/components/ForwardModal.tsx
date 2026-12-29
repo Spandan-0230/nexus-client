@@ -31,8 +31,8 @@ export function ForwardModal({ snippet, targets, onForward, onClose }: ForwardMo
         if (busyId === null) onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [busyId, onClose]);
 
   const filtered = targets.filter((t) => {
@@ -40,7 +40,8 @@ export function ForwardModal({ snippet, targets, onForward, onClose }: ForwardMo
     if (!q) return true;
     return (
       t.label.toLowerCase().includes(q) ||
-      (t.sublabel && t.sublabel.toLowerCase().includes(q))
+      (t.sublabel && t.sublabel.toLowerCase().includes(q)) ||
+      (t.kind === "me" && "me self saved notes".includes(q))
     );
   });
 
@@ -97,14 +98,16 @@ export function ForwardModal({ snippet, targets, onForward, onClose }: ForwardMo
             </div>
           ) : (
             <div className="nx-modal-list">
-              {filtered.map((t) => (
+              {filtered.map((t) => {
+                const rowKey = `${t.kind}:${t.id}`;
+                return (
                 <button
-                  key={`${t.kind}:${t.id}`}
+                  key={rowKey}
                   type="button"
                   className="nx-modal-row is-interactive"
                   disabled={busyId !== null}
                   onClick={async () => {
-                    setBusyId(t.id);
+                    setBusyId(rowKey);
                     setError(null);
                     try {
                       await onForward(t);
@@ -132,7 +135,7 @@ export function ForwardModal({ snippet, targets, onForward, onClose }: ForwardMo
                     {t.sublabel && <span className="nx-modal-row-sub">{t.sublabel}</span>}
                   </div>
                   <span className="nx-modal-pill-btn">
-                    {busyId === t.id ? (
+                    {busyId === rowKey ? (
                       "Sending..."
                     ) : (
                       <>
@@ -142,7 +145,8 @@ export function ForwardModal({ snippet, targets, onForward, onClose }: ForwardMo
                     )}
                   </span>
                 </button>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, Globe, Loader2, LogOut, Monitor, Pencil, QrCode, Smartphone, X } from "lucide-react";
 import { toUserErrorMessage } from "../services/authBridge";
 import {
@@ -53,6 +54,9 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
@@ -62,9 +66,9 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
         else onClose();
       }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
-  }, [load, onClose, editingId, confirmDisconnectId, busyId]);
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [onClose, editingId, confirmDisconnectId, busyId]);
 
   const handleRename = async (deviceId: string) => {
     setBusyId(deviceId);
@@ -103,7 +107,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     return <Globe size={16} strokeWidth={1.9} />;
   };
 
-  return (
+  return createPortal(
     <div
       className="modal-backdrop"
       role="presentation"
@@ -282,6 +286,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

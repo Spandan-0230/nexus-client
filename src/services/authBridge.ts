@@ -298,7 +298,12 @@ function mapFirebaseError(err: unknown, fallback = "Something went wrong. Please
       case "auth/user-not-found":
       case "auth/wrong-password":
       case "auth/invalid-credential":
+      case "auth/invalid-login-credentials":
         return "Invalid email or password.";
+      case "auth/credential-already-in-use":
+        return "This sign-in method is already linked to another Nexus account.";
+      case "auth/user-disabled":
+        return "This account has been disabled. Contact support if you think this is a mistake.";
       case "auth/email-already-in-use":
         return "An account with this email already exists.";
       case "auth/weak-password":
@@ -370,11 +375,25 @@ async function retryOnNetworkError<T>(fn: () => Promise<T>): Promise<T> {
   throw lastErr;
 }
 
+async function fetchQrWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function createQrSession(): Promise<QrSessionResponse> {
   if (!AUTH_API_URL) {
     throw new Error("QR login server is not configured.");
   }
-  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/create`, {
+  const resp = await fetchQrWithTimeout(`${AUTH_API_URL}/api/auth/qr/create`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -409,7 +428,7 @@ export async function claimQrSession(
   if (!AUTH_API_URL || !sessionId || !secret) return { status: "expired" };
   let resp: Response;
   try {
-    resp = await fetch(`${AUTH_API_URL}/api/auth/qr/claim`, {
+    resp = await fetchQrWithTimeout(`${AUTH_API_URL}/api/auth/qr/claim`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId, secret }),
@@ -443,7 +462,7 @@ export async function approveQrSession(
   const user = auth.currentUser;
   if (!user) throw new Error("Sign in first to approve another device.");
   const idToken = await user.getIdToken();
-  const resp = await fetch(`${AUTH_API_URL}/api/auth/qr/approve`, {
+  const resp = await fetchQrWithTimeout(`${AUTH_API_URL}/api/auth/qr/approve`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -466,23 +485,49 @@ export async function approveQrSession(
 }
 
 export async function completeQrSignIn(customToken: string): Promise<AuthFlowResult> {
-  await setPersistence(auth, browserLocalPersistence);
-  const cred = await signInWithCustomToken(auth, customToken);
-  const profile = await fetchUserProfile(cred.user.uid);
-  if (profile && profile.setupComplete) {
+  activeAuthFlowDepth += 1;
+  try {
+    await ensurePersistence("local");
+    const cred = await signInWithCustomToken(auth, customToken);
+    const user = cred.user;
+    hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(user.uid);
+
+    const deletionStatus = await checkPendingDeletionStatus(user, {
+      force: true,
+      timeoutMs: DELETION_CHECK_TIMEOUT_MS,
+    });
+    if (deletionStatus) {
+      pendingOAuthLink = null;
+      writeCachedProfile(null);
+      hadAuthenticatedUser = false;
+      clearLastAuthenticatedUid();
+      await runLogoutHooks(user.uid);
+      await boundedSignOut();
+      return deletionStatus;
+    }
+
+    const profile = await fetchUserProfile(user.uid);
+    const hasPassword = user.providerData.some((p) => p.providerId === "password");
+    if (profile && profile.setupComplete && profile.username && hasPassword) {
+      writeCachedProfile(profile);
+      return {
+        status: "authenticated",
+        profile,
+        message: `Signed in as @${profile.username}`,
+      };
+    }
+    writeCachedProfile(null);
     return {
-      status: "authenticated",
-      profile,
-      message: `Signed in as @${profile.username}`,
+      status: "needs_setup",
+      userEmail: user.email || "",
+      suggestedName: (user.displayName || user.email?.split("@")[0] || "nexus_user")
+        .replace(/[^a-zA-Z0-9_]/g, "_")
+        .slice(0, 20),
     };
+  } finally {
+    activeAuthFlowDepth = Math.max(0, activeAuthFlowDepth - 1);
   }
-  return {
-    status: "needs_setup",
-    userEmail: cred.user.email || "",
-    suggestedName: (cred.user.displayName || cred.user.email?.split("@")[0] || "nexus_user")
-      .replace(/[^a-zA-Z0-9_]/g, "_")
-      .slice(0, 20),
-  };
 }
 
 export async function isUsernameAvailable(username: string): Promise<boolean> {
@@ -514,10 +559,38 @@ type PendingDeletionResult = Extract<
 
 type LogoutHook = (uid?: string) => void | Promise<void>;
 
+const LAST_UID_KEY = "nexus_last_uid_v1";
 let currentPersistenceMode: "local" | "session" | null = null;
 let inFlightPersistence: { mode: "local" | "session"; promise: Promise<void> } | null = null;
 let activeAuthFlowDepth = 0;
 let hadAuthenticatedUser = false;
+let lastAuthenticatedUid: string | null = null;
+
+function rememberLastAuthenticatedUid(uid: string | null): void {
+  lastAuthenticatedUid = uid;
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (uid) {
+      localStorage.setItem(LAST_UID_KEY, uid);
+    } else {
+      localStorage.removeItem(LAST_UID_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readStoredLastUid(): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(LAST_UID_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLastAuthenticatedUid(): void {
+  rememberLastAuthenticatedUid(null);
+}
 let activeAuthStateListener: ((state: AuthFlowResult | null) => void) | null = null;
 let lastDeletionCheckOk: { uid: string; at: number } | null = null;
 let lastSyncedPublicProfileKey: string | null = null;
@@ -893,25 +966,35 @@ async function applyPendingOAuthLinkIfAny(
     return { profile: existingProfile, linkedLabel: null };
   }
 
-  pendingOAuthLink = null;
+  const kept = pending;
   try {
-    await linkWithCredential(user, pending.credential);
+    await linkWithCredential(user, kept.credential);
+    pendingOAuthLink = null;
   } catch (linkErr) {
     const code =
       typeof linkErr === "object" && linkErr !== null && "code" in linkErr
         ? String((linkErr as { code: unknown }).code)
         : "";
-    if (code !== "auth/provider-already-linked") {
+    if (code === "auth/provider-already-linked") {
+      pendingOAuthLink = null;
+    } else if (
+      code !== "auth/network-request-failed" &&
+      code !== "unavailable" &&
+      code !== "deadline-exceeded"
+    ) {
+      pendingOAuthLink = null;
+      throw linkErr;
+    } else {
       throw linkErr;
     }
   }
 
-  const linkedLabel = pending.provider === "github" ? "GitHub" : "Google";
+  const linkedLabel = kept.provider === "github" ? "GitHub" : "Google";
   if (existingProfile && existingProfile.setupComplete && existingProfile.username) {
     const synced = await claimUsernameAndSaveProfile(
       user,
       existingProfile.username,
-      `${pending.provider}.com`
+      `${kept.provider}.com`
     );
     return { profile: synced, linkedLabel };
   }
@@ -937,6 +1020,7 @@ export async function loginWithEmail(
     );
     const user = cred.user;
     hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(user.uid);
 
     const cached = !pendingOAuthLink ? readCachedProfile(user.uid) : null;
     const deletionPromise = checkPendingDeletionStatus(user, {
@@ -979,10 +1063,21 @@ export async function loginWithEmail(
       enforcePendingDeletionInBackground(user, deletionPromise);
     }
 
-    const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
-      user,
-      initialProfile
-    );
+    let profile: NexusUserProfile | null;
+    let linkedLabel: string | null;
+    try {
+      const linkedRes = await applyPendingOAuthLinkIfAny(user, initialProfile);
+      profile = linkedRes.profile;
+      linkedLabel = linkedRes.linkedLabel;
+    } catch (linkErr) {
+      // Never leave auth.currentUser silently signed in while displaying an error on LoginCard.
+      writeCachedProfile(null);
+      hadAuthenticatedUser = false;
+      clearLastAuthenticatedUid();
+      await runLogoutHooks(user.uid);
+      await boundedSignOut();
+      throw linkErr;
+    }
 
     if (!profile || !profile.setupComplete || !profile.username) {
       writeCachedProfile(null);
@@ -1273,6 +1368,7 @@ export async function confirmAccountRecovery(
       signInWithEmailAndPassword(auth, email, password)
     );
     hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(cred.user.uid);
     lastDeletionCheckOk = { uid: cred.user.uid, at: Date.now() };
     const profile = await fetchUserProfile(cred.user.uid);
     if (!profile || !profile.setupComplete || !profile.username) {
@@ -1391,6 +1487,7 @@ export async function verifyEmailOtpAndCreateAccount(
     await ensurePersistence(rememberMe ? "local" : "session");
     await retryOnNetworkError(() => signInWithEmailAndPassword(auth, email, password));
     hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(payload.profile.uid);
     lastDeletionCheckOk = { uid: payload.profile.uid, at: Date.now() };
     lastSyncedPublicProfileKey = `${payload.profile.uid}:${payload.profile.username}:${payload.profile.usernameLower}`;
     writeCachedProfile(payload.profile);
@@ -1583,6 +1680,7 @@ async function signInWithOAuthProvider(
       throw new Error(`${label} authentication did not complete.`);
     }
     hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(user.uid);
 
     const hasPasswordLinked = user.providerData.some(
       (provider) => provider.providerId === "password"
@@ -1634,10 +1732,21 @@ async function signInWithOAuthProvider(
       enforcePendingDeletionInBackground(user, deletionPromise);
     }
 
-    const { profile, linkedLabel } = await applyPendingOAuthLinkIfAny(
-      user,
-      initialProfile
-    );
+    let profile: NexusUserProfile | null;
+    let linkedLabel: string | null;
+    try {
+      const linkedRes = await applyPendingOAuthLinkIfAny(user, initialProfile);
+      profile = linkedRes.profile;
+      linkedLabel = linkedRes.linkedLabel;
+    } catch (linkErr) {
+      // Never leave auth.currentUser silently signed in while displaying an error on LoginCard.
+      writeCachedProfile(null);
+      hadAuthenticatedUser = false;
+      clearLastAuthenticatedUid();
+      await runLogoutHooks(user.uid);
+      await boundedSignOut();
+      throw linkErr;
+    }
     const updatedHasPassword = user.providerData.some(
       (provider) => provider.providerId === "password"
     );
@@ -1805,21 +1914,29 @@ async function reauthenticateCurrentUser(password: string): Promise<User> {
   if (!password) {
     throw new Error("Enter your current password to continue.");
   }
-  try {
-    const cred = EmailAuthProvider.credential(user.email, password);
-    await reauthenticateWithCredential(user, cred);
-    return user;
-  } catch (err) {
-    const code = getFirebaseErrorCode(err);
-    if (
-      code === "auth/wrong-password" ||
-      code === "auth/invalid-credential" ||
-      code === "auth/invalid-login-credentials"
-    ) {
-      throw new Error("Incorrect current password.");
+    try {
+      const cred = EmailAuthProvider.credential(user.email, password);
+      await reauthenticateWithCredential(user, cred);
+      return user;
+    } catch (err) {
+      const code = getFirebaseErrorCode(err);
+      if (
+        code === "auth/wrong-password" ||
+        code === "auth/invalid-credential" ||
+        code === "auth/invalid-login-credentials"
+      ) {
+        // Reload once in case email changed on another device.
+        await user.reload().catch(() => undefined);
+        const freshEmail = auth.currentUser?.email;
+        if (freshEmail && freshEmail !== user.email) {
+          const retryCred = EmailAuthProvider.credential(freshEmail, password);
+          await reauthenticateWithCredential(auth.currentUser!, retryCred);
+          return auth.currentUser!;
+        }
+        throw new Error("Incorrect current password.");
+      }
+      throw new Error(mapFirebaseError(err));
     }
-    throw new Error(mapFirebaseError(err));
-  }
 }
 
 export async function changeUsernameWithPassword(
@@ -2074,10 +2191,11 @@ function writeCachedProfile(profile: NexusUserProfile | null): void {
 }
 
 export async function logoutCurrentUser(): Promise<void> {
-  const uid = auth.currentUser?.uid;
+  const uid = auth.currentUser?.uid ?? lastAuthenticatedUid ?? readStoredLastUid() ?? undefined;
   pendingOAuthLink = null;
   writeCachedProfile(null);
   hadAuthenticatedUser = false;
+  clearLastAuthenticatedUid();
   await runLogoutHooks(uid);
   await boundedSignOut();
 }
@@ -2094,17 +2212,20 @@ export function subscribeToAuthState(
     }
 
     if (!user) {
-      const wasSignedIn = hadAuthenticatedUser;
+      const staleUid = lastAuthenticatedUid ?? readStoredLastUid() ?? undefined;
+      const wasSignedIn = hadAuthenticatedUser || Boolean(staleUid);
       hadAuthenticatedUser = false;
       writeCachedProfile(null);
+      clearLastAuthenticatedUid();
       if (wasSignedIn) {
-        await runLogoutHooks();
+        await runLogoutHooks(staleUid);
       }
       onUpdate(null);
       return;
     }
 
     hadAuthenticatedUser = true;
+    rememberLastAuthenticatedUid(user.uid);
     const hasPassword = user.providerData.some((p) => p.providerId === "password");
     const cached = hasPassword ? readCachedProfile(user.uid) : null;
 
@@ -2265,6 +2386,8 @@ export async function confirmEmailChange(
     setupComplete: true,
   };
   const updated: NexusUserProfile = { ...existing, email: nextEmail };
-  writeCachedProfile(updated);
+  if (auth.currentUser?.uid === user.uid) {
+    writeCachedProfile(updated);
+  }
   return updated;
 }

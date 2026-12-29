@@ -202,6 +202,11 @@ export function MessageGestureItem({
     if (disabled) return;
     const isTouch = e.pointerType === "touch" || e.pointerType === "pen";
     if (!isTouch && e.button !== 0) return;
+    // Ignore secondary touches while a gesture is already tracked; cancel pending long-press.
+    if (dragStateRef.current.active && dragStateRef.current.pointerId !== e.pointerId) {
+      clearLongPress();
+      return;
+    }
     if (isInteractiveTarget(e.target)) return;
 
     clearLongPress();
@@ -412,8 +417,38 @@ export function MessageGestureItem({
     }
   };
 
+  useEffect(() => {
+    const onWinPointerEnd = (e: PointerEvent) => {
+      const state = dragStateRef.current;
+      if (!state.active || state.pointerId !== e.pointerId) return;
+      const engaged = state.engaged;
+      resetGesture(rootRef.current, e.pointerId);
+      if (engaged !== "none" || state.longPressFired) {
+        if (suppressClickTimerRef.current !== null) {
+          window.clearTimeout(suppressClickTimerRef.current);
+        }
+        suppressClickTimerRef.current = window.setTimeout(() => {
+          suppressClickTimerRef.current = null;
+          suppressClickRef.current = false;
+        }, 120);
+      }
+    };
+    window.addEventListener("pointerup", onWinPointerEnd);
+    window.addEventListener("pointercancel", onWinPointerEnd);
+    return () => {
+      window.removeEventListener("pointerup", onWinPointerEnd);
+      window.removeEventListener("pointercancel", onWinPointerEnd);
+    };
+  }, []);
+
   const handleContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (disabled) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest("input, textarea, select, a[href], video, audio, .rich-code-btn")
+    ) {
+      return;
+    }
     if (suppressContextRef.current) {
       e.preventDefault();
       return;
@@ -469,7 +504,7 @@ export function MessageGestureItem({
           ) : (
             <span className="msg-gesture-expired-tag">
               <Clock size={11} strokeWidth={2.1} />
-              <span>15m</span>
+              <span>{editExpiredLabel.match(/\(([^)]+)\)/)?.[1] || "exp"}</span>
             </span>
           )}
         </div>

@@ -54,6 +54,7 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const actionRef = useRef<"send" | "cancel">("cancel");
+  const stoppingRef = useRef(false);
   const startMsRef = useRef<number>(0);
   const mimeRef = useRef<{ mimeType: string; ext: string }>({ mimeType: "audio/webm", ext: "webm" });
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -115,6 +116,7 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
         };
 
         recorder.onstop = () => {
+          stoppingRef.current = false;
           const action = actionRef.current;
           const rawType = chosen.mimeType || recorder.mimeType || "audio/webm";
           const recordedType = rawType.startsWith("video/") ? rawType.replace(/^video\//, "audio/") : rawType;
@@ -123,22 +125,48 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
           chunksRef.current = [];
           cleanupMedia();
           if (cancelled) return;
-          if (action === "send" && blob.size > 0) {
-            const file = new File(
-              [blob],
-              `voice-message-${Date.now()}.${ext}`,
-              { type: recordedType }
-            );
-            onSendRef.current(file);
+          if (action === "send") {
+            if (blob.size > 0) {
+              const file = new File(
+                [blob],
+                `voice-message-${Date.now()}.${ext}`,
+                { type: recordedType }
+              );
+              onSendRef.current(file);
+            } else {
+              onErrorRef.current("Voice note was empty. Please try recording again.");
+              onCancelRef.current();
+            }
           } else {
             onCancelRef.current();
           }
         };
 
+        for (const track of stream.getTracks()) {
+          track.onended = () => {
+            if (cancelled || stoppingRef.current) return;
+            if (recorder.state === "recording") {
+              stoppingRef.current = true;
+              actionRef.current = "send";
+              try {
+                recorder.stop();
+              } catch {
+                stoppingRef.current = false;
+                cleanupMedia();
+                onErrorRef.current("Microphone disconnected during recording.");
+                onCancelRef.current();
+              }
+            }
+          };
+        }
+
         // Live level meter via Web Audio AnalyserNode (optional; degrades gracefully)
         try {
           const ctx = new AudioContext();
           audioCtxRef.current = ctx;
+          if (ctx.state === "suspended") {
+            void ctx.resume().catch(() => undefined);
+          }
           const src = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 64;
@@ -184,9 +212,14 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
       if (!startMsRef.current) return;
       const ms = Date.now() - startMsRef.current;
       setElapsedMs(ms);
-      if (ms >= MAX_RECORD_MS && recorderRef.current?.state === "recording") {
+      if (ms >= MAX_RECORD_MS && recorderRef.current?.state === "recording" && !stoppingRef.current) {
+        stoppingRef.current = true;
         actionRef.current = "send";
-        recorderRef.current.stop();
+        try {
+          recorderRef.current.stop();
+        } catch {
+          stoppingRef.current = false;
+        }
       }
     }, 200);
 
@@ -207,9 +240,17 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
   }, []);
 
   const handleDiscard = () => {
+    if (stoppingRef.current) return;
     actionRef.current = "cancel";
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      recorderRef.current.stop();
+      stoppingRef.current = true;
+      try {
+        recorderRef.current.stop();
+      } catch {
+        stoppingRef.current = false;
+        cleanupMedia();
+        onCancelRef.current();
+      }
     } else {
       cleanupMedia();
       onCancelRef.current();
@@ -217,9 +258,18 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
   };
 
   const handleFinishSend = () => {
+    if (stoppingRef.current) return;
     actionRef.current = "send";
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      recorderRef.current.stop();
+      stoppingRef.current = true;
+      try {
+        recorderRef.current.stop();
+      } catch {
+        stoppingRef.current = false;
+        cleanupMedia();
+        onErrorRef.current("Could not finish recording.");
+        onCancelRef.current();
+      }
     }
   };
 

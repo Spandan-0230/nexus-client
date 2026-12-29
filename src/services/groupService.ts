@@ -47,6 +47,7 @@ import {
   MEDIA_CHUNK_BYTES,
   readCachedMediaBlob,
   type EncryptedEnvelope,
+  type IdentityPublicKeyJwk,
 } from "./e2ee";
 import { getPrivacyPrefs } from "./privacyService";
 
@@ -92,7 +93,30 @@ export interface GroupMessage {
 export interface GroupPrefs {
   muted: boolean;
   mutedUntilMs: number | null;
+  pinned?: boolean;
+  lastSeenAt?: number;
 }
+
+interface ResolvedGroupKeys {
+  current: CryptoKey;
+  all: CryptoKey[];
+  rawCurrentB64: string;
+  rawPrevB64: string[];
+  epoch: number;
+}
+
+interface GroupKeyPayload {
+  k: string;
+  prev?: string[];
+  groupId?: string;
+  targetUid?: string;
+  fromUid?: string;
+  epoch?: number;
+}
+
+const MAX_GROUP_TEXT_LENGTH = 4000;
+const MAX_GROUP_NOTE_LENGTH = 1000;
+const MAX_PREV_GROUP_KEYS = 3;
 
 interface CachedGroupMessagePayload {
   iv: string;
@@ -106,7 +130,7 @@ interface CachedGroupMessagePayload {
   attachments?: AttachmentMeta[];
 }
 
-const groupKeyCache = new Map<string, CryptoKey>();
+const groupKeyCache = new Map<string, ResolvedGroupKeys>();
 const groupProfileCache = new Map<string, { profile: PublicProfile; fetchedAt: number }>();
 const groupPreviewDecryptCache = new Map<
   string,
@@ -116,6 +140,8 @@ const groupMessageDecryptCache = new Map<string, Map<string, CachedGroupMessageP
 const healedGroupPreviewKeys = new Map<string, { status: "healed" | "denied"; at: number }>();
 const lastGroupTypingWrite = new Map<string, number>();
 const lastGroupDeliveredAt = new Map<string, number>();
+const lastGroupReadAtSent = new Map<string, number>();
+const lastGroupPrivateSeenSent = new Map<string, number>();
 const pendingGroupDeliveredTimers = new Map<string, number>();
 const GROUP_DELIVERED_COOLDOWN_MS = 1200;
 const pendingGroupTypingTimers = new Map<string, number>();
@@ -173,7 +199,10 @@ function clearTypingTimersForKey(key: string): void {
 }
 
 function clearGroupLocalState(groupId: string): void {
-  groupKeyCache.delete(groupId);
+  const keyPrefix = `${groupId}:`;
+  for (const k of Array.from(groupKeyCache.keys())) {
+    if (k === groupId || k.startsWith(keyPrefix)) groupKeyCache.delete(k);
+  }
   groupPreviewDecryptCache.delete(groupId);
   groupMessageDecryptCache.delete(groupId);
   const healPrefix = `${groupId}:`;
@@ -192,6 +221,12 @@ function clearGroupLocalState(groupId: string): void {
   }
   for (const k of Array.from(lastGroupDeliveredAt.keys())) {
     if (k.endsWith(typingSuffix)) lastGroupDeliveredAt.delete(k);
+  }
+  for (const k of Array.from(lastGroupReadAtSent.keys())) {
+    if (k.endsWith(typingSuffix)) lastGroupReadAtSent.delete(k);
+  }
+  for (const k of Array.from(lastGroupPrivateSeenSent.keys())) {
+    if (k.endsWith(typingSuffix)) lastGroupPrivateSeenSent.delete(k);
   }
   for (const [k, t] of Array.from(pendingGroupDeliveredTimers.entries())) {
     if (k.endsWith(typingSuffix)) {
@@ -217,6 +252,8 @@ export function clearGroupRuntimeCaches(): void {
   idleGroupTypingTimers.clear();
   lastGroupTypingWrite.clear();
   lastGroupDeliveredAt.clear();
+  lastGroupReadAtSent.clear();
+  lastGroupPrivateSeenSent.clear();
   for (const timer of pendingGroupDeliveredTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -320,60 +357,150 @@ async function importRawGroupKey(raw: Uint8Array): Promise<CryptoKey> {
   );
 }
 
+function groupEnvelopeCacheKey(groupId: string, wrapped: WrappedGroupMemberKey): string {
+  return `${groupId}:${wrapped.fromUid}:${wrapped.iv}:${wrapped.ct}`;
+}
+
+async function encodeGroupKeyEnvelope(
+  wrapKey: CryptoKey,
+  payload: GroupKeyPayload
+): Promise<EncryptedEnvelope> {
+  const prev = Array.isArray(payload.prev) ? payload.prev.slice(-MAX_PREV_GROUP_KEYS) : [];
+  for (let keep = prev.length; keep >= 0; keep -= 1) {
+    const trimmedPrev = keep > 0 ? prev.slice(-keep) : [];
+    const candidate: GroupKeyPayload = {
+      k: payload.k,
+      ...(trimmedPrev.length > 0 ? { prev: trimmedPrev } : {}),
+      ...(payload.groupId ? { groupId: payload.groupId } : {}),
+      ...(payload.targetUid ? { targetUid: payload.targetUid } : {}),
+      ...(payload.fromUid ? { fromUid: payload.fromUid } : {}),
+      ...(payload.epoch ? { epoch: payload.epoch } : {}),
+    };
+    const env = await encryptJsonPayload(wrapKey, candidate);
+    if (env.ct.length <= 512) return env;
+  }
+  return encryptJsonPayload(wrapKey, { k: payload.k });
+}
+
+async function decryptJsonWithGroupKeys<T>(keys: ResolvedGroupKeys, env: EncryptedEnvelope): Promise<T> {
+  let lastErr: unknown;
+  for (const key of keys.all) {
+    try {
+      return await decryptJsonPayload<T>(key, env);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error("Could not decrypt group message.");
+}
+
+async function decryptBytesWithGroupKeys(keys: ResolvedGroupKeys, iv: string, ct: string): Promise<ArrayBuffer> {
+  let lastErr: unknown;
+  for (const key of keys.all) {
+    try {
+      return await decryptBytes(key, iv, ct);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error("Could not decrypt group attachment.");
+}
+
+async function importResolvedGroupKeys(payload: GroupKeyPayload): Promise<ResolvedGroupKeys> {
+  const raw = base64ToBytes(payload.k);
+  const current = await importRawGroupKey(raw);
+  raw.fill(0);
+  const prevB64 = Array.isArray(payload.prev)
+    ? payload.prev.filter((x): x is string => typeof x === "string" && x.length >= 40 && x.length <= 64).slice(-MAX_PREV_GROUP_KEYS)
+    : [];
+  const all: CryptoKey[] = [current];
+  for (const pB64 of [...prevB64].reverse()) {
+    try {
+      const pRaw = base64ToBytes(pB64);
+      if (pRaw.byteLength === 32) {
+        all.push(await importRawGroupKey(pRaw));
+      }
+      pRaw.fill(0);
+    } catch {
+      // skip invalid historical key entry
+    }
+  }
+  return {
+    current,
+    all,
+    rawCurrentB64: payload.k,
+    rawPrevB64: prevB64,
+    epoch: typeof payload.epoch === "number" && Number.isFinite(payload.epoch) && payload.epoch >= 1 ? Math.floor(payload.epoch) : 1,
+  };
+}
+
+async function resolveMyGroupKeyBundle(
+  myUid: string,
+  vaultKey: CryptoKey,
+  groupId: string,
+  wrapped: WrappedGroupMemberKey | null
+): Promise<ResolvedGroupKeys | null> {
+  if (!wrapped) return null;
+  const cacheKey = groupEnvelopeCacheKey(groupId, wrapped);
+  const cached = groupKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  let payload: GroupKeyPayload;
+  if (wrapped.fromUid === myUid) {
+    // Self-wrapped using vaultKey
+    payload = await decryptJsonPayload<GroupKeyPayload>(vaultKey, {
+      v: 1,
+      alg: "AES-GCM-256",
+      iv: wrapped.iv,
+      ct: wrapped.ct,
+    });
+  } else {
+    const [{ pair, publicJwk }, fromProfile] = await Promise.all([
+      ensureVaultIdentityKeyPair(myUid, vaultKey),
+      getCachedGroupProfile(wrapped.fromUid),
+    ]);
+    if (!fromProfile?.identityPubKey) return null;
+    const pairConvId = getConversationId(myUid, wrapped.fromUid);
+    const pairKey = await deriveConversationSharedKey(
+      pair.privateKey,
+      fromProfile.identityPubKey,
+      pairConvId,
+      `${publicJwk.x}:${publicJwk.y}`
+    );
+    payload = await decryptJsonPayload<GroupKeyPayload>(pairKey, {
+      v: 1,
+      alg: "AES-GCM-256",
+      iv: wrapped.iv,
+      ct: wrapped.ct,
+    });
+  }
+
+  if (payload.groupId && payload.groupId !== groupId) {
+    throw new Error("Group key envelope does not match this group.");
+  }
+  if (payload.targetUid && payload.targetUid !== myUid) {
+    throw new Error("Group key envelope is not addressed to this account.");
+  }
+  if (payload.fromUid && payload.fromUid !== wrapped.fromUid) {
+    throw new Error("Group key envelope sender mismatch.");
+  }
+  if (typeof payload.k !== "string" || !payload.k) {
+    throw new Error("Group key envelope is invalid.");
+  }
+
+  const resolved = await importResolvedGroupKeys(payload);
+  groupKeyCache.set(cacheKey, resolved);
+  return resolved;
+}
+
 async function resolveMyGroupKey(
   myUid: string,
   vaultKey: CryptoKey,
   groupId: string,
   wrapped: WrappedGroupMemberKey | null
 ): Promise<CryptoKey | null> {
-  const cached = groupKeyCache.get(groupId);
-  if (cached) return cached;
-  if (!wrapped) return null;
-
-  if (wrapped.fromUid === myUid) {
-    // Self-wrapped using vaultKey
-    const payload = await decryptJsonPayload<{ k: string }>(vaultKey, {
-      v: 1,
-      alg: "AES-GCM-256",
-      iv: wrapped.iv,
-      ct: wrapped.ct,
-    });
-    const raw = base64ToBytes(payload.k);
-    try {
-      const key = await importRawGroupKey(raw);
-      groupKeyCache.set(groupId, key);
-      return key;
-    } finally {
-      raw.fill(0);
-    }
-  }
-
-  const [{ pair, publicJwk }, fromProfile] = await Promise.all([
-    ensureVaultIdentityKeyPair(myUid, vaultKey),
-    getCachedGroupProfile(wrapped.fromUid),
-  ]);
-  if (!fromProfile?.identityPubKey) return null;
-  const pairConvId = getConversationId(myUid, wrapped.fromUid);
-  const pairKey = await deriveConversationSharedKey(
-    pair.privateKey,
-    fromProfile.identityPubKey,
-    pairConvId,
-    `${publicJwk.x}:${publicJwk.y}`
-  );
-  const payload = await decryptJsonPayload<{ k: string }>(pairKey, {
-    v: 1,
-    alg: "AES-GCM-256",
-    iv: wrapped.iv,
-    ct: wrapped.ct,
-  });
-  const raw = base64ToBytes(payload.k);
-  try {
-    const key = await importRawGroupKey(raw);
-    groupKeyCache.set(groupId, key);
-    return key;
-  } finally {
-    raw.fill(0);
-  }
+  const bundle = await resolveMyGroupKeyBundle(myUid, vaultKey, groupId, wrapped);
+  return bundle?.current ?? null;
 }
 
 export async function createEncryptedGroup(
@@ -393,6 +520,7 @@ export async function createEncryptedGroup(
 
   const { pair, publicJwk } = await ensureVaultIdentityKeyPair(myUid, vaultKey);
   const myKeySig = `${publicJwk.x}:${publicJwk.y}`;
+  const groupId = `grp_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const rawGroupBytes = new Uint8Array(32);
   crypto.getRandomValues(rawGroupBytes);
   const rawGroupB64 = bytesToBase64(rawGroupBytes);
@@ -406,7 +534,13 @@ export async function createEncryptedGroup(
     const wrappedResults = await Promise.all(
       uniqueMembers.map(async (memberUid) => {
         if (memberUid === myUid) {
-          const env = await encryptJsonPayload(vaultKey, { k: rawGroupB64 });
+          const env = await encodeGroupKeyEnvelope(vaultKey, {
+            k: rawGroupB64,
+            groupId,
+            targetUid: memberUid,
+            fromUid: myUid,
+            epoch: 1,
+          });
           return { memberUid, env: { ...env, fromUid: myUid }, profile: null as PublicProfile | null };
         }
         const profile = await getCachedGroupProfile(memberUid, knownProfiles);
@@ -425,7 +559,13 @@ export async function createEncryptedGroup(
           pairConvId,
           myKeySig
         );
-        const env = await encryptJsonPayload(pairKey, { k: rawGroupB64 });
+        const env = await encodeGroupKeyEnvelope(pairKey, {
+          k: rawGroupB64,
+          groupId,
+          targetUid: memberUid,
+          fromUid: myUid,
+          epoch: 1,
+        });
         return { memberUid, env: { ...env, fromUid: myUid }, profile };
       })
     );
@@ -447,16 +587,12 @@ export async function createEncryptedGroup(
       }
     }
 
-    const groupId = `grp_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const groupName = (
       customName.trim() ||
       memberNames.slice(0, 3).join(", ") ||
       "New Group"
     ).slice(0, 48);
     const now = Date.now();
-
-    const imported = await importRawGroupKey(rawGroupBytes);
-    groupKeyCache.set(groupId, imported);
 
     await setDoc(doc(db, "groups", groupId), {
       id: groupId,
@@ -471,6 +607,17 @@ export async function createEncryptedGroup(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (memberKeys[myUid]) {
+      const imported = await importRawGroupKey(rawGroupBytes);
+      groupKeyCache.set(groupEnvelopeCacheKey(groupId, memberKeys[myUid]), {
+        current: imported,
+        all: [imported],
+        rawCurrentB64: rawGroupB64,
+        rawPrevB64: [],
+        epoch: 1,
+      });
+    }
 
     return {
       id: groupId,
@@ -546,30 +693,26 @@ export function subscribeGroups(
               if (cached && cached.sig === cacheSig && cached.keySig === keySig) {
                 return cached.text;
               }
-              let gKey: CryptoKey | null = null;
+              let gKeys: ResolvedGroupKeys | null = null;
               try {
-                gKey = await resolveMyGroupKey(myUid, vaultKey, dSnap.id, myWrappedKey);
+                gKeys = await resolveMyGroupKeyBundle(myUid, vaultKey, dSnap.id, myWrappedKey);
               } catch {
                 return cached && cached.sig === cacheSig && cached.keySig === keySig
                   ? cached.text
                   : null;
               }
-              if (!gKey) {
+              if (!gKeys) {
                 return cached && cached.sig === cacheSig && cached.keySig === keySig
                   ? cached.text
                   : null;
               }
               try {
-                const p = await decryptJsonPayload<{ text?: string }>(gKey, previewEnv);
+                const p = await decryptJsonWithGroupKeys<{ text?: string }>(gKeys, previewEnv);
                 const text = typeof p.text === "string" ? p.text : null;
                 groupPreviewDecryptCache.set(dSnap.id, { sig: cacheSig, keySig, text });
                 return text;
               } catch {
-                groupPreviewDecryptCache.set(dSnap.id, {
-                  sig: cacheSig,
-                  keySig,
-                  text: "Encrypted message",
-                });
+                // Do not permanently cache transient decrypt errors.
                 return "Encrypted message";
               }
             })(),
@@ -661,10 +804,13 @@ export function subscribeGroupMessages(
     { includeMetadataChanges: true },
     async (snap) => {
       const mySeq = (seq += 1);
-      const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey).catch(
-        () => null
-      );
-      if (!gKey) {
+      const gKeyBundle = await resolveMyGroupKeyBundle(
+        myUid,
+        vaultKey,
+        group.id,
+        group.myWrappedKey
+      ).catch(() => null);
+      if (!gKeyBundle) {
         if (!disposed && mySeq === seq) {
           onError("Could not unlock this encrypted group.");
         }
@@ -694,14 +840,14 @@ export function subscribeGroupMessages(
           payload = cached;
         } else {
           try {
-            const decrypted = await decryptJsonPayload<{
+            const decrypted = await decryptJsonWithGroupKeys<{
               text: string;
               timestamp?: string;
               createdAtMs?: number;
               editedAt?: number;
               replyTo?: ReplyRef;
               attachments?: AttachmentMeta[];
-            }>(gKey, env);
+            }>(gKeyBundle, env);
             payload = {
               iv: env.iv,
               ct: env.ct,
@@ -778,6 +924,9 @@ export async function sendGroupMessage(
   const trimmed = text.trim();
   const hasAtt = Boolean(attachments && attachments.length > 0);
   if (!trimmed && !hasAtt) return "";
+  if (trimmed.length > MAX_GROUP_TEXT_LENGTH) {
+    throw new Error(`Message exceeds the ${MAX_GROUP_TEXT_LENGTH.toLocaleString()} character limit.`);
+  }
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
   if (!gKey) throw new Error("Could not unlock this encrypted group.");
 
@@ -854,12 +1003,19 @@ export async function editGroupMessage(
   if (!canEditMessage(existing)) {
     throw new Error("Messages can only be edited within 15 minutes of sending.");
   }
+  const trimmed = newText.trim();
+  if (!trimmed && !(existing.attachments && existing.attachments.length > 0)) {
+    throw new Error("Message cannot be empty.");
+  }
+  if (trimmed.length > MAX_GROUP_TEXT_LENGTH) {
+    throw new Error(`Message exceeds the ${MAX_GROUP_TEXT_LENGTH.toLocaleString()} character limit.`);
+  }
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
   if (!gKey) throw new Error("Could not unlock this encrypted group.");
   const now = Math.floor(Date.now());
   const env = await encryptJsonPayload(gKey, {
     id: existing.id,
-    text: newText.trim(),
+    text: trimmed,
     timestamp: existing.timestamp,
     createdAtMs: existing.createdAtMs,
     editedAt: now,
@@ -873,6 +1029,27 @@ export async function editGroupMessage(
     clientUpdatedAt: now,
     updatedAt: serverTimestamp(),
   });
+  // Keep sidebar preview in sync if the edited message is still the latest message.
+  try {
+    const previewText = trimmed
+      ? trimmed.slice(0, 96)
+      : existing.attachments
+        ? describeAttachmentListPreview(existing.attachments)
+        : "Attachment";
+    const prevEnv = await encryptJsonPayload(gKey, { text: previewText, senderUid: myUid });
+    const groupRef = doc(db, "groups", group.id);
+    await runTransaction(db, async (tx) => {
+      const gSnap = await tx.get(groupRef);
+      if (gSnap.exists() && gSnap.data()?.lastMessageId === existing.id) {
+        tx.update(groupRef, {
+          lastMessagePreview: prevEnv,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch {
+    // Non-fatal sidebar preview refresh
+  }
 }
 
 /**
@@ -899,7 +1076,6 @@ export async function healStaleGroupPreview(
   if (prevState?.status === "denied" && Date.now() - prevState.at < HEAL_DENIED_BACKOFF_MS) {
     return false;
   }
-  healedGroupPreviewKeys.set(dedupeKey, { status: "healed", at: Date.now() });
 
   try {
     const groupRef = doc(db, "groups", groupId);
@@ -910,6 +1086,7 @@ export async function healStaleGroupPreview(
     if (!groupSnap.exists()) return false;
     if (groupSnap.data()?.lastMessageId !== expectedLastMessageId) return false;
     if (oldMsgSnap.exists()) return false;
+    healedGroupPreviewKeys.set(dedupeKey, { status: "healed", at: Date.now() });
 
     const latestSnap = await getDocs(
       query(
@@ -950,10 +1127,13 @@ export async function healStaleGroupPreview(
     let lastMessagePreview: EncryptedEnvelope | null = null;
 
     const gKey =
-      groupKeyCache.get(groupId) ??
       (vaultKey
         ? await resolveMyGroupKey(myUid, vaultKey, groupId, myWrappedKey ?? null).catch(() => null)
-        : null);
+        : null) ??
+      Array.from(groupKeyCache.entries()).find(
+        ([k]) => k === groupId || k.startsWith(`${groupId}:`)
+      )?.[1]?.current ??
+      null;
 
     if (gKey) {
       try {
@@ -1027,36 +1207,8 @@ export async function deleteGroupMessage(
       throw new Error("Only the group creator can delete another member's message.");
     }
   }
-  if (msg.attachments && msg.attachments.length > 0) {
-    for (const att of msg.attachments) {
-      if (!att.id) continue;
-      try {
-        await deleteCachedMediaBlob(myUid, groupMediaCacheKey(groupId, att.id)).catch(
-          () => undefined
-        );
-        const mediaRef = doc(db, "groups", groupId, "media", att.id);
-        const chunksSnap = await getDocs(
-          collection(db, "groups", groupId, "media", att.id, "chunks")
-        );
-        await commitDeleteBatches(chunksSnap.docs.map((d) => d.ref), {
-          toleratePermissionDenied: true,
-        });
-        await deleteDoc(mediaRef).catch(() => undefined);
-      } catch {
-        // Best-effort ciphertext cleanup; proceed to delete message doc.
-      }
-    }
-  }
-
-  // Best-effort cleanup of caller-owned private note sub-doc.
-  const myNoteRef = doc(db, "users", myUid, "group_notes", `${groupId}__${msg.id}`);
-  await getDoc(myNoteRef)
-    .then((noteSnap) => (noteSnap.exists() ? deleteDoc(myNoteRef).catch(() => undefined) : undefined))
-    .catch(() => undefined);
-
-  // Atomically batch-delete all reactions alongside the parent message (authorized by
-  // `isDeletingOwnGroupMessage(groupId, msgId)` in firestore.rules). Falls back to deleting
-  // only the caller's own reaction + message if an older deployed ruleset denies it.
+  // Atomically batch-delete all reactions alongside the parent message BEFORE cleaning up media
+  // so a failed delete never leaves live messages pointing to wiped attachments.
   const msgRef = doc(db, "groups", groupId, "messages", msg.id);
   const myReactRef = doc(db, "groups", groupId, "messages", msg.id, "reactions", myUid);
   const reactionsSnap = await getDocs(
@@ -1095,6 +1247,33 @@ export async function deleteGroupMessage(
       throw err;
     }
   }
+
+  if (msg.attachments && msg.attachments.length > 0) {
+    for (const att of msg.attachments) {
+      if (!att.id) continue;
+      try {
+        await deleteCachedMediaBlob(myUid, groupMediaCacheKey(groupId, att.id)).catch(
+          () => undefined
+        );
+        const mediaRef = doc(db, "groups", groupId, "media", att.id);
+        const chunksSnap = await getDocs(
+          collection(db, "groups", groupId, "media", att.id, "chunks")
+        );
+        await commitDeleteBatches(chunksSnap.docs.map((d) => d.ref), {
+          toleratePermissionDenied: true,
+        });
+        await deleteDoc(mediaRef).catch(() => undefined);
+      } catch {
+        // Best-effort ciphertext cleanup after message deletion succeeded.
+      }
+    }
+  }
+
+  // Best-effort cleanup of caller-owned private note sub-doc.
+  const myNoteRef = doc(db, "users", myUid, "group_notes", `${groupId}__${msg.id}`);
+  await getDoc(myNoteRef)
+    .then((noteSnap) => (noteSnap.exists() ? deleteDoc(myNoteRef).catch(() => undefined) : undefined))
+    .catch(() => undefined);
 
   healedGroupPreviewKeys.delete(`${groupId}:${msg.id}`);
   groupPreviewDecryptCache.delete(groupId);
@@ -1247,7 +1426,7 @@ export async function uploadEncryptedGroupMedia(
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
   if (!gKey) throw new Error("Could not unlock this encrypted group.");
 
-  const { kind, language } = classifyAttachment(file);
+  const { kind, language, mimeType } = classifyAttachment(file);
   const mediaId = `gmed_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   const chunkCount = Math.max(1, Math.ceil(rawBytes.byteLength / MEDIA_CHUNK_BYTES));
@@ -1297,7 +1476,7 @@ export async function uploadEncryptedGroupMedia(
   return {
     id: mediaId,
     name: file.name,
-    mimeType: file.type || "application/octet-stream",
+    mimeType: mimeType || "application/octet-stream",
     size: file.size,
     kind,
     chunkCount,
@@ -1321,8 +1500,8 @@ export async function downloadEncryptedGroupMedia(
     onProgress?.(cached.byteLength, cached.byteLength || meta.size);
     return new Blob([cached], { type: mime });
   }
-  const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
-  if (!gKey) throw new Error("Could not unlock this encrypted group.");
+  const gKeys = await resolveMyGroupKeyBundle(myUid, vaultKey, group.id, group.myWrappedKey);
+  if (!gKeys) throw new Error("Could not unlock this encrypted group.");
 
   const chunksSnap = await getDocs(
     query(
@@ -1335,17 +1514,24 @@ export async function downloadEncryptedGroupMedia(
   }
   const decryptedParts: Uint8Array[] = [];
   let totalLength = 0;
-  for (const chunkDoc of chunksSnap.docs) {
+  for (let i = 0; i < chunksSnap.docs.length; i += 1) {
+    const chunkDoc = chunksSnap.docs[i];
     const d = chunkDoc.data();
+    if (chunkDoc.id !== String(i) || d.index !== i) {
+      throw new Error(`"${meta.name}" appears corrupted and could not be opened.`);
+    }
     const iv = String(d.iv ?? "");
     const ct = String(d.ct ?? "");
     if (!iv || !ct) {
       throw new Error(`"${meta.name}" appears corrupted and could not be opened.`);
     }
-    const plain = new Uint8Array(await decryptBytes(gKey, iv, ct));
+    const plain = new Uint8Array(await decryptBytesWithGroupKeys(gKeys, iv, ct));
     decryptedParts.push(plain);
     totalLength += plain.byteLength;
     onProgress?.(totalLength, Math.max(meta.size, totalLength));
+  }
+  if (meta.size > 0 && totalLength !== meta.size) {
+    throw new Error(`"${meta.name}" appears corrupted and could not be opened.`);
   }
   const combined = new Uint8Array(new ArrayBuffer(totalLength));
   let offset = 0;
@@ -1366,17 +1552,67 @@ export function subscribeGroupPrefs(
     doc(db, "users", myUid, "group_prefs", groupId),
     (snap) => {
       if (!snap.exists()) {
-        onUpdate({ muted: false, mutedUntilMs: null });
+        onUpdate({ muted: false, mutedUntilMs: null, pinned: false });
         return;
       }
       const d = snap.data();
       onUpdate({
         muted: Boolean(d.muted),
         mutedUntilMs: typeof d.mutedUntilMs === "number" ? d.mutedUntilMs : null,
+        pinned: Boolean(d.pinned),
+        lastSeenAt: typeof d.lastSeenAt === "number" && d.lastSeenAt >= 0 ? d.lastSeenAt : 0,
       });
     },
     () => undefined
   );
+}
+
+export function subscribeAllGroupPrefs(
+  myUid: string,
+  onUpdate: (prefsByGroup: Record<string, GroupPrefs>) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, "users", myUid, "group_prefs"),
+    (snap) => {
+      const out: Record<string, GroupPrefs> = {};
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data();
+        out[docSnap.id] = {
+          muted: Boolean(d.muted),
+          mutedUntilMs: typeof d.mutedUntilMs === "number" ? d.mutedUntilMs : null,
+          pinned: Boolean(d.pinned),
+          lastSeenAt: typeof d.lastSeenAt === "number" && d.lastSeenAt >= 0 ? d.lastSeenAt : 0,
+        };
+      }
+      onUpdate(out);
+    },
+    () => undefined
+  );
+}
+
+export async function setGroupPinned(
+  myUid: string,
+  groupId: string,
+  pinned: boolean
+): Promise<void> {
+  const ref = doc(db, "users", myUid, "group_prefs", groupId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists()) {
+      tx.update(ref, {
+        pinned,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(ref, {
+        muted: false,
+        mutedUntilMs: null,
+        pinned,
+        hidden: false,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
 }
 
 export async function setGroupMuted(
@@ -1385,25 +1621,69 @@ export async function setGroupMuted(
   muted: boolean,
   mutedUntilMs: number | null = null
 ): Promise<void> {
+  const safeUntil =
+    muted && typeof mutedUntilMs === "number" && Number.isFinite(mutedUntilMs) && mutedUntilMs > 0
+      ? Math.floor(mutedUntilMs)
+      : null;
   const ref = doc(db, "users", myUid, "group_prefs", groupId);
   await runTransaction(db, async (tx) => {
     const snap = await tx.get(ref);
     if (snap.exists()) {
       tx.update(ref, {
         muted,
-        mutedUntilMs: muted ? mutedUntilMs : null,
+        mutedUntilMs: safeUntil,
         updatedAt: serverTimestamp(),
       });
     } else {
       tx.set(ref, {
         muted,
-        mutedUntilMs: muted ? mutedUntilMs : null,
+        mutedUntilMs: safeUntil,
         pinned: false,
         hidden: false,
         updatedAt: serverTimestamp(),
       });
     }
   });
+}
+
+async function recordGroupPrivateLastSeen(
+  myUid: string,
+  groupId: string,
+  seenAtMs: number
+): Promise<void> {
+  const safeSeen = Math.max(0, Math.floor(seenAtMs));
+  const key = `${myUid}:${groupId}`;
+  if ((lastGroupPrivateSeenSent.get(key) ?? 0) >= safeSeen) return;
+  const prevCached = lastGroupPrivateSeenSent.get(key);
+  lastGroupPrivateSeenSent.set(key, safeSeen);
+  const ref = doc(db, "users", myUid, "group_prefs", groupId);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        const prevSeen =
+          typeof snap.data().lastSeenAt === "number" ? Math.floor(snap.data().lastSeenAt) : 0;
+        if (prevSeen >= safeSeen) return;
+        tx.update(ref, {
+          lastSeenAt: safeSeen,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(ref, {
+          muted: false,
+          mutedUntilMs: null,
+          pinned: false,
+          hidden: false,
+          lastSeenAt: safeSeen,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch (err) {
+    if (prevCached === undefined) lastGroupPrivateSeenSent.delete(key);
+    else lastGroupPrivateSeenSent.set(key, prevCached);
+    throw err;
+  }
 }
 
 export function subscribeGroupNotes(
@@ -1463,7 +1743,10 @@ export async function setGroupMessageNote(
     await deleteDoc(ref).catch(() => undefined);
     return;
   }
-  const env = await encryptJsonPayload(vaultKey, { note: clean.slice(0, 600) });
+  if (clean.length > MAX_GROUP_NOTE_LENGTH) {
+    throw new Error(`Personal note cannot exceed ${MAX_GROUP_NOTE_LENGTH} characters.`);
+  }
+  const env = await encryptJsonPayload(vaultKey, { note: clean });
   await setDoc(ref, {
     ...env,
     convId: groupId,
@@ -1569,22 +1852,20 @@ export async function markGroupDelivered(
   if (!myUid || !groupId) return;
   const key = `${myUid}:${groupId}`;
   const wallNow = Math.floor(Date.now());
-  const safeMsgMs =
-    Number.isFinite(msgMs) && msgMs > 0 && msgMs <= wallNow + MAX_GROUP_CLOCK_SKEW_MS
-      ? Math.floor(msgMs)
-      : wallNow;
-  if ((lastGroupDeliveredAt.get(key) ?? 0) >= safeMsgMs) return;
-  lastGroupDeliveredAt.set(key, safeMsgMs);
-  const deliveredTs = Math.max(wallNow, safeMsgMs);
+  const rawMsgMs = Number.isFinite(msgMs) && msgMs > 0 ? Math.floor(msgMs) : wallNow;
+  // Track unclamped msgMs locally so a peer's >5m skewed clock never causes an infinite write loop.
+  if ((lastGroupDeliveredAt.get(key) ?? 0) >= rawMsgMs) return;
+  const prevDelivered = lastGroupDeliveredAt.get(key);
+  lastGroupDeliveredAt.set(key, rawMsgMs);
+  const deliveredTs = Math.max(wallNow, Math.min(rawMsgMs, wallNow + MAX_GROUP_CLOCK_SKEW_MS));
   try {
     await updateDoc(doc(db, "groups", groupId), {
       [`lastDeliveredAt.${myUid}`]: deliveredTs,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    if (lastGroupDeliveredAt.get(key) === safeMsgMs) {
-      lastGroupDeliveredAt.delete(key);
-    }
+    if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
+    else lastGroupDeliveredAt.set(key, prevDelivered);
     if (import.meta.env.DEV) {
       console.warn("[NexusGroup] markGroupDelivered failed:", err);
     }
@@ -1595,23 +1876,44 @@ export function markGroupRead(myUid: string, groupId: string, msgMs: number): vo
   if (!myUid || !groupId) return;
   const key = `${myUid}:${groupId}`;
   const wallNow = Math.floor(Date.now());
-  const safeMsgMs =
-    Number.isFinite(msgMs) && msgMs > 0 && msgMs <= wallNow + MAX_GROUP_CLOCK_SKEW_MS
-      ? Math.floor(msgMs)
-      : wallNow;
-  const readTs = Math.max(wallNow, safeMsgMs);
-  const patch: Record<string, unknown> = {
+  const rawMsgMs = Number.isFinite(msgMs) && msgMs > 0 ? Math.floor(msgMs) : wallNow;
+  const readTs = Math.max(wallNow, Math.min(rawMsgMs, wallNow + MAX_GROUP_CLOCK_SKEW_MS));
+  const readReceiptsOn = getPrivacyPrefs().readReceiptsEnabled;
+
+  if (!readReceiptsOn) {
+    void recordGroupPrivateLastSeen(myUid, groupId, Math.max(rawMsgMs, readTs)).catch(() => undefined);
+    // Only write lastDeliveredAt if delivery watermark actually advances.
+    if ((lastGroupDeliveredAt.get(key) ?? 0) >= rawMsgMs) return;
+    const prevDelivered = lastGroupDeliveredAt.get(key);
+    lastGroupDeliveredAt.set(key, rawMsgMs);
+    void updateDoc(doc(db, "groups", groupId), {
+      [`lastDeliveredAt.${myUid}`]: readTs,
+      updatedAt: serverTimestamp(),
+    }).catch((err) => {
+      if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
+      else lastGroupDeliveredAt.set(key, prevDelivered);
+      if (import.meta.env.DEV) {
+        console.warn("[NexusGroup] markGroupRead (delivery) failed:", err);
+      }
+    });
+    return;
+  }
+
+  // Deduplicate repeated reads for the same watermark so reopening/refocusing never overwrites read timestamp.
+  if ((lastGroupReadAtSent.get(key) ?? 0) >= rawMsgMs) return;
+  const prevRead = lastGroupReadAtSent.get(key);
+  const prevDelivered = lastGroupDeliveredAt.get(key);
+  lastGroupReadAtSent.set(key, rawMsgMs);
+  lastGroupDeliveredAt.set(key, Math.max(prevDelivered ?? 0, rawMsgMs));
+  void updateDoc(doc(db, "groups", groupId), {
+    [`lastReadAt.${myUid}`]: readTs,
     [`lastDeliveredAt.${myUid}`]: readTs,
     updatedAt: serverTimestamp(),
-  };
-  if (getPrivacyPrefs().readReceiptsEnabled) {
-    patch[`lastReadAt.${myUid}`] = readTs;
-  }
-  lastGroupDeliveredAt.set(key, Math.max(lastGroupDeliveredAt.get(key) ?? 0, safeMsgMs));
-  void updateDoc(doc(db, "groups", groupId), patch).catch((err) => {
-    if (lastGroupDeliveredAt.get(key) === safeMsgMs) {
-      lastGroupDeliveredAt.delete(key);
-    }
+  }).catch((err) => {
+    if (prevRead === undefined) lastGroupReadAtSent.delete(key);
+    else lastGroupReadAtSent.set(key, prevRead);
+    if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
+    else lastGroupDeliveredAt.set(key, prevDelivered);
     if (import.meta.env.DEV) {
       console.warn("[NexusGroup] markGroupRead failed:", err);
     }
@@ -1733,7 +2035,12 @@ export async function addGroupMember(
           rawGroupB64 = p.k;
         }
 
-        const env = await encryptJsonPayload(pairKey, { k: rawGroupB64 });
+        const env = await encodeGroupKeyEnvelope(pairKey, {
+          k: rawGroupB64,
+          groupId: group.id,
+          targetUid: newMemberUid,
+          fromUid: myUid,
+        });
         prevKeys[newMemberUid] = { ...env, fromUid: myUid };
         const nextUids = Array.from(new Set([...prevUids, newMemberUid]));
         const payload: Record<string, unknown> = {
@@ -1784,7 +2091,8 @@ export async function addGroupMember(
 export async function removeGroupMember(
   myUid: string,
   group: GroupSummary,
-  targetUid: string
+  targetUid: string,
+  vaultKey?: CryptoKey
 ): Promise<void> {
   if (group.creatorUid !== myUid) {
     throw new Error("Only the group creator can remove members.");
@@ -1794,6 +2102,45 @@ export async function removeGroupMember(
   }
   const ref = doc(db, "groups", group.id);
   const pruneState = { attempted: false };
+
+  // Pre-fetch remaining members' public keys + my identity key so we can rotate
+  // the symmetric group key cleanly on removal (forward secrecy).
+  let rotatedMaterial: {
+    myPair: CryptoKeyPair;
+    myKeySig: string;
+    newRawB64: string;
+    memberPubs: Record<string, IdentityPublicKeyJwk>;
+  } | null = null;
+  if (vaultKey) {
+    try {
+      const remainingCandidate = group.memberUids.filter((u) => u !== targetUid);
+      const [{ pair, publicJwk }, ...profiles] = await Promise.all([
+        ensureVaultIdentityKeyPair(myUid, vaultKey),
+        ...remainingCandidate
+          .filter((u) => u !== myUid)
+          .map((u) => getCachedGroupProfile(u).catch(() => null)),
+      ]);
+      const memberPubs: Record<string, IdentityPublicKeyJwk> = {};
+      remainingCandidate
+        .filter((u) => u !== myUid)
+        .forEach((u, idx) => {
+          const p = profiles[idx];
+          if (p?.identityPubKey) memberPubs[u] = p.identityPubKey;
+        });
+      const rawBytes = new Uint8Array(32);
+      crypto.getRandomValues(rawBytes);
+      const newRawB64 = bytesToBase64(rawBytes);
+      rawBytes.fill(0);
+      rotatedMaterial = {
+        myPair: pair,
+        myKeySig: `${publicJwk.x}:${publicJwk.y}`,
+        newRawB64,
+        memberPubs,
+      };
+    } catch {
+      rotatedMaterial = null;
+    }
+  }
 
   const runRemoveTx = async (includePrune: boolean): Promise<void> => {
     pruneState.attempted = false;
@@ -1810,8 +2157,87 @@ export async function removeGroupMember(
       if (nextUids.length < 2) {
         throw new Error("A group must keep at least 2 members. Delete the group instead.");
       }
-      const nextKeys = { ...((data.memberKeys || {}) as Record<string, WrappedGroupMemberKey>) };
+      const prevKeys = { ...((data.memberKeys || {}) as Record<string, WrappedGroupMemberKey>) };
+      let nextKeys: Record<string, WrappedGroupMemberKey> = { ...prevKeys };
       delete nextKeys[targetUid];
+
+      // Rotate key for all remaining members whenever every remaining member has an identity key.
+      const allRemainingHaveKeys =
+        rotatedMaterial &&
+        vaultKey &&
+        prevKeys[myUid] &&
+        nextUids.every((u) => u === myUid || Boolean(rotatedMaterial!.memberPubs[u]));
+
+      if (allRemainingHaveKeys && rotatedMaterial && vaultKey) {
+        const myPrev = prevKeys[myUid];
+        let oldPayload: GroupKeyPayload | null = null;
+        if (myPrev.fromUid === myUid) {
+          oldPayload = await decryptJsonPayload<GroupKeyPayload>(vaultKey, {
+            v: 1,
+            alg: "AES-GCM-256",
+            iv: myPrev.iv,
+            ct: myPrev.ct,
+          }).catch(() => null);
+        } else {
+          const fromPub = rotatedMaterial.memberPubs[myPrev.fromUid];
+          if (fromPub) {
+            const spKey = await deriveConversationSharedKey(
+              rotatedMaterial.myPair.privateKey,
+              fromPub,
+              getConversationId(myUid, myPrev.fromUid),
+              rotatedMaterial.myKeySig
+            );
+            oldPayload = await decryptJsonPayload<GroupKeyPayload>(spKey, {
+              v: 1,
+              alg: "AES-GCM-256",
+              iv: myPrev.iv,
+              ct: myPrev.ct,
+            }).catch(() => null);
+          }
+        }
+        if (oldPayload?.k) {
+          const prevHistory = [
+            ...(Array.isArray(oldPayload.prev) ? oldPayload.prev : []),
+            oldPayload.k,
+          ].slice(-MAX_PREV_GROUP_KEYS);
+          const nextEpoch =
+            (typeof oldPayload.epoch === "number" && Number.isFinite(oldPayload.epoch)
+              ? Math.floor(oldPayload.epoch)
+              : 1) + 1;
+          const rotatedMap: Record<string, WrappedGroupMemberKey> = {};
+          for (const memberUid of nextUids) {
+            if (memberUid === myUid) {
+              const env = await encodeGroupKeyEnvelope(vaultKey, {
+                k: rotatedMaterial.newRawB64,
+                prev: prevHistory,
+                groupId: group.id,
+                targetUid: memberUid,
+                fromUid: myUid,
+                epoch: nextEpoch,
+              });
+              rotatedMap[memberUid] = { ...env, fromUid: myUid };
+            } else {
+              const pairKey = await deriveConversationSharedKey(
+                rotatedMaterial.myPair.privateKey,
+                rotatedMaterial.memberPubs[memberUid],
+                getConversationId(myUid, memberUid),
+                rotatedMaterial.myKeySig
+              );
+              const env = await encodeGroupKeyEnvelope(pairKey, {
+                k: rotatedMaterial.newRawB64,
+                prev: prevHistory,
+                groupId: group.id,
+                targetUid: memberUid,
+                fromUid: myUid,
+                epoch: nextEpoch,
+              });
+              rotatedMap[memberUid] = { ...env, fromUid: myUid };
+            }
+          }
+          nextKeys = rotatedMap;
+        }
+      }
+
       const payload: Record<string, unknown> = {
         memberUids: nextUids,
         memberKeys: nextKeys,

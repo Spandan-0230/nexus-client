@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { repoRoot, syncAndroidConfig } from "./sync.mjs";
@@ -12,6 +12,13 @@ const isUniversal = args.includes("--universal");
 const isInstall = args.includes("--install");
 const explicitTargetIdx = args.indexOf("--target");
 const explicitTarget = explicitTargetIdx >= 0 ? args[explicitTargetIdx + 1] : undefined;
+const ALLOWED_TARGETS = new Set(["aarch64", "armv7", "i686", "x86_64"]);
+if (explicitTargetIdx >= 0 && (!explicitTarget || !ALLOWED_TARGETS.has(explicitTarget))) {
+  console.error(
+    `Invalid --target "${explicitTarget || ""}". Allowed: ${Array.from(ALLOWED_TARGETS).join(", ")}`
+  );
+  process.exit(1);
+}
 
 const isWindows = process.platform === "win32";
 
@@ -39,15 +46,24 @@ function compareVersionsDesc(a, b) {
 }
 
 function detectNdkHome(androidHome) {
-  if (process.env.NDK_HOME && existsSync(process.env.NDK_HOME)) {
+  const isValidNdk = (dir) =>
+    Boolean(dir && existsSync(dir) && (existsSync(join(dir, "source.properties")) || existsSync(join(dir, "toolchains"))));
+  if (isValidNdk(process.env.NDK_HOME)) {
     return process.env.NDK_HOME;
   }
   const ndkRoot = join(androidHome, "ndk");
   if (!existsSync(ndkRoot)) return null;
-  const dirs = readdirSync(ndkRoot)
+  let entries = [];
+  try {
+    entries = readdirSync(ndkRoot);
+  } catch {
+    return null;
+  }
+  const dirs = entries
     .filter((name) => {
       try {
-        return statSync(join(ndkRoot, name)).isDirectory();
+        const full = join(ndkRoot, name);
+        return statSync(full).isDirectory() && isValidNdk(full);
       } catch {
         return false;
       }
@@ -69,7 +85,13 @@ function detectJavaHome() {
   for (const root of searchRoots) {
     if (!existsSync(root)) continue;
     if (existsSync(join(root, "bin", "java.exe"))) return root;
-    const subdirs = readdirSync(root)
+    let entries = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      continue;
+    }
+    const subdirs = entries
       .filter((name) => existsSync(join(root, name, "bin", "java.exe")))
       .sort(compareVersionsDesc);
     if (subdirs.length > 0) return join(root, subdirs[0]);
@@ -134,17 +156,30 @@ function findApk(isReleaseMode) {
   const found = [];
   function walk(dir) {
     if (!existsSync(dir)) return;
-    for (const entry of readdirSync(dir)) {
+    let entries = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
       const full = join(dir, entry);
-      if (statSync(full).isDirectory()) {
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
         walk(full);
       } else if (entry.endsWith(".apk") && full.split(sep).includes(modeDir)) {
-        found.push(full);
+        found.push({ path: full, mtimeMs: st.mtimeMs });
       }
     }
   }
   walk(base);
-  return found[0] || null;
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found[0]?.path || null;
 }
 
 const androidHome = detectAndroidHome();
@@ -203,7 +238,7 @@ if (isInit || !existsSync(genAndroidDir)) {
 if (!syncAndroidConfig()) process.exit(1);
 
 const device = existsSync(adbPath) ? getAuthorizedDevice(adbPath, env) : null;
-if (device?.unauthorized) {
+if (device?.unauthorized && (!isBuild || isInstall)) {
   console.error(
     `Device ${device.serial} is unauthorized. Unlock your phone and tap "Allow" on the USB debugging prompt.`
   );
@@ -231,12 +266,39 @@ if (isBuild) {
   const buildRes = runTauri(buildArgs, env);
   if (buildRes.status !== 0) process.exit(buildRes.status || 1);
 
+  let apkToInstall = null;
+  if (isRelease) {
+    const builtApk = findApk(true);
+    if (builtApk) {
+      const releasesDir = join(repoRoot, "releases");
+      mkdirSync(releasesDir, { recursive: true });
+      const outName = shouldPinTarget ? `nexus-client-${tauriTarget}.apk` : "nexus-client.apk";
+      const dstApk = join(releasesDir, outName);
+      if (builtApk !== dstApk) {
+        const tmpDst = `${dstApk}.tmp`;
+        copyFileSync(builtApk, tmpDst);
+        renameSync(tmpDst, dstApk);
+        try {
+          unlinkSync(builtApk);
+        } catch (err) {
+          console.warn(`WARN: Could not remove duplicate ${builtApk}: ${err?.message || err}`);
+        }
+      }
+      apkToInstall = dstApk;
+      console.log(
+        shouldPinTarget
+          ? `ABI-pinned release APK saved to ${dstApk} (universal releases/nexus-client.apk untouched).`
+          : `Release APK moved to single location: ${dstApk}`
+      );
+    }
+  }
+
   if (isInstall) {
     if (!device?.serial) {
       console.error("No authorized USB device found for --install.");
       process.exit(1);
     }
-    const apk = findApk(isRelease);
+    const apk = apkToInstall || findApk(isRelease);
     if (!apk) {
       console.error("Built APK not found under src-tauri/gen/android/app/build/outputs/apk.");
       process.exit(1);
@@ -255,8 +317,13 @@ if (!device?.serial) {
 }
 
 // Forward Vite dev server + HMR directly over USB (no Wi-Fi/firewall issues)
-run(adbPath, ["-s", device.serial, "reverse", "tcp:1420", "tcp:1420"], env);
-run(adbPath, ["-s", device.serial, "reverse", "tcp:1421", "tcp:1421"], env);
+for (const port of ["tcp:1420", "tcp:1421"]) {
+  const rev = run(adbPath, ["-s", device.serial, "reverse", port, port], env);
+  if (rev.status !== 0) {
+    console.error(`Failed to forward ${port} over adb reverse.`);
+    process.exit(rev.status || 1);
+  }
+}
 
 env.TAURI_DEV_HOST = "127.0.0.1";
 const devRes = runTauri(["android", "dev", "--host", "127.0.0.1"], env);

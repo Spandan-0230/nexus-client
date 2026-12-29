@@ -6,7 +6,6 @@ import {
   Bell,
   BellOff,
   Check,
-  CheckCheck,
   Compass,
   Copy,
   Download,
@@ -24,6 +23,8 @@ import {
   MessageSquarePlus,
   Mic,
   MicOff,
+  Pin,
+  PinOff,
   Plus,
   Power,
   QrCode,
@@ -57,6 +58,7 @@ import { NewGroupModal } from "./NewGroupModal";
 import { emitUiHint } from "./NotificationToast";
 import { QrScannerModal } from "./QrScannerModal";
 import { QuickSwitcherModal, type QuickSwitchEntry } from "./QuickSwitcherModal";
+import { ReceiptMark, ReceiptStylePicker } from "./ReceiptMark";
 import { SelfDmInfoPanel, SelfDmView } from "./SelfDmView";
 import { UpdateModal } from "./UpdateModal";
 import { VaultGatePanel } from "./VaultGatePanel";
@@ -91,9 +93,11 @@ import {
 import {
   acceptRequest,
   blockUser,
+  clearDmRuntimeCaches,
   declineRequest,
   formatLastSeen,
   getOrCreateConversation,
+  isEffectivelyMuted,
   lookupUserByUsername,
   publishIdentityPublicKey,
   removeFriend,
@@ -102,10 +106,12 @@ import {
   setConversationMuted,
   setConversationNickname,
   setDmMessageNote,
+  setConversationPinned,
   startPresenceHeartbeat,
   subscribeConversations,
   subscribeMyPublicAvatar,
   subscribeMyPublicPrivacy,
+  subscribeSelfDmPrefs,
   togglePinDmMessage,
   unblockUser,
   updateMyAvatar,
@@ -115,9 +121,11 @@ import {
   type PublicProfile,
 } from "../services/dmService";
 import {
+  clearGroupRuntimeCaches,
   createEncryptedGroup,
   sendGroupMessage,
-  subscribeGroupPrefs,
+  setGroupPinned,
+  subscribeAllGroupPrefs,
   subscribeGroups,
   type GroupMessage,
   type GroupPrefs,
@@ -133,13 +141,14 @@ import {
   getPrivacyPrefs,
   updatePrivacyPrefs,
   usePrivacyPrefs,
-  type ReadReceiptStyle,
+  type ReceiptCustomConfig,
 } from "../services/privacyService";
 import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
 import {
   getNotificationPermissionState,
   getNotificationPreferences,
   hasNotificationPermission,
+  notifyIncomingGroupMessage,
   requestNotificationPermission,
   showTestSystemNotification,
   setConversationMutedLocal,
@@ -237,25 +246,41 @@ function consumeAndroidPendingConversation(): string {
 function GroupSidebarRow({
   myUid,
   group,
+  prefs,
   override,
   isActive,
+  isPinned,
+  readReceiptsEnabled,
+  receiptConfig,
   onSelect,
+  onTogglePin,
+  onContextMenu,
+  onTouchStart,
+  onTouchMove,
+  onTouchEnd,
 }: {
   myUid: string;
   group: GroupSummary;
+  prefs?: GroupPrefs;
   override?: GroupPreviewOverride;
   isActive: boolean;
+  isPinned: boolean;
+  readReceiptsEnabled: boolean;
+  receiptConfig: ReceiptCustomConfig;
   onSelect: () => void;
+  onTogglePin: () => void;
+  onContextMenu: (e: React.MouseEvent) => void;
+  onTouchStart: (e: React.TouchEvent) => void;
+  onTouchMove: (e: React.TouchEvent) => void;
+  onTouchEnd: () => void;
 }) {
-  const [prefs, setPrefs] = useState<GroupPrefs>({ muted: false, mutedUntilMs: null });
-  useEffect(() => {
-    return subscribeGroupPrefs(myUid, group.id, setPrefs);
-  }, [myUid, group.id]);
-  const isMuted = prefs.muted && (!prefs.mutedUntilMs || prefs.mutedUntilMs > Date.now());
+  const isMuted = Boolean(prefs?.muted && (!prefs.mutedUntilMs || prefs.mutedUntilMs > Date.now()));
   const useOverride = Boolean(override && group.lastMessageId !== override.msgId);
   const effectiveAt = useOverride ? override!.at : group.lastMessageAt;
   const effectiveSender = useOverride ? override!.senderUid : group.lastMessageSenderUid;
-  const myLastRead = group.lastReadAt?.[myUid] ?? 0;
+  const myLastRead = readReceiptsEnabled
+    ? (group.lastReadAt?.[myUid] ?? 0)
+    : Math.max(group.lastReadAt?.[myUid] ?? 0, prefs?.lastSeenAt ?? 0);
   const hasUnread =
     !isActive &&
     effectiveAt > 0 &&
@@ -264,38 +289,86 @@ function GroupSidebarRow({
   const gPreview = useOverride
     ? override!.text || "No messages yet"
     : group.lastMessagePreviewText || `${group.memberUids.length} members`;
+  const isOutgoingLatest = Boolean(effectiveSender === myUid && effectiveAt > 0);
+  const grpPeerRead =
+    isOutgoingLatest &&
+    group.memberUids.some((u) => u !== myUid && (group.lastReadAt?.[u] ?? 0) >= effectiveAt);
+  const grpPeerDelivered =
+    isOutgoingLatest &&
+    group.memberUids.some((u) => u !== myUid && (group.lastDeliveredAt?.[u] ?? 0) >= effectiveAt);
+  const grpReceiptState: "read" | "delivered" | "sent" | null = !isOutgoingLatest
+    ? null
+    : grpPeerRead
+      ? "read"
+      : grpPeerDelivered
+        ? "delivered"
+        : "sent";
 
   return (
-    <button
-      type="button"
-      className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
-      onClick={onSelect}
+    <div
+      className={`dash-dm-item-wrap ${isActive ? "is-active" : ""} ${isPinned ? "is-pinned" : ""}`}
+      onContextMenu={onContextMenu}
+      onTouchStart={onTouchStart}
+      onTouchMove={onTouchMove}
+      onTouchEnd={onTouchEnd}
+      onTouchCancel={onTouchEnd}
     >
-      <div className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}>
-        <Users size={13.5} strokeWidth={2} />
-      </div>
-      <div className="dash-dm-item-col">
-        <div className="dash-dm-item-top">
-          <span className="dash-dm-item-name">{group.name}</span>
-          {effectiveAt > 0 && (
-            <span className="dash-dm-item-time">
-              {formatShortTime(effectiveAt)}
-            </span>
-          )}
+      <button
+        type="button"
+        className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
+        onClick={onSelect}
+      >
+        <div className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}>
+          <Users size={13.5} strokeWidth={2} />
         </div>
-        <div className="dash-dm-item-bottom">
-          <span className="dash-dm-item-preview">{gPreview}</span>
-          {isMuted && (
-            <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
-          )}
-          {hasUnread && (
-            <span className="dash-dm-unread-pill" aria-label="Unread messages">
-              •
-            </span>
-          )}
+        <div className="dash-dm-item-col">
+          <div className="dash-dm-item-top">
+            <span className="dash-dm-item-name">{group.name}</span>
+            {effectiveAt > 0 && (
+              <span className="dash-dm-item-time">
+                {formatShortTime(effectiveAt)}
+              </span>
+            )}
+          </div>
+          <div className="dash-dm-item-bottom">
+            {grpReceiptState && (
+              <span className="dash-dm-sidebar-receipt" aria-hidden="true">
+                <ReceiptMark
+                  state={grpReceiptState}
+                  config={receiptConfig}
+                  context="sidebar"
+                  size={12}
+                />
+              </span>
+            )}
+            <span className="dash-dm-item-preview">{gPreview}</span>
+            {isPinned && (
+              <Pin size={10} strokeWidth={2.2} className="dash-dm-pin-badge" aria-label="Pinned" />
+            )}
+            {isMuted && (
+              <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
+            )}
+            {hasUnread && (
+              <span className="dash-dm-unread-pill" aria-label="Unread messages">
+                •
+              </span>
+            )}
+          </div>
         </div>
-      </div>
-    </button>
+      </button>
+      <button
+        type="button"
+        className="dash-dm-pin-btn"
+        aria-label={isPinned ? `Unpin ${group.name}` : `Pin ${group.name}`}
+        title={isPinned ? "Unpin chat" : "Pin chat"}
+        onClick={(e) => {
+          e.stopPropagation();
+          onTogglePin();
+        }}
+      >
+        {isPinned ? <PinOff size={12.5} strokeWidth={2} /> : <Pin size={12.5} strokeWidth={2} />}
+      </button>
+    </div>
   );
 }
 
@@ -391,10 +464,34 @@ export function Dashboard({
     }
   });
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(null);
+  const [selfPinned, setSelfPinned] = useState(false);
+  const [groupPrefsById, setGroupPrefsById] = useState<Record<string, GroupPrefs>>({});
+  const [optimisticPinned, setOptimisticPinned] = useState<Record<string, boolean>>({});
+  const [chatMenu, setChatMenu] = useState<{
+    key: string;
+    kind: "self" | "group" | "dm";
+    id: string;
+    label: string;
+    pinned: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const suppressRowClickRef = useRef(false);
   const bentoRef = useRef<HTMLDivElement | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const nonFriendReqSeqRef = useRef(0);
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
   const startSidebarResize = (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDesktopLayout || e.button !== 0 || window.innerWidth <= 1120) return;
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const gridEl = bentoRef.current;
     if (!gridEl) return;
     const handle = e.currentTarget;
@@ -409,6 +506,7 @@ export function Dashboard({
     document.body.style.cursor = "col-resize";
 
     let latest = side === "left" ? startLeft : startRight;
+    let finished = false;
     const onMove = (ev: PointerEvent) => {
       if (side === "left") {
         const rightUsed = rightPanelOpen ? startRight : 0;
@@ -421,26 +519,33 @@ export function Dashboard({
         gridEl.style.setProperty("--nx-right-w", `${latest}px`);
       }
     };
-    const finish = () => {
+    const cleanup = (persist: boolean) => {
+      if (finished) return;
+      finished = true;
+      resizeCleanupRef.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
-      setResizingSide(null);
-      try {
-        handle.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
-      if (side === "left") {
-        setLeftSidebarW(latest);
-        try { localStorage.setItem(leftWidthKey, String(latest)); } catch { /* ignore */ }
-      } else {
-        setRightSidebarW(latest);
-        try { localStorage.setItem(rightWidthKey, String(latest)); } catch { /* ignore */ }
+      if (persist) {
+        setResizingSide(null);
+        try {
+          handle.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        if (side === "left") {
+          setLeftSidebarW(latest);
+          try { localStorage.setItem(leftWidthKey, String(latest)); } catch { /* ignore */ }
+        } else {
+          setRightSidebarW(latest);
+          try { localStorage.setItem(rightWidthKey, String(latest)); } catch { /* ignore */ }
+        }
       }
     };
+    const finish = () => cleanup(true);
+    resizeCleanupRef.current = () => cleanup(false);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
@@ -506,13 +611,24 @@ export function Dashboard({
   };
 
   const handleSetCloseBehavior = (tray: boolean) => {
+    const prev = minimizeToTray;
     setMinimizeToTray(tray);
     if (!isDesktopTauri) return;
-    void invoke<boolean>("set_minimize_to_tray", { enabled: tray }).catch(() => undefined);
-    emitUiHint(
-      "Background updated",
-      tray ? "Closing minimizes Nexus to the system tray." : "Closing exits Nexus completely."
-    );
+    void invoke<boolean>("set_minimize_to_tray", { enabled: tray })
+      .then(() => {
+        emitUiHint(
+          "Background updated",
+          tray ? "Closing minimizes Nexus to the system tray." : "Closing exits Nexus completely."
+        );
+      })
+      .catch((err) => {
+        setMinimizeToTray(prev);
+        emitUiHint(
+          "Update failed",
+          toUserErrorMessage(err, "Could not update close behavior."),
+          "warning"
+        );
+      });
   };
   const [appVersion, setAppVersion] = useState<string>(APP_VERSION_FALLBACK);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
@@ -587,7 +703,10 @@ export function Dashboard({
   const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [newGroupModalOpen, setNewGroupModalOpen] = useState(false);
   const anyModalOpen = Boolean(
-    deleteModalOpen ||
+    vaultStatus !== "unlocked" ||
+      settingsOpen ||
+      chatMenu !== null ||
+      deleteModalOpen ||
       accountSettingsTab ||
       devicesModalOpen ||
       qrScannerOpen ||
@@ -762,13 +881,13 @@ export function Dashboard({
     };
   }, [authVerified, profile.uid, profile.username, profile.usernameLower, vaultKey, vaultStatus]);
 
-  // Clear active DM snapshot metadata when switching conversations or using Back/Forward
+  // Clear active DM/group snapshot metadata when switching conversations, groups, or Back/Forward
   useEffect(() => {
     setActiveDmMessages([]);
     setActiveGroupMessages([]);
     setActiveDmFingerprint(null);
     setActiveDmPeerHasKey(true);
-  }, [activeConversationId]);
+  }, [activeView, activeConversationId, activeGroupId]);
 
   // Real-time Firestore listener for encrypted self-messages once vault key is unlocked
   useEffect(() => {
@@ -1003,6 +1122,8 @@ export function Dashboard({
 
   const handleResetVault = useCallback(async () => {
     await purgeAndResetVault(profile.uid);
+    clearDmRuntimeCaches(profile.uid);
+    clearGroupRuntimeCaches();
     setSelfMessages([]);
     setOptimisticSelfMsgs([]);
     setVaultKey(null);
@@ -1054,7 +1175,7 @@ export function Dashboard({
 
   useEffect(() => {
     if (!settingsOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
+    const handleClickOutside = (e: PointerEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setSettingsOpen(false);
         setNotifPrefsOpen(false);
@@ -1064,17 +1185,18 @@ export function Dashboard({
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         setSettingsOpen(false);
         setNotifPrefsOpen(false);
         setPrivacyPrefsOpen(false);
         setBgPrefsOpen(false);
       }
     };
-    window.addEventListener("mousedown", handleClickOutside);
-    window.addEventListener("keydown", handleEsc);
+    window.addEventListener("pointerdown", handleClickOutside);
+    window.addEventListener("keydown", handleEsc, true);
     return () => {
-      window.removeEventListener("mousedown", handleClickOutside);
-      window.removeEventListener("keydown", handleEsc);
+      window.removeEventListener("pointerdown", handleClickOutside);
+      window.removeEventListener("keydown", handleEsc, true);
     };
   }, [settingsOpen]);
 
@@ -1112,18 +1234,212 @@ export function Dashboard({
     [visibleConversations, profile.uid]
   );
 
-  // Live E2EE group DM list subscription
+  // Live E2EE group DM list subscription (+ watermarked group notifications)
+  const groupNotifWatermarksRef = useRef<{ init: boolean; byGroup: Record<string, string> }>({
+    init: false,
+    byGroup: {},
+  });
+  const groupPrefsRef = useRef<Record<string, GroupPrefs>>({});
+  groupPrefsRef.current = groupPrefsById;
   useEffect(() => {
     if (!authVerified || vaultStatus !== "unlocked" || !vaultKey) {
       setGroups([]);
       setGroupsLoaded(false);
+      setGroupPrefsById({});
+      setSelfPinned(false);
+      groupNotifWatermarksRef.current = { init: false, byGroup: {} };
       return;
     }
-    return subscribeGroups(profile.uid, vaultKey, (next) => {
+    const unsubGroups = subscribeGroups(profile.uid, vaultKey, (next) => {
       setGroups(next);
       setGroupsLoaded(true);
+      const wm = groupNotifWatermarksRef.current;
+      if (!wm.init) {
+        wm.init = true;
+        for (const g of next) {
+          if (g.lastMessageId) wm.byGroup[g.id] = g.lastMessageId;
+        }
+        return;
+      }
+      for (const g of next) {
+        const msgId = g.lastMessageId;
+        if (!msgId || wm.byGroup[g.id] === msgId) continue;
+        wm.byGroup[g.id] = msgId;
+        if (!g.lastMessageSenderUid || g.lastMessageSenderUid === profile.uid) continue;
+        const p = groupPrefsRef.current[g.id];
+        const mutedNow = Boolean(p?.muted && (!p.mutedUntilMs || Date.now() < p.mutedUntilMs));
+        const senderProf = g.memberProfiles[g.lastMessageSenderUid];
+        notifyIncomingGroupMessage({
+          groupId: g.id,
+          groupName: g.name,
+          senderUid: g.lastMessageSenderUid,
+          senderUsername: senderProf?.username || "member",
+          senderAvatarUrl: senderProf?.avatarDataUrl ?? null,
+          currentUid: profile.uid,
+          previewText: g.lastMessagePreviewText || "New encrypted message",
+          sentAtMs: g.lastMessageAt > 0 ? g.lastMessageAt : Date.now(),
+          isInitialSnapshot: false,
+          isGroupMutedRemote: mutedNow,
+          messageId: msgId,
+        });
+      }
     });
+    const unsubGroupPrefs = subscribeAllGroupPrefs(profile.uid, setGroupPrefsById);
+    const unsubSelfPrefs = subscribeSelfDmPrefs(profile.uid, (p) => setSelfPinned(p.pinned));
+    return () => {
+      unsubGroups();
+      unsubGroupPrefs();
+      unsubSelfPrefs();
+    };
   }, [authVerified, profile.uid, vaultStatus, vaultKey]);
+
+  useEffect(() => {
+    if (!chatMenu) return;
+    const closeMenu = () => {
+      suppressRowClickRef.current = false;
+      setChatMenu(null);
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        closeMenu();
+      }
+    };
+    window.addEventListener("keydown", onEsc, true);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      window.removeEventListener("keydown", onEsc, true);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [chatMenu]);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  }, []);
+  useEffect(() => () => clearLongPress(), [clearLongPress]);
+
+  const handleToggleChatPin = useCallback(
+    async (kind: "self" | "group" | "dm", id: string, label: string, nextPinned: boolean) => {
+      const key = kind === "self" ? "self" : `${kind}:${id}`;
+      setChatMenu(null);
+      setOptimisticPinned((prev) => ({ ...prev, [key]: nextPinned }));
+      try {
+        if (kind === "self") {
+          await setConversationPinned(profile.uid, "self", nextPinned);
+        } else if (kind === "group") {
+          await setGroupPinned(profile.uid, id, nextPinned);
+        } else {
+          await setConversationPinned(profile.uid, id, nextPinned);
+        }
+        emitUiHint(nextPinned ? "Chat pinned" : "Chat unpinned", label);
+      } catch (err) {
+        setOptimisticPinned((prev) => {
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+        emitUiHint(
+          "Could not update pin",
+          toUserErrorMessage(err, "Please try again."),
+          "warning"
+        );
+      }
+    },
+    [profile.uid]
+  );
+
+  // Clear optimistic override once Firestore reflects the target pin state
+  useEffect(() => {
+    setOptimisticPinned((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const key of keys) {
+        const wanted = prev[key];
+        let serverVal: boolean | undefined;
+        if (key === "self") {
+          serverVal = selfPinned;
+        } else if (key.startsWith("group:")) {
+          const gid = key.slice(6);
+          serverVal = Boolean(groupPrefsById[gid]?.pinned);
+        } else if (key.startsWith("dm:")) {
+          const cid = key.slice(3);
+          const found = conversations.find((c) => c.id === cid);
+          serverVal = found ? Boolean(found.pinned) : wanted;
+        }
+        if (serverVal === wanted) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [selfPinned, groupPrefsById, conversations]);
+
+  const openChatMenu = useCallback(
+    (
+      kind: "self" | "group" | "dm",
+      id: string,
+      label: string,
+      pinned: boolean,
+      rawX: number,
+      rawY: number
+    ) => {
+      const menuW = 192;
+      const menuH = 68;
+      const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, rawX));
+      const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, rawY));
+      setChatMenu({
+        key: kind === "self" ? "self" : `${kind}:${id}`,
+        kind,
+        id,
+        label,
+        pinned,
+        x,
+        y,
+      });
+    },
+    []
+  );
+
+  const makeRowLongPress = useCallback(
+    (kind: "self" | "group" | "dm", id: string, label: string, pinned: boolean) => ({
+      onTouchStart: (e: React.TouchEvent) => {
+        if (e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        clearLongPress();
+        longPressStartRef.current = { x: touch.clientX, y: touch.clientY };
+        longPressTimerRef.current = window.setTimeout(() => {
+          suppressRowClickRef.current = true;
+          longPressTimerRef.current = null;
+          openChatMenu(kind, id, label, pinned, touch.clientX, touch.clientY);
+        }, 420);
+      },
+      onTouchMove: (e: React.TouchEvent) => {
+        const start = longPressStartRef.current;
+        if (!start || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (Math.hypot(t.clientX - start.x, t.clientY - start.y) > 8) {
+          clearLongPress();
+        }
+      },
+      onTouchEnd: clearLongPress,
+    }),
+    [clearLongPress, openChatMenu]
+  );
+
+  const consumeSuppressedClick = useCallback((action: () => void) => {
+    if (suppressRowClickRef.current) {
+      suppressRowClickRef.current = false;
+      return;
+    }
+    action();
+  }, []);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groups.find((g) => g.id === activeGroupId) ?? null : null),
@@ -1437,6 +1753,10 @@ export function Dashboard({
 
   const handleDeleteSelfMessage = useCallback(
     async (msg: SelfMessage) => {
+      if (msg.deliveryStatus === "sending") {
+        emitUiHint("Message not synced yet", "Wait until this message finishes syncing before deleting.", "warning");
+        return;
+      }
       setOptimisticSelfMsgs((prev) => prev.filter((m) => m.id !== msg.id));
       await removeOutboxMessage(profile.uid, msg.id).catch(() => undefined);
       await deleteEncryptedSelfMessage(profile.uid, msg);
@@ -1622,7 +1942,7 @@ export function Dashboard({
           <div className="dash-friend-row-copy">
             <span className="dash-friend-row-name">
               {label}
-              {conv.muted && <BellOff size={11} strokeWidth={2} className="dash-muted-icon" />}
+              {isEffectivelyMuted(conv.muted, conv.mutedUntilMs) && <BellOff size={11} strokeWidth={2} className="dash-muted-icon" />}
             </span>
             <span className="dash-friend-row-sub">
               {variant === "request"
@@ -1696,7 +2016,7 @@ export function Dashboard({
     >
       {/* Top Floating Window Bar */}
       <header className="dash-topbar" data-tauri-drag-region>
-        <div className="dash-topbar-left">
+        <div className="dash-topbar-left" data-tauri-drag-region>
           <button
             type="button"
             className="dash-icon-btn dash-mobile-menu-btn"
@@ -1790,7 +2110,7 @@ export function Dashboard({
           </svg>
         </div>
 
-        <div className="dash-topbar-right">
+        <div className="dash-topbar-right" data-tauri-drag-region>
           <div className="dash-topbar-util-group">
             <DownloadsHeaderButton />
             <span className="dash-topbar-util-sep nx-dl-sep" aria-hidden="true" />
@@ -1868,8 +2188,10 @@ export function Dashboard({
               <button
                 type="button"
                 className="dash-rail-explore"
-                aria-label="Explore workspaces"
-                title="Explore workspaces"
+                disabled
+                aria-disabled="true"
+                aria-label="Explore workspaces (coming soon)"
+                title="Explore workspaces (coming soon)"
               >
                 <Compass size={17} strokeWidth={1.8} />
               </button>
@@ -1981,142 +2303,310 @@ export function Dashboard({
                     </button>
                   )}
 
-                  {showSelfDmRow && (() => {
-                    const lastSelf =
-                      mergedSelfMessages.length > 0
-                        ? mergedSelfMessages[mergedSelfMessages.length - 1]
-                        : null;
-                    const selfPreview = lastSelf
-                      ? lastSelf.text?.trim() ||
-                        describeAttachmentListPreview(lastSelf.attachments) ||
-                        "Attachment"
-                      : "Saved space";
-                    const selfTimeMs = lastSelf ? getMessageCreatedMs(lastSelf) : null;
-                    const selfTime = selfTimeMs ? formatShortTime(selfTimeMs) : "";
-                    return (
-                      <button
-                        type="button"
-                        className={`dash-dm-item dash-dm-item--rich ${activeView === "me" ? "is-active" : ""}`}
-                        onClick={() => navigate({ view: "me", tab: friendsTab })}
-                      >
-                        <Avatar
-                          label={displayName}
-                          src={myAvatarUrl}
-                          className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                          online
-                          ariaLabel={`${displayName} avatar`}
-                        />
-                        <div className="dash-dm-item-col">
-                          <div className="dash-dm-item-top">
-                            <span className="dash-dm-item-name">{displayName}</span>
-                            <span className="dash-dm-item-tag">(Me)</span>
-                            {selfTime && <span className="dash-dm-item-time">{selfTime}</span>}
+                  {(() => {
+                    type UnifiedChat =
+                      | {
+                          kind: "self";
+                          key: string;
+                          pinned: boolean;
+                          sortAt: number;
+                          lastSelf: (typeof mergedSelfMessages)[number] | null;
+                        }
+                      | {
+                          kind: "group";
+                          key: string;
+                          pinned: boolean;
+                          sortAt: number;
+                          group: GroupSummary;
+                        }
+                      | {
+                          kind: "dm";
+                          key: string;
+                          pinned: boolean;
+                          sortAt: number;
+                          conv: ConversationSummary;
+                        };
+
+                    const unified: UnifiedChat[] = [];
+                    if (showSelfDmRow) {
+                      const lastSelf =
+                        mergedSelfMessages.length > 0
+                          ? mergedSelfMessages[mergedSelfMessages.length - 1]
+                          : null;
+                      const selfTimeMs = lastSelf ? getMessageCreatedMs(lastSelf) : 0;
+                      const pinned =
+                        "self" in optimisticPinned ? optimisticPinned.self : selfPinned;
+                      unified.push({
+                        kind: "self",
+                        key: "self",
+                        pinned,
+                        sortAt: selfTimeMs || 0,
+                        lastSelf,
+                      });
+                    }
+
+                    for (const grp of filteredSidebarGroups) {
+                      const key = `group:${grp.id}`;
+                      const override = groupPreviewOverrides[grp.id];
+                      const useOverride = Boolean(override && grp.lastMessageId !== override.msgId);
+                      const sortAt = (useOverride ? override!.at : grp.lastMessageAt) || 0;
+                      const pinned =
+                        key in optimisticPinned
+                          ? optimisticPinned[key]
+                          : Boolean(groupPrefsById[grp.id]?.pinned);
+                      unified.push({
+                        kind: "group",
+                        key,
+                        pinned,
+                        sortAt,
+                        group: grp,
+                      });
+                    }
+
+                    for (const conv of filteredSidebarConvos) {
+                      const key = `dm:${conv.id}`;
+                      const pinned =
+                        key in optimisticPinned ? optimisticPinned[key] : Boolean(conv.pinned);
+                      unified.push({
+                        kind: "dm",
+                        key,
+                        pinned,
+                        sortAt: conv.lastMessageAt || 0,
+                        conv,
+                      });
+                    }
+
+                    unified.sort((a, b) => {
+                      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+                      if (b.sortAt !== a.sortAt) return b.sortAt - a.sortAt;
+                      return a.key.localeCompare(b.key);
+                    });
+
+                    const pinnedRows = unified.filter((u) => u.pinned);
+                    const unpinnedRows = unified.filter((u) => !u.pinned);
+
+                    const renderRow = (entry: UnifiedChat) => {
+                      if (entry.kind === "self") {
+                        const selfPreview = entry.lastSelf
+                          ? entry.lastSelf.text?.trim() ||
+                            describeAttachmentListPreview(entry.lastSelf.attachments) ||
+                            "Attachment"
+                          : "Saved space";
+                        const selfTime = entry.sortAt ? formatShortTime(entry.sortAt) : "";
+                        const lp = makeRowLongPress("self", "self", `${displayName} (Me)`, entry.pinned);
+                        return (
+                          <div
+                            key={entry.key}
+                            className={`dash-dm-item-wrap ${activeView === "me" ? "is-active" : ""} ${entry.pinned ? "is-pinned" : ""}`}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openChatMenu("self", "self", `${displayName} (Me)`, entry.pinned, e.clientX, e.clientY);
+                            }}
+                            onTouchStart={lp.onTouchStart}
+                            onTouchMove={lp.onTouchMove}
+                            onTouchEnd={lp.onTouchEnd}
+                            onTouchCancel={lp.onTouchEnd}
+                          >
+                            <button
+                              type="button"
+                              className={`dash-dm-item dash-dm-item--rich ${activeView === "me" ? "is-active" : ""}`}
+                              onClick={() =>
+                                consumeSuppressedClick(() => navigate({ view: "me", tab: friendsTab }))
+                              }
+                            >
+                              <Avatar
+                                label={displayName}
+                                src={myAvatarUrl}
+                                className={`dash-avatar dash-avatar--sm ${activeView === "me" ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
+                                online
+                                ariaLabel={`${displayName} avatar`}
+                              />
+                              <div className="dash-dm-item-col">
+                                <div className="dash-dm-item-top">
+                                  <span className="dash-dm-item-name">{displayName}</span>
+                                  <span className="dash-dm-item-tag">(Me)</span>
+                                  {selfTime && <span className="dash-dm-item-time">{selfTime}</span>}
+                                </div>
+                                <div className="dash-dm-item-bottom">
+                                  <span className="dash-dm-item-preview">{selfPreview}</span>
+                                  {entry.pinned && (
+                                    <Pin size={10} strokeWidth={2.2} className="dash-dm-pin-badge" aria-label="Pinned" />
+                                  )}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="dash-dm-pin-btn"
+                              aria-label={entry.pinned ? "Unpin saved space" : "Pin saved space"}
+                              title={entry.pinned ? "Unpin chat" : "Pin chat"}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleToggleChatPin("self", "self", `${displayName} (Me)`, !entry.pinned);
+                              }}
+                            >
+                              {entry.pinned ? <PinOff size={12.5} strokeWidth={2} /> : <Pin size={12.5} strokeWidth={2} />}
+                            </button>
                           </div>
-                          <div className="dash-dm-item-bottom">
-                            <span className="dash-dm-item-preview">{selfPreview}</span>
-                          </div>
+                        );
+                      }
+
+                      if (entry.kind === "group") {
+                        const grp = entry.group;
+                        const lp = makeRowLongPress("group", grp.id, grp.name, entry.pinned);
+                        return (
+                          <GroupSidebarRow
+                            key={entry.key}
+                            myUid={profile.uid}
+                            group={grp}
+                            prefs={groupPrefsById[grp.id]}
+                            override={groupPreviewOverrides[grp.id]}
+                            isActive={activeView === "group" && activeGroupId === grp.id}
+                            isPinned={entry.pinned}
+                            readReceiptsEnabled={privacyPrefs.readReceiptsEnabled}
+                            receiptConfig={privacyPrefs.receiptConfig}
+                            onSelect={() =>
+                              consumeSuppressedClick(() =>
+                                navigate({ view: "group", tab: friendsTab, groupId: grp.id })
+                              )
+                            }
+                            onTogglePin={() =>
+                              void handleToggleChatPin("group", grp.id, grp.name, !entry.pinned)
+                            }
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openChatMenu("group", grp.id, grp.name, entry.pinned, e.clientX, e.clientY);
+                            }}
+                            onTouchStart={lp.onTouchStart}
+                            onTouchMove={lp.onTouchMove}
+                            onTouchEnd={lp.onTouchEnd}
+                          />
+                        );
+                      }
+
+                      const conv = entry.conv;
+                      const uname = conv.peerProfile?.username || "User";
+                      const label = conv.nickname?.trim() || `@${uname}`;
+                      const isActive = activeView === "dm" && activeConversationId === conv.id;
+                      const isReq = conv.status === "pending" && conv.recipientUid === profile.uid;
+                      const preview =
+                        conv.lastMessagePreviewText ||
+                        (conv.lastMessageEncrypted ? "Encrypted message" : isReq ? "Message request" : "Start chatting");
+                      const lp = makeRowLongPress("dm", conv.id, label, entry.pinned);
+
+                      return (
+                        <div
+                          key={entry.key}
+                          className={`dash-dm-item-wrap ${isActive ? "is-active" : ""} ${entry.pinned ? "is-pinned" : ""}`}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            openChatMenu("dm", conv.id, label, entry.pinned, e.clientX, e.clientY);
+                          }}
+                          onTouchStart={lp.onTouchStart}
+                          onTouchMove={lp.onTouchMove}
+                          onTouchEnd={lp.onTouchEnd}
+                          onTouchCancel={lp.onTouchEnd}
+                        >
+                          <button
+                            type="button"
+                            className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
+                            onClick={() =>
+                              consumeSuppressedClick(() =>
+                                navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })
+                              )
+                            }
+                          >
+                            <Avatar
+                              label={conv.nickname || uname}
+                              src={conv.peerProfile?.avatarDataUrl}
+                              className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
+                              online={privacyPrefs.shareLastSeen && conv.peerOnline}
+                            />
+                            <div className="dash-dm-item-col">
+                              <div className="dash-dm-item-top">
+                                <span className="dash-dm-item-name">{label}</span>
+                                {isReq && <span className="dash-dm-req-tag">REQ</span>}
+                                {conv.lastMessageAt > 0 && (
+                                  <span className="dash-dm-item-time">
+                                    {formatShortTime(conv.lastMessageAt)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="dash-dm-item-bottom">
+                                {conv.lastMessageAt > 0 &&
+                                  conv.lastMessageSenderUid === profile.uid && (() => {
+                                    const isSideRead =
+                                      privacyPrefs.readReceiptsEnabled &&
+                                      conv.peerLastReadAt >= conv.lastMessageAt;
+                                    const isSideDelivered =
+                                      !isSideRead &&
+                                      conv.peerLastDeliveredAt >= conv.lastMessageAt;
+                                    const rcptState = isSideRead
+                                      ? "read"
+                                      : isSideDelivered
+                                        ? "delivered"
+                                        : "sent";
+                                    const labelTxt = isSideRead
+                                      ? "Read"
+                                      : isSideDelivered
+                                        ? "Delivered"
+                                        : "Sent";
+                                    return (
+                                      <span
+                                        className={`dash-dm-sidebar-tick is-${rcptState}`}
+                                        aria-label={labelTxt}
+                                      >
+                                        <ReceiptMark
+                                          state={rcptState}
+                                          config={privacyPrefs.receiptConfig}
+                                          context="sidebar"
+                                          size={12}
+                                        />
+                                      </span>
+                                    );
+                                  })()}
+                                <span className="dash-dm-item-preview">{preview}</span>
+                                {entry.pinned && (
+                                  <Pin size={10} strokeWidth={2.2} className="dash-dm-pin-badge" aria-label="Pinned" />
+                                )}
+                                {isEffectivelyMuted(conv.muted, conv.mutedUntilMs) && (
+                                  <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
+                                )}
+                                {conv.unreadCount > 0 && !isActive && (
+                                  <span className="dash-dm-unread-pill">{conv.unreadCount}</span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            className="dash-dm-pin-btn"
+                            aria-label={entry.pinned ? `Unpin ${label}` : `Pin ${label}`}
+                            title={entry.pinned ? "Unpin chat" : "Pin chat"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleChatPin("dm", conv.id, label, !entry.pinned);
+                            }}
+                          >
+                            {entry.pinned ? <PinOff size={12.5} strokeWidth={2} /> : <Pin size={12.5} strokeWidth={2} />}
+                          </button>
                         </div>
-                      </button>
+                      );
+                    };
+
+                    return (
+                      <>
+                        {pinnedRows.length > 0 && (
+                          <span className="dash-dm-sublabel">PINNED</span>
+                        )}
+                        {pinnedRows.map(renderRow)}
+                        {pinnedRows.length > 0 && unpinnedRows.length > 0 && (
+                          <div className="dash-dm-list-divider" role="separator" />
+                        )}
+                        {unpinnedRows.map(renderRow)}
+                      </>
                     );
                   })()}
-
-                  {filteredSidebarGroups.map((grp) => (
-                    <GroupSidebarRow
-                      key={grp.id}
-                      myUid={profile.uid}
-                      group={grp}
-                      override={groupPreviewOverrides[grp.id]}
-                      isActive={activeView === "group" && activeGroupId === grp.id}
-                      onSelect={() =>
-                        navigate({ view: "group", tab: friendsTab, groupId: grp.id })
-                      }
-                    />
-                  ))}
-
-                  {filteredSidebarConvos.map((conv) => {
-                    const uname = conv.peerProfile?.username || "User";
-                    const label = conv.nickname?.trim() || `@${uname}`;
-                    const isActive = activeView === "dm" && activeConversationId === conv.id;
-                    const isReq = conv.status === "pending" && conv.recipientUid === profile.uid;
-                    const preview =
-                      conv.lastMessagePreviewText ||
-                      (conv.lastMessageEncrypted ? "Encrypted message" : isReq ? "Message request" : "Start chatting");
-
-                    return (
-                      <button
-                        key={conv.id}
-                        type="button"
-                        className={`dash-dm-item dash-dm-item--rich ${isActive ? "is-active" : ""}`}
-                        onClick={() =>
-                          navigate({ view: "dm", tab: friendsTab, conversationId: conv.id })
-                        }
-                      >
-                        <Avatar
-                          label={conv.nickname || uname}
-                          src={conv.peerProfile?.avatarDataUrl}
-                          className={`dash-avatar dash-avatar--sm ${isActive ? "dash-avatar--on-high" : "dash-avatar--on-black"}`}
-                          online={privacyPrefs.shareLastSeen && conv.peerOnline}
-                        />
-                        <div className="dash-dm-item-col">
-                          <div className="dash-dm-item-top">
-                            <span className="dash-dm-item-name">{label}</span>
-                            {isReq && <span className="dash-dm-req-tag">REQ</span>}
-                            {conv.lastMessageAt > 0 && (
-                              <span className="dash-dm-item-time">
-                                {formatShortTime(conv.lastMessageAt)}
-                              </span>
-                            )}
-                          </div>
-                          <div className="dash-dm-item-bottom">
-                            {conv.lastMessageAt > 0 &&
-                              conv.lastMessageSenderUid === profile.uid && (() => {
-                                const isSideRead =
-                                  privacyPrefs.readReceiptsEnabled &&
-                                  conv.peerLastReadAt >= conv.lastMessageAt;
-                                const isSideDelivered =
-                                  !isSideRead &&
-                                  conv.peerLastDeliveredAt >= conv.lastMessageAt;
-                                const stateCls = isSideRead
-                                  ? "is-read"
-                                  : isSideDelivered
-                                    ? "is-delivered"
-                                    : "is-sent";
-                                const labelTxt = isSideRead
-                                  ? "Read"
-                                  : isSideDelivered
-                                    ? "Delivered"
-                                    : "Sent";
-                                return (
-                                  <span
-                                    className={`dash-dm-sidebar-tick ${stateCls}`}
-                                    aria-label={labelTxt}
-                                  >
-                                    {privacyPrefs.readReceiptStyle === "dots" ||
-                                    privacyPrefs.readReceiptStyle === "line" ? (
-                                      <span
-                                        className={`nx-receipt-inline-mark is-${privacyPrefs.readReceiptStyle} ${stateCls}`}
-                                        aria-hidden="true"
-                                      />
-                                    ) : isSideRead || isSideDelivered ? (
-                                      <CheckCheck size={12} strokeWidth={2.2} />
-                                    ) : (
-                                      <Check size={11.5} strokeWidth={2.2} />
-                                    )}
-                                  </span>
-                                );
-                              })()}
-                            <span className="dash-dm-item-preview">{preview}</span>
-                            {conv.muted && (
-                              <BellOff size={10.5} strokeWidth={2} className="dash-dm-mute-icon" aria-label="Muted" />
-                            )}
-                            {conv.unreadCount > 0 && !isActive && (
-                              <span className="dash-dm-unread-pill">{conv.unreadCount}</span>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
 
                   {!showSelfDmRow &&
                     filteredSidebarConvos.length === 0 &&
@@ -2351,62 +2841,7 @@ export function Dashboard({
                           <span className="dash-toggle-thumb" />
                         </span>
                       </label>
-                      <div className="nx-receipt-style-section" role="radiogroup" aria-label="Read receipt style">
-                        <span className="nx-receipt-style-label">Receipt style</span>
-                        <div className="nx-receipt-style-grid">
-                          {(
-                            [
-                              { id: "ticks", label: "Ticks" },
-                              { id: "dots", label: "Dots" },
-                              { id: "line", label: "Line" },
-                            ] as Array<{ id: ReadReceiptStyle; label: string }>
-                          ).map((opt) => {
-                            const active = privacyPrefs.readReceiptStyle === opt.id;
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                role="radio"
-                                aria-checked={active}
-                                className={`nx-receipt-style-card ${active ? "is-active" : ""}`}
-                                onClick={() => updatePrivacyPrefs({ readReceiptStyle: opt.id })}
-                              >
-                                <span className="nx-receipt-style-preview" aria-hidden="true">
-                                  {opt.id === "ticks" ? (
-                                    <>
-                                      <CheckCheck size={12} strokeWidth={2.3} className="is-read-col" />
-                                      <CheckCheck size={12} strokeWidth={2.2} className="is-sent-col" />
-                                    </>
-                                  ) : opt.id === "dots" ? (
-                                    <span className="nx-receipt-stack">
-                                      <span className="nx-receipt-stack-row">
-                                        <span className="nx-receipt-mini-dot is-read" />
-                                        <span className="nx-receipt-bar-skel" />
-                                      </span>
-                                      <span className="nx-receipt-stack-row">
-                                        <span className="nx-receipt-mini-dot is-sent" />
-                                        <span className="nx-receipt-bar-skel is-short" />
-                                      </span>
-                                    </span>
-                                  ) : (
-                                    <span className="nx-receipt-stack">
-                                      <span className="nx-receipt-stack-row">
-                                        <span className="nx-receipt-mini-line is-read" />
-                                        <span className="nx-receipt-bar-skel" />
-                                      </span>
-                                      <span className="nx-receipt-stack-row">
-                                        <span className="nx-receipt-mini-line is-sent" />
-                                        <span className="nx-receipt-bar-skel is-short" />
-                                      </span>
-                                    </span>
-                                  )}
-                                </span>
-                                <span className="nx-receipt-style-name">{opt.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
+                      <ReceiptStylePicker prefs={privacyPrefs} />
                       <label className="dash-pref-toggle">
                         <span>Typing indicator</span>
                         <input
@@ -2440,6 +2875,8 @@ export function Dashboard({
                           checked={privacyPrefs.allowNonFriendMessages}
                           onChange={(e) => {
                             const next = e.target.checked;
+                            const seq = ++nonFriendReqSeqRef.current;
+                            const prev = privacyPrefs.allowNonFriendMessages;
                             updatePrivacyPrefs({ allowNonFriendMessages: next });
                             void updateMyNonFriendSetting(
                               profile.uid,
@@ -2447,7 +2884,9 @@ export function Dashboard({
                               profile.usernameLower,
                               next
                             ).catch((err) => {
-                              updatePrivacyPrefs({ allowNonFriendMessages: !next });
+                              if (nonFriendReqSeqRef.current === seq) {
+                                updatePrivacyPrefs({ allowNonFriendMessages: prev });
+                              }
                               emitUiHint(
                                 "Privacy sync failed",
                                 toUserErrorMessage(err, "Could not update setting."),
@@ -2696,9 +3135,9 @@ export function Dashboard({
                   <button
                     type="button"
                     className={`dash-icon-btn ${muted ? "is-toggled" : ""}`}
-                    aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+                    aria-label={muted ? "Unmute microphone (voice coming soon)" : "Mute microphone (voice coming soon)"}
                     aria-pressed={muted}
-                    title={muted ? "Unmute" : "Mute"}
+                    title={muted ? "Unmute (voice coming soon)" : "Mute (voice coming soon)"}
                     onClick={() => setMuted((prev) => !prev)}
                   >
                     {muted ? <MicOff size={13.5} strokeWidth={1.9} /> : <Mic size={13.5} strokeWidth={1.9} />}
@@ -2706,9 +3145,9 @@ export function Dashboard({
                   <button
                     type="button"
                     className={`dash-icon-btn ${deafened ? "is-toggled" : ""}`}
-                    aria-label={deafened ? "Undeafen audio" : "Deafen audio"}
+                    aria-label={deafened ? "Undeafen audio (voice coming soon)" : "Deafen audio (voice coming soon)"}
                     aria-pressed={deafened}
-                    title={deafened ? "Undeafen" : "Deafen"}
+                    title={deafened ? "Undeafen (voice coming soon)" : "Deafen (voice coming soon)"}
                     onClick={() => setDeafened((prev) => !prev)}
                   >
                     {deafened ? (
@@ -2932,9 +3371,11 @@ export function Dashboard({
                   <section role="tabpanel" className="dash-friends-panel">
                     <div className="dash-req-bar">
                       <span className="dash-req-bar-label">OUTGOING REQUESTS</span>
-                      <div className="dash-req-bar-tabs">
+                      <div className="dash-req-bar-tabs" role="tablist" aria-label="Request views">
                         <button
                           type="button"
+                          role="tab"
+                          aria-selected={false}
                           className="dash-req-tab"
                           onClick={() => navigate({ view: "friends", tab: "requests" })}
                         >
@@ -2942,7 +3383,12 @@ export function Dashboard({
                           <span className="dash-req-tab-count">{incomingRequests.length}</span>
                         </button>
                         <span className="dash-req-tab-sep" aria-hidden="true">|</span>
-                        <button type="button" className="dash-req-tab is-active">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={true}
+                          className="dash-req-tab is-active"
+                        >
                           <span>Outgoing</span>
                           <span className="dash-req-tab-count">{outgoingPending.length}</span>
                         </button>
@@ -2973,14 +3419,21 @@ export function Dashboard({
                   <section role="tabpanel" className="dash-friends-panel">
                     <div className="dash-req-bar">
                       <span className="dash-req-bar-label">INCOMING REQUESTS</span>
-                      <div className="dash-req-bar-tabs">
-                        <button type="button" className="dash-req-tab is-active">
+                      <div className="dash-req-bar-tabs" role="tablist" aria-label="Request views">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={true}
+                          className="dash-req-tab is-active"
+                        >
                           <span>Incoming</span>
                           <span className="dash-req-tab-count">{incomingRequests.length}</span>
                         </button>
                         <span className="dash-req-tab-sep" aria-hidden="true">|</span>
                         <button
                           type="button"
+                          role="tab"
+                          aria-selected={false}
                           className="dash-req-tab"
                           onClick={() => navigate({ view: "friends", tab: "pending" })}
                         >
@@ -3144,7 +3597,7 @@ export function Dashboard({
                 myAvatarUrl={myAvatarUrl}
                 group={activeGroup}
                 vaultKey={vaultKey}
-                friends={conversations}
+                friends={conversations.filter((c) => c.status !== "blocked")}
                 infoPanelOpen={groupInfoOpen}
                 onToggleInfoPanel={() => setGroupInfoOpen((prev) => !prev)}
                 onMessagesSnapshot={setActiveGroupMessages}
@@ -3241,6 +3694,7 @@ export function Dashboard({
                   : ""
             }`}
             aria-hidden={activeView !== "friends" && !rightPanelOpen}
+            {...(activeView !== "friends" && !rightPanelOpen ? { inert: true } : {})}
           >
             <div className="dash-context-drawer-inner">
               {isDesktopLayout && (
@@ -3348,7 +3802,7 @@ export function Dashboard({
                   myAvatarUrl={myAvatarUrl}
                   group={activeGroup}
                   vaultKey={vaultKey}
-                  friends={conversations}
+                  friends={conversations.filter((c) => c.status !== "blocked")}
                   messages={activeGroupMessages}
                   onClosePanel={() => setGroupInfoOpen(false)}
                   onJumpToMessage={(id) => {
@@ -3379,7 +3833,8 @@ export function Dashboard({
                     onMute={(mutedNext, mutedUntilMs) => {
                       const convId = activeConversation.id;
                       const prevMuted = activeConversation.muted;
-                      setConversationMutedLocal(convId, mutedNext);
+                      const prevMutedUntil = activeConversation.mutedUntilMs ?? null;
+                      setConversationMutedLocal(convId, mutedNext, mutedUntilMs ?? null);
                       void setConversationMuted(profile.uid, convId, mutedNext, mutedUntilMs ?? null)
                         .then(() => {
                           emitUiHint(
@@ -3388,7 +3843,7 @@ export function Dashboard({
                           );
                         })
                         .catch((err) => {
-                          setConversationMutedLocal(convId, prevMuted);
+                          setConversationMutedLocal(convId, prevMuted, prevMutedUntil);
                           emitUiHint(
                             "Action failed",
                             toUserErrorMessage(err, "Could not update mute setting."),
@@ -3646,46 +4101,61 @@ export function Dashboard({
       {quickSwitchOpen && (
         <QuickSwitcherModal
           onClose={() => setQuickSwitchOpen(false)}
-          entries={([
-            {
+          entries={(() => {
+            const selfEntry: QuickSwitchEntry = {
               id: "me",
               label: selfNickname?.trim() || "Me",
               sublabel: "Saved Space",
+              searchKeywords: "me saved space self notes",
               kind: "me",
               avatarUrl: myAvatarUrl,
+              pinned: selfPinned,
               onSelect: () => navigate({ view: "me", tab: friendsTab }),
-            },
-            ...conversations
-              .filter((c) => c.status === "accepted" || c.status === "pending")
-              .map(
-                (c): QuickSwitchEntry => ({
-                  id: c.id,
-                  label: c.nickname?.trim() || c.peerProfile?.username || "User",
-                  sublabel:
-                    c.status === "pending"
-                      ? c.peerProfile?.username
-                        ? `@${c.peerProfile.username} · Pending`
-                        : "Pending request"
-                      : c.peerProfile?.username
-                        ? `@${c.peerProfile.username}`
-                        : undefined,
-                  kind: "dm",
-                  avatarUrl: c.peerProfile?.avatarDataUrl ?? null,
-                  online: c.status === "accepted" && privacyPrefs.shareLastSeen && c.peerOnline,
-                  onSelect: () =>
-                    navigate({ view: "dm", tab: friendsTab, conversationId: c.id }),
-                })
-              ),
-            ...groups.map(
-              (g): QuickSwitchEntry => ({
-                id: g.id,
-                label: g.name,
-                sublabel: `${g.memberUids.length} members`,
-                kind: "group",
-                onSelect: () => navigate({ view: "group", tab: friendsTab, groupId: g.id }),
-              })
-            ),
-          ] as QuickSwitchEntry[])}
+            };
+            const mergedThreads: Array<{ sortAt: number; pinned: boolean; entry: QuickSwitchEntry }> = [
+              ...conversations
+                .filter((c) => !c.hidden && (c.status === "accepted" || c.status === "pending"))
+                .map((c) => ({
+                  sortAt: c.lastMessageAt || 0,
+                  pinned: Boolean(c.pinned),
+                  entry: {
+                    id: c.id,
+                    label: c.nickname?.trim() || c.peerProfile?.username || "User",
+                    sublabel:
+                      c.status === "pending"
+                        ? c.peerProfile?.username
+                          ? `@${c.peerProfile.username} · Pending`
+                          : "Pending request"
+                        : c.peerProfile?.username
+                          ? `@${c.peerProfile.username}`
+                          : undefined,
+                    kind: "dm" as const,
+                    avatarUrl: c.peerProfile?.avatarDataUrl ?? null,
+                    online: c.status === "accepted" && privacyPrefs.shareLastSeen && c.peerOnline,
+                    pinned: Boolean(c.pinned),
+                    onSelect: () =>
+                      navigate({ view: "dm", tab: friendsTab, conversationId: c.id }),
+                  },
+                })),
+              ...groups.map((g) => ({
+                sortAt: g.lastMessageAt || 0,
+                pinned: Boolean(groupPrefsById[g.id]?.pinned),
+                entry: {
+                  id: g.id,
+                  label: g.name,
+                  sublabel: `${g.memberUids.length} members`,
+                  kind: "group" as const,
+                  pinned: Boolean(groupPrefsById[g.id]?.pinned),
+                  onSelect: () => navigate({ view: "group", tab: friendsTab, groupId: g.id }),
+                },
+              })),
+            ];
+            mergedThreads.sort((a, b) => {
+              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+              return b.sortAt - a.sortAt;
+            });
+            return [selfEntry, ...mergedThreads.map((t) => t.entry)];
+          })()}
         />
       )}
 
@@ -3755,6 +4225,43 @@ export function Dashboard({
             }
           }}
         />
+      )}
+
+      {chatMenu && (
+        <div
+          className="nx-dm-menu-backdrop"
+          onClick={() => setChatMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setChatMenu(null);
+          }}
+        >
+          <div
+            className="nx-dm-menu"
+            role="menu"
+            aria-label={`Chat options for ${chatMenu.label}`}
+            style={{ left: chatMenu.x, top: chatMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="nx-dm-menu-title">{chatMenu.label}</div>
+            <button
+              type="button"
+              role="menuitem"
+              className="nx-dm-menu-item"
+              onClick={() =>
+                void handleToggleChatPin(
+                  chatMenu.kind,
+                  chatMenu.id,
+                  chatMenu.label,
+                  !chatMenu.pinned
+                )
+              }
+            >
+              {chatMenu.pinned ? <PinOff size={14} strokeWidth={2} /> : <Pin size={14} strokeWidth={2} />}
+              <span>{chatMenu.pinned ? "Unpin chat" : "Pin chat"}</span>
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

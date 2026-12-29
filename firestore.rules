@@ -13,7 +13,7 @@ service cloud.firestore {
     // Document ID: {uid} (must match authenticated Firebase Auth UID)
     // Fields:
     //   - uid: string (required, immutable on update, must equal {uid} and request.auth.uid)
-    //   - email: string (required, 3..254 chars)
+    //   - email: string (required, 3..254 chars, immutable on client update; matches token email on create when present)
     //   - username: string (required, matches ^[a-zA-Z0-9_]{3,20}$)
     //   - usernameLower: string (required, matches ^[a-z0-9_]{3,20}$ and equals username.lower())
     //   - providers: list<string> (required, 1..5 items, each item 1..64 chars)
@@ -28,7 +28,7 @@ service cloud.firestore {
     //     - kdf: string (required, must equal 'PBKDF2-SHA256', immutable — updates disabled)
     //     - iterations: int (required, 100000..1000000, immutable — updates disabled)
     //     - salt: string (required, 16..64 chars, immutable — updates disabled)
-    //     - checkIv: string (required, 12..32 chars, immutable — updates disabled)
+    //     - checkIv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //     - checkCt: string (required, 16..256 chars, immutable — updates disabled)
     //     - createdAt: timestamp (required, immutable — updates disabled)
     //     - updatedAt: timestamp (required, immutable — updates disabled)
@@ -37,13 +37,13 @@ service cloud.firestore {
     //     - kdf: string (required, must equal 'PBKDF2-SHA256')
     //     - iterations: int (required, 100000..1000000)
     //     - salt: string (required, 16..64 chars)
-    //     - wrappedKeyIv: string (required, 12..32 chars)
+    //     - wrappedKeyIv: string (required, 16 chars [12-byte Base64])
     //     - wrappedKeyCt: string (required, 32..256 chars)
     //     - updatedAt: timestamp (required)
     //   docId == 'recovery' (recovery-key-wrapped master vault key):
     //     - v: int (required, must equal 1)
     //     - kdf: string (required, must equal 'SHA-256')
-    //     - wrappedKeyIv: string (required, 12..32 chars)
+    //     - wrappedKeyIv: string (required, 16 chars [12-byte Base64])
     //     - wrappedKeyCt: string (required, 32..256 chars)
     //     - keyId: string (required, 4..32 chars)
     //     - createdAt: timestamp (required)
@@ -51,7 +51,7 @@ service cloud.firestore {
     //   docId == 'identity' (vault-key-encrypted ECDH P-256 identity keypair):
     //     - v: int (required, must equal 1, immutable — updates disabled)
     //     - alg: string (required, must equal 'AES-GCM-256', immutable — updates disabled)
-    //     - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //     - iv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //     - ct: string (required, 32..8192 chars, immutable — updates disabled)
     //     - publicKey: map { kty: 'EC', crv: 'P-256', x: 32..128, y: 32..128 } (required, immutable)
     //     - createdAt: timestamp (required, immutable — updates disabled)
@@ -65,6 +65,7 @@ service cloud.firestore {
     //   - pinned: bool (required)
     //   - hidden: bool (required)
     //   - nickname: string | null (optional, <= 32 chars when non-null)
+    //   - lastSeenAt: int (optional, >= 0)
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/dm_notes
@@ -72,7 +73,7 @@ service cloud.firestore {
     // Fields:
     //   - v: int (required, must equal 1)
     //   - alg: string (required, must equal 'AES-GCM-256')
-    //   - iv: string (required, 12..32 chars)
+    //   - iv: string (required, 16 chars [12-byte Base64])
     //   - ct: string (required, 16..16384 chars)
     //   - convId: string (required, 3..257 chars)
     //   - msgId: string (required, 1..128 chars)
@@ -86,6 +87,7 @@ service cloud.firestore {
     //   - pinned: bool (required)
     //   - hidden: bool (required)
     //   - nickname: string | null (optional, <= 32 chars when non-null)
+    //   - lastSeenAt: int (optional, >= 0)
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/group_notes
@@ -93,7 +95,7 @@ service cloud.firestore {
     // Fields:
     //   - v: int (required, must equal 1)
     //   - alg: string (required, must equal 'AES-GCM-256')
-    //   - iv: string (required, 12..32 chars)
+    //   - iv: string (required, 16 chars [12-byte Base64])
     //   - ct: string (required, 16..16384 chars)
     //   - convId: string (required, 3..257 chars; stores groupId)
     //   - msgId: string (required, 1..128 chars)
@@ -104,7 +106,7 @@ service cloud.firestore {
     // Fields:
     //   - v: int (required, must equal 1)
     //   - alg: string (required, must equal 'AES-GCM-256')
-    //   - iv: string (required, 12..32 chars)
+    //   - iv: string (required, 16 chars [12-byte Base64])
     //   - ct: string (required, 16..200000 chars)
     //   - clientUpdatedAt: int (required, >= 0)
     //   - createdAt: timestamp (required, immutable on update)
@@ -120,10 +122,10 @@ service cloud.firestore {
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: users/{uid}/self_media/{mediaId}/chunks
-    // Document ID: {chunkId} (matches ^[0-9]{1,2}$)
+    // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
     // Fields:
     //   - index: int (required, 0..24, immutable — updates disabled)
-    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - iv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
     //
@@ -183,7 +185,7 @@ service cloud.firestore {
     // Fields:
     //   - v: int (required, must equal 1, immutable on update)
     //   - alg: string (required, must equal 'AES-GCM-256', immutable on update)
-    //   - iv: string (required, 12..32 chars)
+    //   - iv: string (required, 16 chars [12-byte Base64])
     //   - ct: string (required, 16..200000 chars)
     //   - authorUid: string (required, immutable on update, must equal request.auth.uid on create)
     //   - pinned: bool (required, false on create)
@@ -193,7 +195,7 @@ service cloud.firestore {
     //   - updatedAt: timestamp (required)
     //
     // Subcollection: conversations/{convId}/messages/{msgId}/reactions
-    // Document ID: {reactUid} (must equal request.auth.uid on write)
+    // Document ID: {reactUid} (must equal request.auth.uid on write; author may delete peer reaction when deleting parent message atomically)
     // Fields:
     //   - emojis: list<string> (required, 0..6 items, each item 1..16 chars)
     //   - updatedAt: timestamp (required)
@@ -212,7 +214,7 @@ service cloud.firestore {
     // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
     // Fields:
     //   - index: int (required, 0..24 and < parent chunkCount, immutable — updates disabled)
-    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - iv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
     //
@@ -224,8 +226,9 @@ service cloud.firestore {
     //   - creatorUid: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
     //   - memberUids: list<string> (required, 2..5 unique UIDs 1..128 chars; creator in memberUids on create;
     //       creator may add/remove members while staying in memberUids; non-creator may remove only self)
-    //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly; caller's entry validated
-    //       as { v: 1, alg: 'AES-GCM-256', iv: 12..32, ct: 16..512, fromUid: string 1..128 } when in memberUids)
+    //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly;
+    //       { v: 1, alg: 'AES-GCM-256', iv: 16 chars [12-byte Base64], ct: 16..512, fromUid: string 1..128 };
+    //       on create and for newly added/modified entries on update, fromUid must equal request.auth.uid)
     //   - lastMessageAt: int (required, >= 0)
     //   - lastMessageId: string | null (required, valid msgId when non-null)
     //   - lastMessageSenderUid: string | null (required, in memberUids on create/meta update, 1..128 chars otherwise)
@@ -243,7 +246,7 @@ service cloud.firestore {
     // Fields:
     //   - v: int (required, must equal 1, immutable on update)
     //   - alg: string (required, must equal 'AES-GCM-256', immutable on update)
-    //   - iv: string (required, 12..32 chars)
+    //   - iv: string (required, 16 chars [12-byte Base64])
     //   - ct: string (required, 16..200000 chars)
     //   - authorUid: string (required, immutable on update, must equal request.auth.uid on create)
     //   - pinned: bool (required, false on create)
@@ -272,7 +275,7 @@ service cloud.firestore {
     // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
     // Fields:
     //   - index: int (required, 0..24 and < parent chunkCount, immutable — updates disabled)
-    //   - iv: string (required, 12..32 chars, immutable — updates disabled)
+    //   - iv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
     //
@@ -451,6 +454,15 @@ service cloud.firestore {
              get(groupPath).data.creatorUid == request.auth.uid;
     }
 
+    // Allow DM message author to clean up peer reactions only while deleting the parent message atomically
+    function isDeletingOwnDmMessage(convId, msgId) {
+      let msgPath = /databases/$(database)/documents/conversations/$(convId)/messages/$(msgId);
+      return isValidMsgId(msgId) &&
+             exists(msgPath) &&
+             get(msgPath).data.authorUid == request.auth.uid &&
+             !existsAfter(msgPath);
+    }
+
     // Allow message author to clean up other members' reactions only while deleting the parent message atomically
     function isDeletingOwnGroupMessage(groupId, msgId) {
       let msgPath = /databases/$(database)/documents/groups/$(groupId)/messages/$(msgId);
@@ -558,8 +570,7 @@ service cloud.firestore {
              data.salt.size() >= 16 &&
              data.salt.size() <= 64 &&
              data.checkIv is string &&
-             data.checkIv.size() >= 12 &&
-             data.checkIv.size() <= 32 &&
+             data.checkIv.size() == 16 &&
              data.checkCt is string &&
              data.checkCt.size() >= 16 &&
              data.checkCt.size() <= 256 &&
@@ -590,8 +601,7 @@ service cloud.firestore {
              data.salt.size() >= 16 &&
              data.salt.size() <= 64 &&
              data.wrappedKeyIv is string &&
-             data.wrappedKeyIv.size() >= 12 &&
-             data.wrappedKeyIv.size() <= 32 &&
+             data.wrappedKeyIv.size() == 16 &&
              data.wrappedKeyCt is string &&
              data.wrappedKeyCt.size() >= 32 &&
              data.wrappedKeyCt.size() <= 256 &&
@@ -615,8 +625,7 @@ service cloud.firestore {
              data.kdf is string &&
              data.kdf == 'SHA-256' &&
              data.wrappedKeyIv is string &&
-             data.wrappedKeyIv.size() >= 12 &&
-             data.wrappedKeyIv.size() <= 32 &&
+             data.wrappedKeyIv.size() == 16 &&
              data.wrappedKeyCt is string &&
              data.wrappedKeyCt.size() >= 32 &&
              data.wrappedKeyCt.size() <= 256 &&
@@ -644,8 +653,7 @@ service cloud.firestore {
              data.alg is string &&
              data.alg == 'AES-GCM-256' &&
              data.iv is string &&
-             data.iv.size() >= 12 &&
-             data.iv.size() <= 32 &&
+             data.iv.size() == 16 &&
              data.ct is string &&
              data.ct.size() >= 16 &&
              data.ct.size() <= 200000 &&
@@ -756,8 +764,7 @@ service cloud.firestore {
              data.alg is string &&
              data.alg == 'AES-GCM-256' &&
              data.iv is string &&
-             data.iv.size() >= 12 &&
-             data.iv.size() <= 32 &&
+             data.iv.size() == 16 &&
              data.ct is string &&
              data.ct.size() >= 32 &&
              data.ct.size() <= 8192 &&
@@ -776,15 +783,14 @@ service cloud.firestore {
              env.alg is string &&
              env.alg == 'AES-GCM-256' &&
              env.iv is string &&
-             env.iv.size() >= 12 &&
-             env.iv.size() <= 32 &&
+             env.iv.size() == 16 &&
              env.ct is string &&
              env.ct.size() >= 16 &&
              env.ct.size() <= 2048;
     }
 
     function isValidDmPrefs(data) {
-      let allowedFields = ['muted', 'mutedUntilMs', 'pinned', 'hidden', 'nickname', 'updatedAt'];
+      let allowedFields = ['muted', 'mutedUntilMs', 'pinned', 'hidden', 'nickname', 'lastSeenAt', 'updatedAt'];
       let requiredFields = ['muted', 'pinned', 'hidden', 'updatedAt'];
       return hasOnlyAllowedFields(allowedFields) &&
              hasRequiredFields(requiredFields) &&
@@ -798,6 +804,8 @@ service cloud.firestore {
               data.nickname == null ||
               (data.nickname is string &&
                data.nickname.size() <= 32)) &&
+             (!('lastSeenAt' in data) ||
+              (data.lastSeenAt is int && data.lastSeenAt >= 0)) &&
              data.updatedAt is timestamp;
     }
 
@@ -818,8 +826,7 @@ service cloud.firestore {
              data.alg is string &&
              data.alg == 'AES-GCM-256' &&
              data.iv is string &&
-             data.iv.size() >= 12 &&
-             data.iv.size() <= 32 &&
+             data.iv.size() == 16 &&
              data.ct is string &&
              data.ct.size() >= 16 &&
              data.ct.size() <= 16384 &&
@@ -1127,8 +1134,7 @@ service cloud.firestore {
              data.alg is string &&
              data.alg == 'AES-GCM-256' &&
              data.iv is string &&
-             data.iv.size() >= 12 &&
-             data.iv.size() <= 32 &&
+             data.iv.size() == 16 &&
              data.ct is string &&
              data.ct.size() >= 16 &&
              data.ct.size() <= 200000 &&
@@ -1156,8 +1162,7 @@ service cloud.firestore {
              data.index >= 0 &&
              data.index < 25 &&
              data.iv is string &&
-             data.iv.size() >= 12 &&
-             data.iv.size() <= 32 &&
+             data.iv.size() == 16 &&
              data.ct is string &&
              data.ct.size() >= 1 &&
              data.ct.size() <= 850000 &&
@@ -1272,12 +1277,43 @@ service cloud.firestore {
              env.alg is string &&
              env.alg == 'AES-GCM-256' &&
              env.iv is string &&
-             env.iv.size() >= 12 &&
-             env.iv.size() <= 32 &&
+             env.iv.size() == 16 &&
              env.ct is string &&
              env.ct.size() >= 16 &&
              env.ct.size() <= 512 &&
              isValidUidStr(env.fromUid);
+    }
+
+    function isValidCreatorGroupKeyEnvelope(env, uid) {
+      return isValidGroupKeyEnvelope(env) &&
+             env.fromUid == uid;
+    }
+
+    // On group create, every memberKey entry (2..5 items matching memberUids) must be valid
+    // and attributed to the creating caller (fromUid == uid).
+    function hasValidMemberKeysFromCreator(memberKeys, memberUids, uid) {
+      let n = memberUids.size();
+      return isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[0]], uid) &&
+             isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[1]], uid) &&
+             (n < 3 || isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[2]], uid)) &&
+             (n < 4 || isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[3]], uid)) &&
+             (n < 5 || isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[4]], uid));
+    }
+
+    // On creator membership update, newly added or modified memberKey entries must be valid
+    // with fromUid == uid; unchanged pre-existing entries (including legacy groups) stay valid.
+    function hasValidUpdatedMemberKeys(newKeys, prevKeys, memberUids, uid) {
+      let mkDiff = newKeys.diff(prevKeys);
+      let changedOrAdded = mkDiff.addedKeys().union(mkDiff.changedKeys());
+      let n = memberUids.size();
+      return changedOrAdded.size() == 0 || (
+               n <= 5 &&
+               (!(memberUids[0] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[0]], uid)) &&
+               (!(memberUids[1] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[1]], uid)) &&
+               (n < 3 || !(memberUids[2] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[2]], uid)) &&
+               (n < 4 || !(memberUids[3] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[3]], uid)) &&
+               (n < 5 || !(memberUids[4] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[4]], uid))
+             );
     }
 
     function isValidOptionalGroupStateMap(data, field) {
@@ -1352,8 +1388,7 @@ service cloud.firestore {
              data.memberKeys is map &&
              data.memberKeys.size() == data.memberUids.size() &&
              data.memberKeys.keys().hasAll(data.memberUids) &&
-             (!(request.auth.uid in data.memberUids) ||
-              isValidGroupKeyEnvelope(data.memberKeys[request.auth.uid])) &&
+             hasValidMemberKeysFromCreator(data.memberKeys, data.memberUids, request.auth.uid) &&
              data.lastMessageAt is int &&
              data.lastMessageAt >= 0 &&
              (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
@@ -1492,10 +1527,12 @@ service cloud.firestore {
                     data.memberUids.size() >= 2 &&
                     data.memberUids.toSet().size() == data.memberUids.size()) ||
                    isValidGroupMemberUids(data.memberUids)) &&
+                  prev.memberKeys is map &&
                   data.memberKeys is map &&
                   data.memberKeys.size() == data.memberUids.size() &&
                   data.memberKeys.keys().hasAll(data.memberUids) &&
-                  isValidGroupKeyEnvelope(data.memberKeys[uid]))) &&
+                  isValidGroupKeyEnvelope(data.memberKeys[uid]) &&
+                  hasValidUpdatedMemberKeys(data.memberKeys, prev.memberKeys, data.memberUids, uid))) &&
                 isValidGroupStateMapsPruned(data, prev, affected, false, uid))
              );
     }
@@ -1512,11 +1549,15 @@ service cloud.firestore {
       allow create: if isOwner(uid) &&
                       uidUnchanged() &&
                       isValidUser(request.resource.data, uid) &&
+                      (!('email' in request.auth.token) ||
+                       !(request.auth.token.email is string) ||
+                       request.resource.data.email.lower() == request.auth.token.email.lower()) &&
                       hasUsernameOwnership(request.resource.data.usernameLower);
 
       allow update: if isOwner(uid) &&
                       uidNotModified() &&
-                      areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                      areImmutableFieldsUnchanged(['uid', 'email', 'createdAt']) &&
+                      request.resource.data.email == resource.data.email &&
                       request.resource.data.createdAt == resource.data.createdAt &&
                       isValidUser(request.resource.data, uid) &&
                       hasUsernameOwnership(request.resource.data.usernameLower);
@@ -1635,7 +1676,8 @@ service cloud.firestore {
 
       allow create: if isOwner(uid) &&
                       chunkId.matches('^[0-9]{1,2}$') &&
-                      isValidSelfMediaChunk(request.resource.data);
+                      isValidSelfMediaChunk(request.resource.data) &&
+                      chunkId == string(request.resource.data.index);
 
       allow update: if false;
       allow delete: if isOwner(uid);
@@ -1767,7 +1809,8 @@ service cloud.firestore {
                                   isValidReactionDoc(request.resource.data);
 
           allow delete: if isConvParticipant(convId) &&
-                          reactUid == request.auth.uid;
+                          (reactUid == request.auth.uid ||
+                           isDeletingOwnDmMessage(convId, msgId));
         }
       }
 

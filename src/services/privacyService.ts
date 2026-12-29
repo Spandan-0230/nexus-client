@@ -5,9 +5,126 @@ import { registerLogoutHook } from "./authBridge";
 
 export type ReadReceiptStyle = "ticks" | "dots" | "line";
 
+export type ReceiptSymbol = "tick" | "double-tick" | "dot" | "line";
+export type ReceiptColor = "grey" | "blue" | "white" | "green" | "amber" | "red";
+export type ReceiptStateKey = "sent" | "delivered" | "read";
+
+export interface ReceiptStateConfig {
+  symbol: ReceiptSymbol;
+  color: ReceiptColor;
+}
+
+export type ReceiptCustomConfig = Record<ReceiptStateKey, ReceiptStateConfig>;
+
+export const RECEIPT_SYMBOLS: ReceiptSymbol[] = ["tick", "double-tick", "dot", "line"];
+export const RECEIPT_COLORS: ReceiptColor[] = ["grey", "blue", "white", "green", "amber", "red"];
+
+export const RECEIPT_SYMBOL_LABELS: Record<ReceiptSymbol, string> = {
+  tick: "Tick",
+  "double-tick": "Double tick",
+  dot: "Dot",
+  line: "Line",
+};
+
+export const RECEIPT_COLOR_LABELS: Record<ReceiptColor, string> = {
+  grey: "Grey",
+  blue: "Blue",
+  white: "White",
+  green: "Green",
+  amber: "Amber",
+  red: "Red",
+};
+
+export const RECEIPT_COLOR_HEX: Record<ReceiptColor, string> = {
+  grey: "#8c8c96",
+  blue: "#38bdf8",
+  white: "#f4f4f5",
+  green: "#22c55e",
+  amber: "#f59e0b",
+  red: "#ef4444",
+};
+
+export const RECEIPT_PRESETS: Record<ReadReceiptStyle, ReceiptCustomConfig> = {
+  ticks: {
+    sent: { symbol: "tick", color: "grey" },
+    delivered: { symbol: "double-tick", color: "grey" },
+    read: { symbol: "double-tick", color: "blue" },
+  },
+  dots: {
+    sent: { symbol: "dot", color: "grey" },
+    delivered: { symbol: "dot", color: "grey" },
+    read: { symbol: "dot", color: "blue" },
+  },
+  line: {
+    sent: { symbol: "line", color: "grey" },
+    delivered: { symbol: "line", color: "grey" },
+    read: { symbol: "line", color: "blue" },
+  },
+};
+
+export function cloneReceiptConfig(cfg: ReceiptCustomConfig): ReceiptCustomConfig {
+  return {
+    sent: { symbol: cfg.sent.symbol, color: cfg.sent.color },
+    delivered: { symbol: cfg.delivered.symbol, color: cfg.delivered.color },
+    read: { symbol: cfg.read.symbol, color: cfg.read.color },
+  };
+}
+
+export function isGutterReceiptSymbol(symbol: ReceiptSymbol): boolean {
+  return symbol === "dot" || symbol === "line";
+}
+
+function receiptConfigsEqual(a: ReceiptCustomConfig, b: ReceiptCustomConfig): boolean {
+  return (
+    a.sent.symbol === b.sent.symbol &&
+    a.sent.color === b.sent.color &&
+    a.delivered.symbol === b.delivered.symbol &&
+    a.delivered.color === b.delivered.color &&
+    a.read.symbol === b.read.symbol &&
+    a.read.color === b.read.color
+  );
+}
+
+export function matchReceiptPreset(config: ReceiptCustomConfig): ReadReceiptStyle | "custom" {
+  for (const key of ["ticks", "dots", "line"] as ReadReceiptStyle[]) {
+    if (receiptConfigsEqual(config, RECEIPT_PRESETS[key])) return key;
+  }
+  return "custom";
+}
+
+function normalizeStateConfig(
+  raw: unknown,
+  fallback: ReceiptStateConfig
+): ReceiptStateConfig {
+  if (!raw || typeof raw !== "object") return { ...fallback };
+  const rec = raw as { symbol?: unknown; color?: unknown };
+  const symbol: ReceiptSymbol = RECEIPT_SYMBOLS.includes(rec.symbol as ReceiptSymbol)
+    ? (rec.symbol as ReceiptSymbol)
+    : fallback.symbol;
+  const color: ReceiptColor = RECEIPT_COLORS.includes(rec.color as ReceiptColor)
+    ? (rec.color as ReceiptColor)
+    : fallback.color;
+  return { symbol, color };
+}
+
+export function normalizeReceiptConfig(
+  raw: unknown,
+  fallbackPreset: ReadReceiptStyle = "ticks"
+): ReceiptCustomConfig {
+  const base = RECEIPT_PRESETS[fallbackPreset] ?? RECEIPT_PRESETS.ticks;
+  if (!raw || typeof raw !== "object") return cloneReceiptConfig(base);
+  const rec = raw as Partial<Record<ReceiptStateKey, unknown>>;
+  return {
+    sent: normalizeStateConfig(rec.sent, base.sent),
+    delivered: normalizeStateConfig(rec.delivered, base.delivered),
+    read: normalizeStateConfig(rec.read, base.read),
+  };
+}
+
 export interface PrivacyPrefs {
   readReceiptsEnabled: boolean;
   readReceiptStyle: ReadReceiptStyle;
+  receiptConfig: ReceiptCustomConfig;
   typingIndicatorsEnabled: boolean;
   shareLastSeen: boolean;
   linkPreviewsEnabled: boolean;
@@ -22,6 +139,7 @@ const CACHED_PROFILE_KEY = "nexus_cached_profile_v1";
 const DEFAULT_PREFS: PrivacyPrefs = {
   readReceiptsEnabled: true,
   readReceiptStyle: "ticks",
+  receiptConfig: cloneReceiptConfig(RECEIPT_PRESETS.ticks),
   typingIndicatorsEnabled: true,
   shareLastSeen: true,
   linkPreviewsEnabled: false,
@@ -40,12 +158,16 @@ function parsePrefs(raw: string | null): PrivacyPrefs | null {
   try {
     const parsed = JSON.parse(raw) as Partial<PrivacyPrefs>;
     if (!parsed || typeof parsed !== "object") return null;
+    const style: ReadReceiptStyle =
+      parsed.readReceiptStyle === "dots" || parsed.readReceiptStyle === "line"
+        ? parsed.readReceiptStyle
+        : "ticks";
+    const receiptConfig = normalizeReceiptConfig(parsed.receiptConfig, style);
+    const matched = matchReceiptPreset(receiptConfig);
     return {
       readReceiptsEnabled: parsed.readReceiptsEnabled !== false,
-      readReceiptStyle:
-        parsed.readReceiptStyle === "dots" || parsed.readReceiptStyle === "line"
-          ? parsed.readReceiptStyle
-          : "ticks",
+      readReceiptStyle: matched === "custom" ? style : matched,
+      receiptConfig,
       typingIndicatorsEnabled: parsed.typingIndicatorsEnabled !== false,
       shareLastSeen: parsed.shareLastSeen !== false,
       linkPreviewsEnabled: parsed.linkPreviewsEnabled === true,
@@ -64,6 +186,7 @@ function prefsEqual(a: PrivacyPrefs, b: PrivacyPrefs): boolean {
   return (
     a.readReceiptsEnabled === b.readReceiptsEnabled &&
     a.readReceiptStyle === b.readReceiptStyle &&
+    receiptConfigsEqual(a.receiptConfig, b.receiptConfig) &&
     a.typingIndicatorsEnabled === b.typingIndicatorsEnabled &&
     a.shareLastSeen === b.shareLastSeen &&
     a.linkPreviewsEnabled === b.linkPreviewsEnabled &&
@@ -95,7 +218,12 @@ function resolveInitialUid(): string | null {
 }
 
 function loadPrefsForUid(uid: string | null): PrivacyPrefs {
-  if (!uid) return { ...DEFAULT_PREFS };
+  if (!uid) {
+    return {
+      ...DEFAULT_PREFS,
+      receiptConfig: cloneReceiptConfig(DEFAULT_PREFS.receiptConfig),
+    };
+  }
   try {
     const scoped = parsePrefs(localStorage.getItem(scopedKey(uid)));
     if (scoped) return scoped;
@@ -113,7 +241,10 @@ function loadPrefsForUid(uid: string | null): PrivacyPrefs {
   } catch {
     // ignore storage errors
   }
-  return { ...DEFAULT_PREFS };
+  return {
+    ...DEFAULT_PREFS,
+    receiptConfig: cloneReceiptConfig(DEFAULT_PREFS.receiptConfig),
+  };
 }
 
 let activeUid: string | null = resolveInitialUid();
@@ -167,7 +298,23 @@ export function getPrivacyPrefs(): PrivacyPrefs {
 
 export function updatePrivacyPrefs(patch: Partial<PrivacyPrefs>): PrivacyPrefs {
   const base = getPrivacyPrefs();
-  const next = { ...base, ...patch };
+  let nextStyle = patch.readReceiptStyle ?? base.readReceiptStyle;
+  let nextConfig = base.receiptConfig;
+  if (patch.receiptConfig) {
+    nextConfig = normalizeReceiptConfig(patch.receiptConfig, nextStyle);
+    const matched = matchReceiptPreset(nextConfig);
+    if (matched !== "custom") nextStyle = matched;
+  } else if (patch.readReceiptStyle) {
+    nextConfig = cloneReceiptConfig(RECEIPT_PRESETS[patch.readReceiptStyle]);
+  } else {
+    nextConfig = cloneReceiptConfig(base.receiptConfig);
+  }
+  const next: PrivacyPrefs = {
+    ...base,
+    ...patch,
+    readReceiptStyle: nextStyle,
+    receiptConfig: nextConfig,
+  };
   savePrefs(next);
   return next;
 }
@@ -202,6 +349,9 @@ registerLogoutHook(() => {
     // ignore storage errors
   }
   activeUid = null;
-  currentPrefs = { ...DEFAULT_PREFS };
+  currentPrefs = {
+    ...DEFAULT_PREFS,
+    receiptConfig: cloneReceiptConfig(DEFAULT_PREFS.receiptConfig),
+  };
   notifyListeners();
 });

@@ -14,21 +14,20 @@ export const firebaseConfig = {
 export const firebaseApp = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(firebaseApp);
 
-// Android WebView processes frozen/resumed by OEM background freezers (e.g. moto_freezer)
-// can trigger @firebase/firestore@4.20.0 PersistentWriteStream.onFirst assertion 0xda08
-// over WebChannel streaming. Force HTTP long-polling with a 20s timeout on Android WebView
-// (cannot be combined with experimentalAutoDetectLongPolling).
+// Android WebView processes frozen/resumed by OEM background freezers can trigger
+// Firestore WebChannel watch-stream internal assertions (`ca9`, `b815`, `0xda08`).
+// Narrow to actual Android WebView shells (or the NexusAndroidAuth bridge) and force
+// HTTP long-polling with a 20s timeout; leave normal mobile Chrome on WebChannel.
 const isAndroidWebView =
   typeof window !== "undefined" &&
-  ("NexusAndroidAuth" in window || /Android/i.test(navigator.userAgent || ""));
+  ("NexusAndroidAuth" in window ||
+    (/Android/i.test(navigator.userAgent || "") &&
+      /\bwv\b|Version\/[\d.]+/i.test(navigator.userAgent || "")));
 
 function createFirestore(): Firestore {
-  // Default in-memory Firestore cache avoids @firebase/firestore persistentLocalCache
-  // `fromDbTimestamp` crashes ("reading 'seconds'") on WebView2/Android while keeping instant
-  // frame-1 boot via `nexus_cached_profile_v1` and our own E2EE IndexedDB keystore.
-  // Android WebView OEM background freezers (e.g. moto_freezer) can trigger watch-stream
-  // internal assertions (`ca9` -> cascading `b815`) over WebChannel streaming, so force
-  // HTTP long-polling on Android WebView for rock-solid sync stability.
+  // Default in-memory Firestore cache avoids WebView2/Android persistentLocalCache
+  // timestamp crashes while keeping instant frame-1 boot via the cached profile
+  // and our own E2EE IndexedDB keystore.
   if (isAndroidWebView) {
     try {
       return initializeFirestore(firebaseApp, {

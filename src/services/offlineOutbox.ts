@@ -14,6 +14,8 @@ export interface OutboxMessage {
   createdAtMs: number;
   timestamp: string;
   queuedForAccept?: boolean;
+  retryCount?: number;
+  nextRetryAtMs?: number;
 }
 
 interface StoredOutboxRow {
@@ -30,10 +32,12 @@ const DB_NAME = "nexus_offline_outbox_v1";
 const STORE_NAME = "items";
 const DB_VERSION = 1;
 const MAX_ITEMS_PER_USER = 100;
+const MAX_RETRY_ATTEMPTS = 8;
 const IDB_TIMEOUT_MS = 4000;
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryFallback = new Map<string, StoredOutboxRow>();
+let outboxEpoch = 0;
 
 function openOutboxDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -116,7 +120,9 @@ export async function enqueueOutboxMessage(
   item: OutboxMessage
 ): Promise<void> {
   if (!uid || !item.id || !item.text.trim()) return;
+  const epochAtStart = outboxEpoch;
   const env = await encryptJsonPayload(vaultKey, item);
+  if (epochAtStart !== outboxEpoch) return;
   const row: StoredOutboxRow = {
     id: `${uid}:${item.id}`,
     uid,
@@ -226,6 +232,7 @@ export async function listOutboxMessages(
   }
 
   const out: OutboxMessage[] = [];
+  const corruptKeys: string[] = [];
   for (const r of rows) {
     try {
       const item = await decryptJsonPayload<OutboxMessage>(vaultKey, {
@@ -234,14 +241,67 @@ export async function listOutboxMessages(
         iv: r.iv,
         ct: r.ct,
       });
+      if ((item.retryCount ?? 0) >= MAX_RETRY_ATTEMPTS) {
+        corruptKeys.push(r.id);
+        continue;
+      }
       if (filter?.kind && item.kind !== filter.kind) continue;
       if (filter?.threadId && item.threadId !== filter.threadId) continue;
       out.push(item);
     } catch {
-      // Skip undecryptable stale row
+      // Prune undecryptable stale row instead of leaving dead entries forever.
+      corruptKeys.push(r.id);
+    }
+  }
+  if (corruptKeys.length > 0) {
+    for (const k of corruptKeys) memoryFallback.delete(k);
+    if (db) {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        for (const k of corruptKeys) store.delete(k);
+      } catch {
+        // Non-fatal prune
+      }
     }
   }
   return out;
+}
+
+export async function clearOutboxThread(
+  uid: string,
+  vaultKey: CryptoKey,
+  kind: OutboxTargetKind,
+  threadId: string
+): Promise<string[]> {
+  if (!uid || !threadId) return [];
+  const items = await listOutboxMessages(uid, vaultKey, { kind, threadId });
+  if (items.length === 0) return [];
+  const removedIds: string[] = [];
+  for (const item of items) {
+    removedIds.push(item.id);
+    await removeOutboxMessage(uid, item.id);
+  }
+  return removedIds;
+}
+
+export async function bumpOutboxRetry(
+  uid: string,
+  vaultKey: CryptoKey,
+  item: OutboxMessage
+): Promise<boolean> {
+  const nextCount = (item.retryCount ?? 0) + 1;
+  if (nextCount >= MAX_RETRY_ATTEMPTS) {
+    await removeOutboxMessage(uid, item.id);
+    return false;
+  }
+  const backoffMs = Math.min(5 * 60_000, 1_500 * Math.pow(2, nextCount - 1));
+  await enqueueOutboxMessage(uid, vaultKey, {
+    ...item,
+    retryCount: nextCount,
+    nextRetryAtMs: Date.now() + backoffMs,
+  });
+  return true;
 }
 
 export async function removeOutboxMessage(uid: string, clientMessageId: string): Promise<void> {
@@ -309,4 +369,7 @@ export async function clearOutboxForUser(uid: string): Promise<void> {
 }
 
 // Clear decrypted/encrypted offline queue cleanly on logout so shared devices stay isolated.
-registerLogoutHook((uid) => clearOutboxForUser(uid || ""));
+registerLogoutHook((uid) => {
+  outboxEpoch += 1;
+  return clearOutboxForUser(uid || "");
+});

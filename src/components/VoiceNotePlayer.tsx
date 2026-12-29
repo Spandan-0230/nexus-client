@@ -80,7 +80,12 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
         setCurrentTime(0);
         return;
       }
-      if (!draggingRef.current) setCurrentTime(audio.currentTime || 0);
+      if (!draggingRef.current) {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          setDuration(audio.duration);
+        }
+        setCurrentTime(audio.currentTime || 0);
+      }
     };
     const onMeta = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
@@ -95,6 +100,9 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
         }
       }
     };
+    if (audio.readyState >= 1) {
+      onMeta();
+    }
     const onEnd = () => {
       if (probingInfinity) return;
       setPlaying(false);
@@ -234,6 +242,14 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
       audio.currentTime = Math.max(0, audio.currentTime - 3);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      audio.currentTime = 0;
+      setCurrentTime(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      audio.currentTime = duration;
+      setCurrentTime(duration);
     }
   };
 
@@ -317,11 +333,12 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
           aria-valuemin={0}
           aria-valuemax={Math.round(duration)}
           aria-valuenow={Math.round(currentTime)}
-          tabIndex={0}
+          tabIndex={loadError ? -1 : 0}
           onPointerDown={loadError ? undefined : handleWavePointerDown}
           onPointerMove={loadError ? undefined : handleWavePointerMove}
           onPointerUp={loadError ? undefined : handleWavePointerUp}
           onPointerCancel={handleWavePointerCancel}
+          onLostPointerCapture={handleWavePointerCancel}
           onKeyDown={loadError ? undefined : handleKeyDown}
         >
           {bars.map((height, i) => {

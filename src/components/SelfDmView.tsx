@@ -465,20 +465,23 @@ export function SelfDmView({
   useEffect(() => {
     if (!menuState) return;
     const close = () => setMenuState(null);
-    const handleDown = (e: globalThis.MouseEvent) => {
+    const handleDown = (e: PointerEvent) => {
       if (!menuState.asSheet && contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
         setMenuState(null);
       }
     };
     const handleEsc = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setMenuState(null);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMenuState(null);
+      }
     };
-    window.addEventListener("mousedown", handleDown);
-    window.addEventListener("keydown", handleEsc);
+    window.addEventListener("pointerdown", handleDown);
+    window.addEventListener("keydown", handleEsc, true);
     window.addEventListener("resize", close);
     return () => {
-      window.removeEventListener("mousedown", handleDown);
-      window.removeEventListener("keydown", handleEsc);
+      window.removeEventListener("pointerdown", handleDown);
+      window.removeEventListener("keydown", handleEsc, true);
       window.removeEventListener("resize", close);
     };
   }, [menuState]);
@@ -755,6 +758,7 @@ export function SelfDmView({
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void submitDraft();
@@ -803,6 +807,10 @@ export function SelfDmView({
   };
 
   const startNoteEditing = (msg: SelfMessage) => {
+    if (msg.deliveryStatus === "sending") {
+      emitUiHint("Syncing", "Wait for this message to finish sending before adding a note.", "warning");
+      return;
+    }
     setNoteEditingId(msg.id);
     setNoteDraft(msg.note || "");
   };
@@ -819,6 +827,10 @@ export function SelfDmView({
   };
 
   const startEditing = (msg: SelfMessage) => {
+    if (msg.deliveryStatus === "sending") {
+      emitUiHint("Syncing", "Wait for this message to finish sending before editing.", "warning");
+      return;
+    }
     if (!canEditMessage(msg, Date.now())) {
       emitUiHint("Edit unavailable", "Messages can only be edited within 15 minutes of sending.", "warning");
       return;
@@ -852,6 +864,10 @@ export function SelfDmView({
   };
 
   const handleRequestDelete = (msg: SelfMessage) => {
+    if (msg.deliveryStatus === "sending") {
+      emitUiHint("Syncing", "Wait for this message to finish sending before deleting.", "warning");
+      return;
+    }
     if (skipDeleteConfirm) {
       void onDeleteMessage(msg).catch((err) => {
         emitUiHint("Delete failed", toUserErrorMessage(err, "Could not delete message."), "warning");
@@ -1044,6 +1060,11 @@ export function SelfDmView({
           role="menuitem"
           className={itemCls}
           onClick={() => {
+            if (msg.deliveryStatus === "sending") {
+              emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+              setMenuState(null);
+              return;
+            }
             void onTogglePin(msg.id).catch((err) => {
               emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
             });
@@ -1714,12 +1735,14 @@ export function SelfDmView({
                                   className="dash-dm-edit-input"
                                   rows={3}
                                   autoFocus
+                                  maxLength={MAX_SELF_TEXT_LENGTH}
                                   value={editDraft}
                                   onChange={(e) => {
                                     setEditDraft(e.target.value);
                                     if (editError) setEditError(null);
                                   }}
                                   onKeyDown={(e) => {
+                                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                     if (e.key === "Enter" && !e.shiftKey) {
                                       e.preventDefault();
                                       void saveEdit(msg);
@@ -1827,10 +1850,12 @@ export function SelfDmView({
                                   className="dash-dm-edit-input"
                                   rows={2}
                                   autoFocus
+                                  maxLength={1000}
                                   placeholder="Write a personal note for this message..."
                                   value={noteDraft}
                                   onChange={(e) => setNoteDraft(e.target.value)}
                                   onKeyDown={(e) => {
+                                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                     if (e.key === "Enter" && !e.shiftKey) {
                                       e.preventDefault();
                                       void saveNoteEdit(msg.id);
@@ -1955,11 +1980,15 @@ export function SelfDmView({
                                 className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
                                 title={msg.pinned ? "Unpin" : "Pin"}
                                 aria-label={msg.pinned ? "Unpin message" : "Pin message"}
-                                onClick={() =>
+                                onClick={() => {
+                                  if (msg.deliveryStatus === "sending") {
+                                    emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+                                    return;
+                                  }
                                   void onTogglePin(msg.id).catch((err) => {
                                     emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
-                                  })
-                                }
+                                  });
+                                }}
                               >
                                 {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
                               </button>
@@ -2220,6 +2249,7 @@ export function SelfDmView({
                       aria-label="Insert emoji"
                       aria-expanded={emojiOpen}
                       title="Emoji"
+                      onMouseDown={(e) => e.stopPropagation()}
                       onClick={() => setEmojiOpen((prev) => !prev)}
                     >
                       <Smile size={16.5} strokeWidth={1.85} />
@@ -2388,6 +2418,8 @@ export function SelfDmInfoPanel({
       const cleaned = nickDraft.trim();
       await onSaveNickname(cleaned && cleaned !== username ? cleaned : null);
       setEditingNick(false);
+    } catch (err) {
+      emitUiHint("Nickname failed", toUserErrorMessage(err, "Could not save nickname."), "warning");
     } finally {
       setNickBusy(false);
     }

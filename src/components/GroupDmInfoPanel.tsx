@@ -101,10 +101,14 @@ export function GroupDmInfoPanel({
   const [memberBusy, setMemberBusy] = useState<string | null>(null);
   const [pendingRemoveUid, setPendingRemoveUid] = useState<string | null>(null);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [confirmLeaveGroup, setConfirmLeaveGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
   const [leavingGroup, setLeavingGroup] = useState(false);
+  const activeGroupIdRef = useRef(group.id);
+  activeGroupIdRef.current = group.id;
 
   const isCreator = group.creatorUid === myUid;
+  const cannotLeaveLastTwo = group.memberUids.length <= 2;
   const atMemberCap = group.memberUids.length >= MAX_GROUP_MEMBERS;
   const isMutedNow =
     prefs.muted && (prefs.mutedUntilMs === null || nowMs < prefs.mutedUntilMs);
@@ -121,9 +125,13 @@ export function GroupDmInfoPanel({
   useEffect(() => {
     setPendingRemoveUid(null);
     setConfirmDeleteGroup(false);
+    setConfirmLeaveGroup(false);
     setAddingMember(false);
     setMuteMenuOpen(false);
     setEditingName(false);
+    setMemberBusy(null);
+    setDeletingGroup(false);
+    setLeavingGroup(false);
   }, [group.id]);
 
   useEffect(() => {
@@ -131,9 +139,13 @@ export function GroupDmInfoPanel({
   }, [myUid, group.id]);
 
   useEffect(() => {
+    if (!privacyPrefs.shareLastSeen) {
+      setPresenceByUid({});
+      return;
+    }
     const uids = memberKey ? memberKey.split("|") : [];
     return subscribeUsersPresence(uids, setPresenceByUid);
-  }, [memberKey]);
+  }, [memberKey, privacyPrefs.shareLastSeen]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -142,12 +154,22 @@ export function GroupDmInfoPanel({
 
   useEffect(() => {
     if (!muteMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (muteWrapRef.current && muteWrapRef.current.contains(e.target as Node)) return;
       setMuteMenuOpen(false);
     };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMuteMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onEsc, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onEsc, true);
+    };
   }, [muteMenuOpen]);
 
   const memberIdentity = (uid: string): { label: string; handle: string; avatar: string | null } => {
@@ -176,11 +198,11 @@ export function GroupDmInfoPanel({
   };
 
   const pinnedMessages = useMemo(
-    () => messages.filter((m) => Boolean(m.pinned)),
+    () => messages.filter((m) => Boolean(m.pinned)).slice().reverse(),
     [messages]
   );
   const notedMessages = useMemo(
-    () => messages.filter((m) => Boolean(m.note)),
+    () => messages.filter((m) => Boolean(m.note)).slice().reverse(),
     [messages]
   );
 
@@ -315,7 +337,8 @@ export function GroupDmInfoPanel({
                       value={nameDraft}
                       onChange={(e) => setNameDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void handleSaveName();
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && !nameBusy) void handleSaveName();
                         else if (e.key === "Escape") {
                           setEditingName(false);
                           setNameDraft(group.name);
@@ -421,18 +444,15 @@ export function GroupDmInfoPanel({
                 <button
                   type="button"
                   className="dash-ci-kb-btn dash-ci-kb-btn--danger"
-                  disabled={leavingGroup}
+                  disabled={leavingGroup || cannotLeaveLastTwo}
+                  title={
+                    cannotLeaveLastTwo
+                      ? "A group must keep at least 2 members"
+                      : `Leave ${group.name}`
+                  }
                   onClick={() => {
-                    setLeavingGroup(true);
-                    void leaveGroup(myUid, group)
-                      .then(() => {
-                        emitUiHint("Left group", group.name);
-                        onGroupRemoved();
-                      })
-                      .catch((err) =>
-                        emitUiHint("Cannot leave", toUserErrorMessage(err, "Could not leave group."), "warning")
-                      )
-                      .finally(() => setLeavingGroup(false));
+                    setPendingRemoveUid(null);
+                    setConfirmLeaveGroup((v) => !v);
                   }}
                 >
                   <span className="dash-ci-notch dash-ci-notch--danger" aria-hidden="true" />
@@ -479,6 +499,57 @@ export function GroupDmInfoPanel({
             )}
           </div>
 
+          {confirmLeaveGroup && (
+            <div className="nx-grp-side-confirm" role="alertdialog" aria-label="Confirm leave group">
+              <p>
+                Leave <strong>{group.name}</strong>? You&apos;ll need to be re-invited to rejoin.
+              </p>
+              <div className="nx-grp-side-confirm-btns">
+                <button
+                  type="button"
+                  className="dash-inline-delete-keep"
+                  disabled={leavingGroup}
+                  onClick={() => setConfirmLeaveGroup(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="dash-inline-delete-btn"
+                  disabled={leavingGroup || cannotLeaveLastTwo}
+                  onClick={() => {
+                    const targetGroupId = group.id;
+                    const targetGroupName = group.name;
+                    setLeavingGroup(true);
+                    void leaveGroup(myUid, group)
+                      .then(() => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
+                        setConfirmLeaveGroup(false);
+                        emitUiHint("Left group", targetGroupName);
+                        onGroupRemoved();
+                      })
+                      .catch((err) => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
+                        setConfirmLeaveGroup(false);
+                        emitUiHint("Cannot leave", toUserErrorMessage(err, "Could not leave group."), "warning");
+                      })
+                      .finally(() => {
+                        if (activeGroupIdRef.current === targetGroupId) setLeavingGroup(false);
+                      });
+                  }}
+                >
+                  {leavingGroup ? (
+                    <>
+                      <Loader2 size={12} className="is-spinning" /> Leaving...
+                    </>
+                  ) : (
+                    "Leave group"
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
           {confirmDeleteGroup && (
             <div className="nx-grp-side-confirm" role="alertdialog" aria-label="Confirm delete group">
               <p>
@@ -498,18 +569,24 @@ export function GroupDmInfoPanel({
                   className="dash-inline-delete-btn"
                   disabled={deletingGroup}
                   onClick={() => {
+                    const targetGroupId = group.id;
+                    const targetGroupName = group.name;
                     setDeletingGroup(true);
-                    void deleteGroup(myUid, group.id)
+                    void deleteGroup(myUid, targetGroupId)
                       .then(() => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
                         setConfirmDeleteGroup(false);
-                        emitUiHint("Group deleted", group.name);
+                        emitUiHint("Group deleted", targetGroupName);
                         onGroupRemoved();
                       })
                       .catch((err) => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
                         setConfirmDeleteGroup(false);
                         emitUiHint("Delete failed", toUserErrorMessage(err, "Could not delete group."), "warning");
                       })
-                      .finally(() => setDeletingGroup(false));
+                      .finally(() => {
+                        if (activeGroupIdRef.current === targetGroupId) setDeletingGroup(false);
+                      });
                   }}
                 >
                   {deletingGroup ? (
@@ -543,18 +620,24 @@ export function GroupDmInfoPanel({
                   className="dash-inline-delete-btn"
                   disabled={memberBusy === pendingRemoveUid}
                   onClick={() => {
+                    const targetGroupId = group.id;
                     const targetUid = pendingRemoveUid;
+                    const targetLabel = memberIdentity(targetUid).label;
                     setMemberBusy(targetUid);
-                    void removeGroupMember(myUid, group, targetUid)
+                    void removeGroupMember(myUid, group, targetUid, vaultKey)
                       .then(() => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
                         setPendingRemoveUid(null);
-                        emitUiHint("Removed", `${memberIdentity(targetUid).label} removed from group.`);
+                        emitUiHint("Removed", `${targetLabel} removed from group.`);
                       })
                       .catch((err) => {
+                        if (activeGroupIdRef.current !== targetGroupId) return;
                         setPendingRemoveUid(null);
                         emitUiHint("Remove failed", toUserErrorMessage(err, "Could not remove member."), "warning");
                       })
-                      .finally(() => setMemberBusy(null));
+                      .finally(() => {
+                        if (activeGroupIdRef.current === targetGroupId) setMemberBusy(null);
+                      });
                   }}
                 >
                   Remove
@@ -573,8 +656,10 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "members" ? "is-active" : ""}`}
               onClick={() => setTab("members")}
             >
-              Members {group.memberUids.length}
+              <span>Members</span>
+              <span className="dash-ci-tab-count">{group.memberUids.length}</span>
             </button>
+            <span className="dash-ci-tab-divider" aria-hidden="true" />
             <button
               type="button"
               role="tab"
@@ -582,8 +667,10 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "pinned" ? "is-active" : ""}`}
               onClick={() => setTab("pinned")}
             >
-              Pinned {pinnedMessages.length}
+              <span>Pinned</span>
+              <span className="dash-ci-tab-count">{pinnedMessages.length}</span>
             </button>
+            <span className="dash-ci-tab-divider" aria-hidden="true" />
             <button
               type="button"
               role="tab"
@@ -591,7 +678,8 @@ export function GroupDmInfoPanel({
               className={`dash-ci-tab ${tab === "notes" ? "is-active" : ""}`}
               onClick={() => setTab("notes")}
             >
-              Notes {notedMessages.length}
+              <span>Notes</span>
+              <span className="dash-ci-tab-count">{notedMessages.length}</span>
             </button>
           </div>
 
@@ -619,6 +707,8 @@ export function GroupDmInfoPanel({
                         className="nx-grp-add-item"
                         disabled={memberBusy === f.peerUid}
                         onClick={() => {
+                          const targetGroupId = group.id;
+                          const targetGroupName = group.name;
                           setMemberBusy(f.peerUid);
                           void addGroupMember(
                             myUid,
@@ -627,11 +717,17 @@ export function GroupDmInfoPanel({
                             f.peerUid,
                             f.peerProfile ?? undefined
                           )
-                            .then(() => emitUiHint("Added", `${label} added to ${group.name}.`))
-                            .catch((err) =>
-                              emitUiHint("Add failed", toUserErrorMessage(err, "Could not add member."), "warning")
-                            )
-                            .finally(() => setMemberBusy(null));
+                            .then(() => {
+                              if (activeGroupIdRef.current !== targetGroupId) return;
+                              emitUiHint("Added", `${label} added to ${targetGroupName}.`);
+                            })
+                            .catch((err) => {
+                              if (activeGroupIdRef.current !== targetGroupId) return;
+                              emitUiHint("Add failed", toUserErrorMessage(err, "Could not add member."), "warning");
+                            })
+                            .finally(() => {
+                              if (activeGroupIdRef.current === targetGroupId) setMemberBusy(null);
+                            });
                         }}
                       >
                         <Avatar

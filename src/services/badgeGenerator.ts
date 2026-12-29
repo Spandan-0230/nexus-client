@@ -12,6 +12,7 @@
  */
 
 import type { NotificationCategory } from "./notificationService";
+import { registerLogoutHook } from "./authBridge";
 
 export interface GeneratedBadge {
   key: string;
@@ -21,6 +22,10 @@ export interface GeneratedBadge {
 const BADGE_SIZE = 128;
 const badgeCache = new Map<string, string>();
 const MAX_CACHE_ENTRIES = 120;
+
+registerLogoutHook(() => {
+  badgeCache.clear();
+});
 
 // Subtle dark monochrome/slate tints so different senders are distinguishable at a glance
 const AVATAR_PALETTES: Array<[string, string, string]> = [
@@ -222,6 +227,9 @@ export async function generateNotificationBadgeWithAvatar(opts: {
     ctx.beginPath();
     ctx.arc(half, half, r, 0, Math.PI * 2);
     ctx.clip();
+    if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      return generateNotificationBadge(opts);
+    }
     const scale = Math.max((r * 2) / img.naturalWidth, (r * 2) / img.naturalHeight);
     const dw = img.naturalWidth * scale;
     const dh = img.naturalHeight * scale;

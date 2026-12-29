@@ -77,7 +77,7 @@ mod startup_reg {
         let Ok(current_exe) = std::env::current_exe() else {
             return false;
         };
-        let expected_raw = current_exe.to_string_lossy().to_ascii_lowercase();
+        let expected_raw = current_exe.to_string_lossy().to_lowercase();
         let expected_quoted = format!("\"{expected_raw}\"");
 
         let mut hkey = HKEY::default();
@@ -122,7 +122,7 @@ mod startup_reg {
             let stored = String::from_utf16_lossy(&wide)
                 .trim_end_matches('\0')
                 .trim()
-                .to_ascii_lowercase();
+                .to_lowercase();
             stored == expected_quoted || stored == expected_raw
         }
     }
@@ -624,10 +624,10 @@ async fn start_oauth_browser_auth(
 
         let encoded_auth_domain = percent_encode(&clean_auth_domain);
         let encoded_provider = percent_encode(&provider_name);
-        let encoded_api_key = percent_encode(&api_key);
         let encoded_state = percent_encode(&expected_state);
+        let _ = &api_key;
         let live_url = format!(
-            "https://{encoded_auth_domain}/google-auth.html?provider={encoded_provider}&port={port}&apiKey={encoded_api_key}&state={encoded_state}"
+            "https://{encoded_auth_domain}/google-auth.html?provider={encoded_provider}&port={port}&state={encoded_state}"
         );
         open_system_browser(&app_handle, &live_url, prefer_custom_tab)?;
 
@@ -692,7 +692,7 @@ async fn start_oauth_browser_auth(
 /// original send timestamp, and click-to-open conversation routing.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn send_desktop_notification(
+async fn send_desktop_notification(
     #[allow(unused_variables)] app: AppHandle,
     #[allow(unused_variables)] title: String,
     #[allow(unused_variables)] body: String,
@@ -708,22 +708,24 @@ fn send_desktop_notification(
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        win_notifications::show_windows_toast(
-            &app,
-            win_notifications::DesktopNotificationPayload {
-                title,
-                body,
-                category,
-                group_name,
-                sender_name,
-                target,
-                sent_at_ms,
-                tag,
-                badge_key,
-                badge_png_base64,
-                silent,
-            },
-        )?;
+        let payload = win_notifications::DesktopNotificationPayload {
+            title,
+            body,
+            category,
+            group_name,
+            sender_name,
+            target,
+            sent_at_ms,
+            tag,
+            badge_key,
+            badge_png_base64,
+            silent,
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            win_notifications::show_windows_toast(&app, payload)
+        })
+        .await
+        .map_err(|_| "Could not display desktop notification.".to_string())??;
     }
     Ok(())
 }
@@ -756,7 +758,14 @@ fn setup_desktop_tray(app: &tauri::App) {
                 }
             }
             "quit" => {
-                app.exit(0);
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.emit("nexus-app-closing", ());
+                }
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(350));
+                    app_handle.exit(0);
+                });
             }
             _ => {}
         })
@@ -811,9 +820,14 @@ fn configure_desktop_webview(app: &tauri::App) {
         COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
         COREWEBVIEW2_PERMISSION_STATE_ALLOW,
     };
-    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use webview2_com::{
+        take_pwstr, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+        PermissionRequestedEventHandler,
+    };
 
     if let Some(window) = app.get_webview_window("main") {
+        let app_for_nav = app.handle().clone();
+        let app_for_win = app.handle().clone();
         let _ = window.with_webview(|webview| unsafe {
             if let Ok(core) = webview.controller().CoreWebView2() {
                 if let Ok(settings) = core.Settings() {
@@ -821,6 +835,49 @@ fn configure_desktop_webview(app: &tauri::App) {
                     let _ = settings.SetIsStatusBarEnabled(false);
                     let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
                 }
+                // Block top-level navigation to external origins so remote JS never enters app context.
+                let mut nav_token = 0i64;
+                let nav_handler = NavigationStartingEventHandler::create(Box::new(
+                    move |_sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut uri_ptr = windows::core::PWSTR::null();
+                        if args.Uri(&mut uri_ptr).is_ok() {
+                            let uri = take_pwstr(uri_ptr);
+                            if !is_allowed_webview_origin(&uri)
+                                && !uri.starts_with("about:blank")
+                            {
+                                let _ = args.SetCancel(true);
+                                if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://") {
+                                    let _ = open_system_browser(&app_for_nav, &uri, false);
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = core.add_NavigationStarting(&nav_handler, &mut nav_token);
+
+                let mut win_token = 0i64;
+                let win_handler = NewWindowRequestedEventHandler::create(Box::new(
+                    move |_sender, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let _ = args.SetHandled(true);
+                        let mut uri_ptr = windows::core::PWSTR::null();
+                        if args.Uri(&mut uri_ptr).is_ok() {
+                            let uri = take_pwstr(uri_ptr);
+                            if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://") {
+                                let _ = open_system_browser(&app_for_win, &uri, false);
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = core.add_NewWindowRequested(&win_handler, &mut win_token);
+
                 // Let Windows OS Privacy settings govern mic/camera instead of Edge's browser prompt.
                 let mut token = 0i64;
                 let handler = PermissionRequestedEventHandler::create(Box::new(
@@ -977,10 +1034,12 @@ async fn save_bytes_in_folder(
 }
 
 #[tauri::command]
-fn open_downloaded_file(#[allow(unused_variables)] path: String) -> Result<(), String> {
+async fn open_downloaded_file(#[allow(unused_variables)] path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        return downloads::open_downloaded_file(&path);
+        return tauri::async_runtime::spawn_blocking(move || downloads::open_downloaded_file(&path))
+            .await
+            .map_err(|_| "Could not open file. Please try again.".to_string())?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -989,10 +1048,12 @@ fn open_downloaded_file(#[allow(unused_variables)] path: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn reveal_in_folder(#[allow(unused_variables)] path: String) -> Result<(), String> {
+async fn reveal_in_folder(#[allow(unused_variables)] path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        return downloads::reveal_in_folder(&path);
+        return tauri::async_runtime::spawn_blocking(move || downloads::reveal_in_folder(&path))
+            .await
+            .map_err(|_| "Could not open folder. Please try again.".to_string())?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1038,6 +1099,7 @@ pub fn run() {
         }
     }));
 
+    #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_opener::init());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1054,8 +1116,13 @@ pub fn run() {
                     let _ = window.hide();
                     api.prevent_close();
                 } else {
+                    api.prevent_close();
                     let _ = window.emit("nexus-app-closing", ());
-                    window.app_handle().exit(0);
+                    let app_handle = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(350));
+                        app_handle.exit(0);
+                    });
                 }
             }
         }
@@ -1079,6 +1146,24 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 configure_desktop_webview(_app);
+                if updater::take_last_update_failure() {
+                    let _ = win_notifications::show_windows_toast(
+                        _app.handle(),
+                        win_notifications::DesktopNotificationPayload {
+                            title: "Update could not be applied".to_string(),
+                            body: "Close Nexus and try updating again, or download the latest release manually.".to_string(),
+                            category: Some("system".to_string()),
+                            group_name: None,
+                            sender_name: None,
+                            target: Some("app:update".to_string()),
+                            sent_at_ms: None,
+                            tag: Some("update-failed".to_string()),
+                            badge_key: None,
+                            badge_png_base64: None,
+                            silent: Some(false),
+                        },
+                    );
+                }
                 if let Err(err) = win_notifications::ensure_identity() {
                     eprintln!("[Nexus] Windows notification identity setup warning: {err}");
                 }

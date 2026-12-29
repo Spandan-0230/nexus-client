@@ -277,7 +277,10 @@ describe("Server push, purge, device revoke & TTL hardening", () => {
     assert.ok(grpStart !== -1 && grpEnd > grpStart, "Missing /api/push/notify-group route");
     const grpSlice = idx.slice(grpStart, grpEnd);
     assert.ok(grpSlice.includes("verifyBearerIdToken(req, true)"), "notify-group must checkRevoked=true");
-    assert.ok(grpSlice.includes("nowMs + 5 * 60_000"), "notify-group must bound future sentAtMs");
+    assert.ok(
+      grpSlice.includes("Math.min(Math.floor(rawSentAtMs), nowMs)"),
+      "notify-group must clamp future sentAtMs to nowMs"
+    );
     assert.match(grpSlice, /\.collection\("messages"\)\s*\.doc\(messageId\)/, "notify-group must verify message doc");
     assert.ok(grpSlice.includes("authorUid !== decoded.uid"), "notify-group must verify message author");
     assert.ok(grpSlice.includes("PENDING_DELETIONS_COLLECTION"), "notify-group must skip pending_deletions");
@@ -289,7 +292,10 @@ describe("Server push, purge, device revoke & TTL hardening", () => {
     const dmEnd = idx.indexOf('app.post("/api/push/notify-group"', dmStart);
     assert.ok(dmStart !== -1 && dmEnd > dmStart, "Missing /api/push/notify route");
     const dmSlice = idx.slice(dmStart, dmEnd);
-    assert.ok(dmSlice.includes("nowMs + 5 * 60_000"), "notify must bound future sentAtMs");
+    assert.ok(
+      dmSlice.includes("Math.min(Math.floor(rawSentAtMs), nowMs)"),
+      "notify must clamp future sentAtMs to nowMs"
+    );
     assert.match(dmSlice, /\.collection\("messages"\)\s*\.doc\(messageId\)/, "notify must verify message doc");
     assert.ok(dmSlice.includes("allowNonFriendMessages !== true"), "notify must enforce allowNonFriendMessages on pending DMs");
     assert.ok(dmSlice.includes("PENDING_DELETIONS_COLLECTION"), "notify must skip pending_deletions");
@@ -461,7 +467,7 @@ describe("Client notification dedupe & outbox ID guards", () => {
     const qrPanel = fs.readFileSync(path.join(root, "src/components/QrLoginPanel.tsx"), "utf8");
     const callIdx = qrPanel.indexOf("await completeQrSignIn(");
     assert.ok(callIdx !== -1, "Missing completeQrSignIn call in QrLoginPanel.tsx");
-    const around = qrPanel.slice(Math.max(0, callIdx - 120), callIdx + 420);
+    const around = qrPanel.slice(Math.max(0, callIdx - 120), callIdx + 1000);
     assert.ok(
       around.includes("try {") && around.includes("} catch"),
       "completeQrSignIn must be wrapped in try/catch in QrLoginPanel.tsx"
@@ -493,7 +499,7 @@ describe("Client notification dedupe & outbox ID guards", () => {
     assert.ok(dm.includes("nexus-window-hidden"), "Desktop tray hide must flip presence offline immediately");
     assert.ok(priv.includes('type ReadReceiptStyle = "ticks" | "dots" | "line"'), "Missing ReadReceiptStyle union");
     assert.ok(fdv.includes("dash-kb-toolbar ${reactPopId === msg.id ? \"is-react-open\" : \"\"}"), "FriendDmView must lock hover toolbar open while reaction popover is open");
-    assert.ok(gdv.includes("m.authorUid === myUid || (isCreator && isSyncedMsg(m))"), "GroupDmView multi-select must allow creator delete");
+    assert.ok(gdv.includes("(m.authorUid === myUid || isCreator) && isSyncedMsg(m)"), "GroupDmView multi-select must allow creator delete on synced messages only");
     assert.ok(gdv.includes("onLatestMessageSyncRef.current?.("), "GroupDmView must report live latest message to heal stale sidebar preview");
     assert.ok(lp.includes("tryFetchYoutubeOembed"), "linkPreview must support YouTube oEmbed fast-path");
     assert.ok(lp.includes("MAX_BODY_BYTES = 512 * 1024"), "linkPreview HTML cap must allow >= 512 KB for modern heads");
@@ -518,5 +524,94 @@ describe("Client notification dedupe & outbox ID guards", () => {
     assert.ok(gip.includes("MAX_GROUP_MEMBERS = 5"), "GroupDmInfoPanel must cap groups at 5");
     assert.ok(gs.includes("uniqueMembers.length > 5") && gs.includes("group.memberUids.length >= 5"), "groupService must cap groups at 5");
     assert.ok(rules.includes("n <= 5 &&"), "firestore.rules must cap group memberUids at 5");
+  });
+});
+
+describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
+  it("hardens Rust downloads, updater, notifications, and WebView2 navigation", () => {
+    const dl = fs.readFileSync(path.join(root, "src-tauri/src/downloads.rs"), "utf8");
+    const up = fs.readFileSync(path.join(root, "src-tauri/src/updater.rs"), "utf8");
+    const lib = fs.readFileSync(path.join(root, "src-tauri/src/lib.rs"), "utf8");
+    assert.ok(dl.includes("allowed_download_folders.txt"), "downloads must persist allowed folders");
+    assert.ok(dl.includes(":Zone.Identifier"), "downloads must mark saved files with MotW");
+    assert.ok(up.includes("UPDATE_IN_PROGRESS"), "updater must prevent concurrent updates");
+    assert.ok(up.includes("take_last_update_failure"), "updater must persist failure flags");
+    assert.ok(lib.includes("add_NavigationStarting"), "lib.rs must guard WebView2 navigation origin");
+    assert.ok(lib.includes("add_NewWindowRequested"), "lib.rs must guard WebView2 new-window requests");
+  });
+
+  it("hardens E2EE key validation, DM TOFU pinning, and Group key rotation", () => {
+    const e2ee = fs.readFileSync(path.join(root, "src/services/e2ee.ts"), "utf8");
+    const dm = fs.readFileSync(path.join(root, "src/services/dmService.ts"), "utf8");
+    const gs = fs.readFileSync(path.join(root, "src/services/groupService.ts"), "utf8");
+    const rules = fs.readFileSync(path.join(root, "firestore.rules"), "utf8");
+    assert.ok(e2ee.includes("assertSafePbkdf2Iterations"), "e2ee must enforce safe PBKDF2 iterations");
+    assert.ok(dm.includes("peerKeyChanged") && dm.includes("trustPeerNewKey"), "dmService must implement TOFU key pinning");
+    assert.ok(gs.includes("encodeGroupKeyEnvelope") && gs.includes("prev"), "groupService must rotate group keys while preserving prior epochs");
+    assert.ok(rules.includes("isValidCreatorGroupKeyEnvelope"), "firestore.rules must validate creator group key envelopes");
+    assert.ok(rules.includes("isDeletingOwnDmMessage"), "firestore.rules must allow reaction cleanup on DM delete");
+    assert.ok(rules.includes("size() == 16"), "firestore.rules must enforce 16-char Base64 IVs");
+  });
+
+  it("hardens UI controls, CSS styling, and Android security bridges", () => {
+    const toast = fs.readFileSync(path.join(root, "src/components/NotificationToast.tsx"), "utf8");
+    const theme = fs.readFileSync(path.join(root, "src/styles/theme.css"), "utf8");
+    const kt = fs.readFileSync(path.join(root, "android/config/MainActivity.kt"), "utf8");
+    const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+    assert.ok(toast.includes("!e.ctrlKey && !e.metaKey && !e.altKey"), "Shift+Esc must ignore extra modifiers");
+    assert.ok(html.includes('name="referrer" content="no-referrer"'), "index.html must disable referrer leakage");
+    assert.ok(theme.includes(".dash-fdm-banner--warn"), "theme.css must style TOFU warning banner");
+    assert.ok(theme.includes(".dash-kb-react-chip"), "theme.css must style unified reaction chip");
+    assert.ok(!theme.includes(".dash-kb-react-solo"), "theme.css must not keep diverged solo reaction button");
+    assert.ok(theme.includes("top: calc(100% + 6px);"), "toolbar quick-react popover must open downward to avoid top clipping");
+    assert.ok(theme.includes(".dash-dm-sidebar-receipt"), "theme.css must style sidebar receipt mark");
+    assert.ok(kt.includes("UPDATE_MANIFEST_URL"), "MainActivity updater must pin native manifest URL");
+    assert.ok(kt.includes("ACTION_OPEN_CONVERSATION"), "MainActivity must gate conversation deep links by action");
+
+    const fdv = fs.readFileSync(path.join(root, "src/components/FriendDmView.tsx"), "utf8");
+    const gdv = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    const gs = fs.readFileSync(path.join(root, "src/services/groupService.ts"), "utf8");
+    assert.ok(fdv.includes("dash-kb-react-chip") && gdv.includes("dash-kb-react-chip"), "Friend DM and Group DM must share dash-kb-react-chip reaction button");
+    assert.ok(fdv.includes("readReceiptsEnabledRef") && gdv.includes("readReceiptsEnabledRef"), "Friend DM and Group DM must guard live read-receipt toggles with refs");
+    assert.ok(gs.includes("lastGroupReadAtSent") && gs.includes("lastGroupPrivateSeenSent"), "groupService must deduplicate read and private lastSeen writes");
+    assert.ok(!theme.includes(".nx-receipt-inline-mark"), "theme.css must remove stale .nx-receipt-inline-mark classes");
+
+    const srv = fs.readFileSync(path.join(root, "server/src/index.ts"), "utf8");
+    const lp = fs.readFileSync(path.join(root, "server/src/linkPreview.ts"), "utf8");
+    const ds = fs.readFileSync(path.join(root, "src/services/deviceSessionService.ts"), "utf8");
+    const ab = fs.readFileSync(path.join(root, "src/services/authBridge.ts"), "utf8");
+    assert.ok(srv.includes("getActivePendingDeletion(targetUid, false)"), "users/lookup must not trigger synchronous purge on GET");
+    assert.ok((srv.match(/const seenTokens = new Set<string>\(\);/g) || []).length >= 2, "notify and notify-group must deduplicate FCM tokens");
+    assert.ok(srv.includes("senderPendingSnap.exists"), "push endpoints must reject soft-deleted senders");
+    assert.ok(lp.includes("HTTPS redirect downgrade blocked."), "linkPreview must block HTTPS->HTTP downgrade redirects");
+    assert.ok(ds.includes("localStorage.removeItem(DEVICE_ID_KEY)"), "deviceSessionService must clear revoked deviceId to prevent login loops");
+    assert.ok((ab.match(/fetchQrWithTimeout\(/g) || []).length >= 4, "QR auth fetches must use portable AbortController timeout helper");
+
+    const mobileCss = fs.readFileSync(path.join(root, "android/styles/mobile.css"), "utf8");
+    for (const sel of [
+      ".dash-fdm-banner--warn",
+      ".dash-kb-toolbar",
+      ".dash-dm-sidebar-receipt",
+      ".nx-toast-main",
+      ".att-lightbox-btn",
+      ".nx-quick-react-pop",
+    ]) {
+      assert.ok(mobileCss.includes(sel), `android/styles/mobile.css must include ${sel}`);
+    }
+    const bridgeGuardCount = (kt.match(/if \(!isAllowedBridgeOrigin\(\)\) return/g) || []).length;
+    assert.ok(bridgeGuardCount >= 18, `MainActivity.kt must guard sensitive bridge methods with isAllowedBridgeOrigin() (found ${bridgeGuardCount})`);
+    assert.ok(
+      fdv.includes("isAndroidClient()") && !fdv.includes("function isAndroidNative"),
+      "FriendDmView must reuse isAndroidClient()"
+    );
+    assert.ok(
+      gdv.includes("isAndroidClient()") && !gdv.includes("NexusAndroidAuth"),
+      "GroupDmView must reuse isAndroidClient()"
+    );
+    const ep = fs.readFileSync(path.join(root, "src/components/EmojiPicker.tsx"), "utf8");
+    assert.ok(
+      ep.includes("isAndroidClient()") && !ep.includes("NexusAndroidAuth"),
+      "EmojiPicker must reuse isAndroidClient()"
+    );
   });
 });

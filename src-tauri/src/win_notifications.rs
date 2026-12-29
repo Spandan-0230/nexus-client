@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -20,9 +20,13 @@ use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 pub const APP_ID: &str = "com.spandan.nexus";
 const APP_NAME: &str = "Nexus";
 const MAX_BADGE_BYTES: usize = 64 * 1024;
+const MAX_BADGE_FILES: usize = 150;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-static IDENTITY_INIT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+fn identity_cache() -> &'static Mutex<Option<PathBuf>> {
+    static CACHE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Debug, Clone)]
 pub struct DesktopNotificationPayload {
@@ -42,7 +46,7 @@ pub struct DesktopNotificationPayload {
 fn notif_root_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .ok_or_else(|| "Could not locate local app data folder.".to_string())?;
     let dir = base.join("Nexus").join("notifications");
     fs::create_dir_all(dir.join("badges")).map_err(|e| {
         eprintln!("[NexusNotifications] Failed to create notification cache dir: {e}");
@@ -216,37 +220,115 @@ fn write_hkcu_aumid(app_icon_path: &Path) -> Result<(), String> {
 /// Ensures the Nexus AUMID is set on the current process and registered under HKCU
 /// (zero admin privileges, zero PowerShell). Returns the cached 256×256 app icon path.
 pub fn ensure_identity() -> Result<PathBuf, String> {
-    IDENTITY_INIT
-        .get_or_init(|| {
-            let root = notif_root_dir()?;
-            let icon_path = root.join("nexus-app-icon.png");
-            if !icon_path.exists()
-                || fs::metadata(&icon_path)
-                    .map(|m| m.len() < 1024)
-                    .unwrap_or(true)
-            {
-                let png_bytes = render_nexus_icon_png(256)?;
-                fs::write(&icon_path, png_bytes).map_err(|e| {
-                    eprintln!("[NexusNotifications] Failed to write app icon PNG: {e}");
-                    "Could not prepare notification icon.".to_string()
-                })?;
+    if let Ok(guard) = identity_cache().lock() {
+        if let Some(ref cached) = *guard {
+            if cached.exists() {
+                return Ok(cached.clone());
             }
+        }
+    }
+    let root = notif_root_dir()?;
+    let icon_path = root.join("nexus-app-icon.png");
+    if !icon_path.exists()
+        || fs::metadata(&icon_path)
+            .map(|m| m.len() < 1024)
+            .unwrap_or(true)
+    {
+        let png_bytes = render_nexus_icon_png(256)?;
+        fs::write(&icon_path, png_bytes).map_err(|e| {
+            eprintln!("[NexusNotifications] Failed to write app icon PNG: {e}");
+            "Could not prepare notification icon.".to_string()
+        })?;
+    }
 
-            unsafe {
-                let _ = SetCurrentProcessExplicitAppUserModelID(w!("com.spandan.nexus"));
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("com.spandan.nexus"));
+    }
+
+    write_hkcu_aumid(&icon_path)?;
+    if let Ok(mut guard) = identity_cache().lock() {
+        *guard = Some(icon_path.clone());
+    }
+    Ok(icon_path)
+}
+
+fn is_valid_launch_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 128
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
+}
+
+fn is_reserved_stem(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn prune_badge_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("png") {
+                return None;
             }
-
-            write_hkcu_aumid(&icon_path)?;
-            Ok(icon_path)
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, p))
         })
-        .clone()
+        .collect();
+    if files.len() <= MAX_BADGE_FILES {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let drop_count = files.len() - MAX_BADGE_FILES;
+    for (_, p) in files.into_iter().take(drop_count) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 fn sanitize_key(raw: &str, max_len: usize) -> String {
-    raw.chars()
+    let clean: String = raw
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(max_len)
-        .collect()
+        .collect();
+    if is_reserved_stem(&clean) {
+        format!("b_{clean}")
+    } else {
+        clean
+    }
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -305,13 +387,14 @@ fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
     }
 
     let root = notif_root_dir().ok()?;
-    let path = root.join("badges").join(format!("{safe_key}.png"));
-    if let Ok(existing) = fs::read(&path) {
-        if existing == bytes {
-            return Some(path);
-        }
+    let badges_dir = root.join("badges");
+    let content_tag = fnv1a_short_hex(&String::from_utf8_lossy(&bytes));
+    let path = badges_dir.join(format!("{safe_key}_{content_tag}.png"));
+    if path.exists() {
+        return Some(path);
     }
     fs::write(&path, &bytes).ok()?;
+    prune_badge_dir(&badges_dir);
     Some(path)
 }
 
@@ -585,7 +668,7 @@ pub fn show_windows_toast(
             let _ = window.unminimize();
             let _ = window.set_focus();
         }
-        if !launch_target.is_empty() {
+        if is_valid_launch_target(&launch_target) {
             let _ = app_handle.emit("nexus-open-conversation-native", launch_target);
         }
         Ok(())

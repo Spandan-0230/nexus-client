@@ -41,6 +41,7 @@ export interface NotificationPreferences {
   showPreview: boolean;
   soundEnabled: boolean;
   mutedConversationIds: string[];
+  mutedUntilByConv?: Record<string, number | null>;
 }
 
 export interface ToastNotification {
@@ -157,6 +158,7 @@ const DEFAULT_PREFS: NotificationPreferences = {
   showPreview: true,
   soundEnabled: true,
   mutedConversationIds: [],
+  mutedUntilByConv: {},
 };
 
 type ToastListener = (toasts: ToastNotification[]) => void;
@@ -202,12 +204,33 @@ function getAndroidBridge(): AndroidNotificationBridge | null {
 }
 
 function sanitizePrefs(raw: unknown): NotificationPreferences {
-  if (!raw || typeof raw !== "object") return { ...DEFAULT_PREFS, mutedConversationIds: [] };
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_PREFS, mutedConversationIds: [], mutedUntilByConv: {} };
+  }
   const obj = raw as Record<string, unknown>;
+  const now = Date.now();
+  const mutedUntilByConv: Record<string, number | null> = {};
+  if (obj.mutedUntilByConv && typeof obj.mutedUntilByConv === "object") {
+    for (const [k, v] of Object.entries(obj.mutedUntilByConv as Record<string, unknown>)) {
+      if (!k || k.length > 128) continue;
+      if (v === null) {
+        mutedUntilByConv[k] = null;
+      } else if (typeof v === "number" && Number.isFinite(v) && v > now) {
+        mutedUntilByConv[k] = Math.floor(v);
+      }
+    }
+  }
   const mutedRaw = Array.isArray(obj.mutedConversationIds) ? obj.mutedConversationIds : [];
-  const mutedConversationIds = Array.from(
-    new Set(mutedRaw.filter((id): id is string => typeof id === "string" && id.length > 0))
-  ).slice(0, 500);
+  const mutedSet = new Set<string>(Object.keys(mutedUntilByConv));
+  for (const id of mutedRaw) {
+    if (typeof id !== "string" || !id.length) continue;
+    if (obj.mutedUntilByConv && typeof obj.mutedUntilByConv === "object" && id in (obj.mutedUntilByConv as Record<string, unknown>) && !(id in mutedUntilByConv)) {
+      continue; // Explicitly expired
+    }
+    mutedSet.add(id);
+    if (!(id in mutedUntilByConv)) mutedUntilByConv[id] = null;
+  }
+  const mutedConversationIds = Array.from(mutedSet).slice(0, 500);
 
   return {
     enabled: typeof obj.enabled === "boolean" ? obj.enabled : DEFAULT_PREFS.enabled,
@@ -224,13 +247,26 @@ function sanitizePrefs(raw: unknown): NotificationPreferences {
     showPreview: typeof obj.showPreview === "boolean" ? obj.showPreview : DEFAULT_PREFS.showPreview,
     soundEnabled: typeof obj.soundEnabled === "boolean" ? obj.soundEnabled : DEFAULT_PREFS.soundEnabled,
     mutedConversationIds,
+    mutedUntilByConv,
   };
+}
+
+function isMutedInPrefs(prefs: NotificationPreferences, convId: string): boolean {
+  if (!convId) return false;
+  const map = prefs.mutedUntilByConv;
+  if (map && convId in map) {
+    const until = map[convId];
+    if (until === null || until <= 0) return true;
+    return Date.now() < until;
+  }
+  return prefs.mutedConversationIds.includes(convId);
 }
 
 function notifyPrefsListeners(next: NotificationPreferences): void {
   const snapshot: NotificationPreferences = {
     ...next,
     mutedConversationIds: [...next.mutedConversationIds],
+    mutedUntilByConv: { ...(next.mutedUntilByConv ?? {}) },
   };
   for (const listener of prefsListeners) {
     try {
@@ -349,6 +385,11 @@ registerLogoutHook(() => {
   cachedPrefs = null;
   notifiedIdsQueue.length = 0;
   notifiedIdSet.clear();
+  if (audioCtx) {
+    const ctxToClose = audioCtx;
+    audioCtx = null;
+    void ctxToClose.close().catch(() => undefined);
+  }
   try {
     getAndroidBridge()?.setActiveConversation?.("");
   } catch {
@@ -358,7 +399,11 @@ registerLogoutHook(() => {
     toasts = [];
     emitToasts();
   }
-  const defaults: NotificationPreferences = { ...DEFAULT_PREFS, mutedConversationIds: [] };
+  const defaults: NotificationPreferences = {
+    ...DEFAULT_PREFS,
+    mutedConversationIds: [],
+    mutedUntilByConv: {},
+  };
   try {
     getAndroidBridge()?.syncNotificationPrefs?.(JSON.stringify(defaults));
   } catch {
@@ -471,18 +516,44 @@ export function subscribeNotificationPreferences(cb: PrefsListener): () => void 
 }
 
 export function isConversationMuted(conversationId: string): boolean {
-  return loadPrefsFromStorage().mutedConversationIds.includes(conversationId);
+  return isMutedInPrefs(loadPrefsFromStorage(), conversationId);
 }
 
-export function setConversationMutedLocal(conversationId: string, muted: boolean): void {
+export function setConversationMutedLocal(
+  conversationId: string,
+  muted: boolean,
+  mutedUntilMs?: number | null
+): void {
   if (!conversationId) return;
   const current = loadPrefsFromStorage();
-  const exists = current.mutedConversationIds.includes(conversationId);
-  if (muted === exists) return;
-  const mutedConversationIds = muted
-    ? [...current.mutedConversationIds, conversationId]
-    : current.mutedConversationIds.filter((id) => id !== conversationId);
-  persistPrefs({ ...current, mutedConversationIds });
+  const nextMap: Record<string, number | null> = { ...(current.mutedUntilByConv ?? {}) };
+  const normalizedUntil =
+    muted && typeof mutedUntilMs === "number" && Number.isFinite(mutedUntilMs) && mutedUntilMs > Date.now()
+      ? Math.floor(mutedUntilMs)
+      : null;
+
+  if (muted) {
+    if (conversationId in nextMap && nextMap[conversationId] === normalizedUntil) return;
+    nextMap[conversationId] = normalizedUntil;
+  } else {
+    if (!(conversationId in nextMap) && !current.mutedConversationIds.includes(conversationId)) return;
+    delete nextMap[conversationId];
+  }
+
+  const now = Date.now();
+  const activeIds: string[] = [];
+  for (const [id, until] of Object.entries(nextMap)) {
+    if (until !== null && until > 0 && now >= until) {
+      delete nextMap[id];
+    } else {
+      activeIds.push(id);
+    }
+  }
+  persistPrefs({
+    ...current,
+    mutedConversationIds: activeIds,
+    mutedUntilByConv: nextMap,
+  });
 }
 
 export function toggleMuteConversation(conversationId: string): boolean {
@@ -917,7 +988,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
   if (
     (input.category === "message" || input.category === "group_message") &&
     convId &&
-    (input.isConversationMutedRemote || prefs.mutedConversationIds.includes(convId))
+    (input.isConversationMutedRemote || isMutedInPrefs(prefs, convId))
   ) {
     return null;
   }
@@ -954,7 +1025,7 @@ export function notifyEvent(input: NotificationEventInput): ToastNotification | 
         ? "friends:pending"
         : convId || "friends:all");
 
-  if (prefs.soundEnabled) {
+  if (prefs.soundEnabled && !(hidden && getAndroidBridge()?.isAvailable?.())) {
     playNotificationChime(input.category);
   }
 
@@ -1019,7 +1090,7 @@ export function notifyIncomingMessage(
     conversationId: input.conversationId,
     actionTarget: input.conversationId,
     senderUid: input.senderUid,
-    senderUsername: displayTitle,
+    senderUsername: cleanUsername,
     senderAvatarUrl: input.senderAvatarUrl,
     sentAtMs: input.sentAtMs,
     isInitialSnapshot: input.isInitialSnapshot,
@@ -1047,6 +1118,7 @@ export function notifyIncomingGroupMessage(
     actionTarget: input.groupId,
     senderUid: input.senderUid,
     senderUsername: cleanUsername,
+    senderAvatarUrl: input.senderAvatarUrl,
     groupName: cleanGroup,
     sentAtMs: input.sentAtMs,
     isInitialSnapshot: input.isInitialSnapshot,

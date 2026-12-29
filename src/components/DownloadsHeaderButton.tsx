@@ -1,14 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertCircle, Check, Download, FolderOpen, Trash2, X } from "lucide-react";
+import { AlertCircle, Check, Download, FolderOpen, RotateCcw, Trash2, X } from "lucide-react";
 import { formatFileSize } from "../services/chatSync";
 import { isAndroidClient } from "../services/deviceSessionService";
 import {
   cancelDownloadItem,
+  canRetryDownloadItem,
   clearFinishedDownloads,
   formatEta,
   formatSpeed,
   openDownloadItem,
+  retryDownloadItem,
   revealDownloadItem,
   useDownloads,
 } from "../services/downloadManager";
@@ -71,18 +73,21 @@ export function DownloadsHeaderButton() {
       setOpen(false);
     };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     window.addEventListener("pointerdown", onOutside);
-    window.addEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onEsc, true);
     return () => {
       window.removeEventListener("pointerdown", onOutside);
-      window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("keydown", onEsc, true);
     };
   }, [open]);
 
-  const showRing = stats.activeCount > 0 && stats.failedCount === 0;
-  const isErrorOnly = stats.failedCount > 0;
+  const showRing = stats.activeCount > 0;
+  const isErrorOnly = stats.failedCount > 0 && stats.activeCount === 0;
   const dashOffset = RING_C * (1 - stats.overallPct / 100);
 
   return (
@@ -187,7 +192,7 @@ export function DownloadsHeaderButton() {
                       className={`nx-dl-row ${isDone ? "is-clickable" : ""} ${isFail ? "is-failed" : ""}`}
                       role={isDone ? "button" : undefined}
                       tabIndex={isDone ? 0 : undefined}
-                      title={item.path || item.error || item.name}
+                      title={isFail ? (item.error || "Download failed") : (item.path || item.error || item.name)}
                       onClick={() => {
                         if (isDone) void openDownloadItem(item);
                       }}
@@ -250,6 +255,21 @@ export function DownloadsHeaderButton() {
                           }}
                         >
                           <X size={13.5} strokeWidth={2} />
+                        </button>
+                      )}
+
+                      {isFail && canRetryDownloadItem(item.id) && (
+                        <button
+                          type="button"
+                          className="nx-dl-folder-btn"
+                          title="Retry download"
+                          aria-label={`Retry ${item.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void retryDownloadItem(item.id);
+                          }}
+                        >
+                          <RotateCcw size={13} strokeWidth={2} />
                         </button>
                       )}
 

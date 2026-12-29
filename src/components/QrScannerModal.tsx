@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { createPortal } from "react-dom";
 import jsQR from "jsqr";
 import { Check, Image as ImageIcon, Keyboard, Loader2, RefreshCw, X, Zap, ZapOff } from "lucide-react";
 import { approveQrSession, toUserErrorMessage } from "../services/authBridge";
@@ -13,6 +14,9 @@ function parseQrPayload(raw: string): { sessionId: string; secret: string } | nu
   if (!trimmed) return null;
   try {
     const url = new URL(trimmed);
+    if (url.protocol !== "nexus:" || (url.hostname !== "qr" && url.pathname !== "//qr" && url.pathname !== "/qr")) {
+      return null;
+    }
     const s = url.searchParams.get("s") || "";
     const k = url.searchParams.get("k") || "";
     if (/^[a-f0-9]{32}$/.test(s) && k.length >= 32 && k.length <= 128) {
@@ -66,6 +70,28 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
   const streamRef = useRef<MediaStream | null>(null);
   const handlingRef = useRef(false);
   const closedRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  const onApprovedRef = useRef(onApproved);
+  onApprovedRef.current = onApproved;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      if (!closedRef.current) fn();
+    }, ms);
+    timersRef.current.push(id);
+  }, []);
+
+  useEffect(() => {
+    closedRef.current = false;
+    return () => {
+      closedRef.current = true;
+      for (const id of timersRef.current) window.clearTimeout(id);
+      timersRef.current = [];
+    };
+  }, []);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -81,11 +107,9 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
       if (!parsed) {
         setStatus("error");
         setStatusText("Not a valid Nexus QR code");
-        window.setTimeout(() => {
-          if (!closedRef.current) {
-            setStatus("scanning");
-            setStatusText("Scan QR code");
-          }
+        scheduleTimeout(() => {
+          setStatus("scanning");
+          setStatusText("Scan QR code");
         }, 1600);
         return;
       }
@@ -100,38 +124,35 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         stopStream();
         setStatus("approved");
         setStatusText(`Logged in ${res.deviceLabel}`);
-        window.setTimeout(() => {
-          if (!closedRef.current) onApproved(res.deviceLabel);
+        scheduleTimeout(() => {
+          onApprovedRef.current(res.deviceLabel);
         }, 650);
       } catch (err) {
         if (closedRef.current) return;
         setStatus("error");
         setStatusText(toUserErrorMessage(err, "Could not verify QR code"));
-        window.setTimeout(() => {
-          if (!closedRef.current) {
-            handlingRef.current = false;
-            setStatus("scanning");
-            setStatusText("Scan QR code");
-          }
+        scheduleTimeout(() => {
+          handlingRef.current = false;
+          setStatus("scanning");
+          setStatusText("Scan QR code");
         }, 2200);
       }
     },
-    [onApproved, stopStream]
+    [scheduleTimeout, stopStream]
   );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        if (!handlingRef.current) onCloseRef.current();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   useEffect(() => {
-    closedRef.current = false;
     let scanTimer: number | null = null;
     let cancelled = false;
     let nativeBroken = false;
@@ -250,7 +271,6 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
 
     return () => {
       cancelled = true;
-      closedRef.current = true;
       if (scanTimer !== null) window.clearInterval(scanTimer);
       stopStream();
     };
@@ -318,7 +338,9 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
     img.src = url;
   };
 
-  return (
+  const busy = status === "approving" || status === "approved";
+
+  return createPortal(
     <div className="qrscan-overlay" role="dialog" aria-modal="true" aria-label="Scan QR code">
       <video ref={videoRef} playsInline muted className="qrscan-video" />
       <canvas ref={canvasRef} hidden />
@@ -326,7 +348,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
       <div className="qrscan-backdrop" aria-hidden="true" />
 
       <div className="qrscan-topbar">
-        <button type="button" className="qrscan-icon-btn" aria-label="Close scanner" onClick={onClose}>
+        <button type="button" className="qrscan-icon-btn" aria-label="Close scanner" disabled={busy} onClick={onClose}>
           <X size={22} strokeWidth={2} />
         </button>
         <div className="qrscan-top-right">
@@ -334,7 +356,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
             type="button"
             className={`qrscan-icon-btn ${torchOn ? "is-active" : ""}`}
             aria-label={torchOn ? "Turn off flash" : "Turn on flash"}
-            disabled={!torchSupported}
+            disabled={!torchSupported || busy}
             onClick={() => void toggleTorch()}
           >
             {torchOn ? <Zap size={20} strokeWidth={2} /> : <ZapOff size={20} strokeWidth={2} />}
@@ -344,6 +366,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
             className="qrscan-icon-btn"
             aria-label={camUnavailable ? "Toggle manual code entry" : "Switch camera"}
             title={camUnavailable ? "Enter code manually" : "Switch camera"}
+            disabled={busy}
             onClick={() => {
               if (camUnavailable) setManualInputOpen((p) => !p);
               else setFacingMode((m) => (m === "environment" ? "user" : "environment"));
@@ -388,10 +411,11 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
             <input
               type="text"
               placeholder="Paste nexus://qr?... code"
+              disabled={busy}
               value={manualPayload}
               onChange={(e) => setManualPayload(e.target.value)}
             />
-            <button type="submit" className="dash-primary-pill dash-primary-pill--sm">
+            <button type="submit" className="dash-primary-pill dash-primary-pill--sm" disabled={busy}>
               Approve
             </button>
           </form>
@@ -409,6 +433,7 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         <button
           type="button"
           className="qrscan-photo-pill"
+          disabled={busy}
           onClick={() => fileRef.current?.click()}
         >
           <ImageIcon size={17} strokeWidth={2} />
@@ -417,12 +442,14 @@ export function QrScannerModal({ onClose, onApproved }: QrScannerModalProps) {
         <button
           type="button"
           className="qrscan-photo-pill"
+          disabled={busy}
           onClick={() => setManualInputOpen((p) => !p)}
         >
           <Keyboard size={17} strokeWidth={2} />
           <span>{manualInputOpen ? "Hide manual input" : "Enter code manually"}</span>
         </button>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

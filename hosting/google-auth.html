@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
   <title>Nexus — Sign In</title>
   <style>
     * { box-sizing: border-box; }
@@ -104,11 +105,13 @@
     const rawCallbackPort = (params.get("port") || "").trim();
     const parsedPort = /^\d+$/.test(rawCallbackPort) ? Number(rawCallbackPort) : NaN;
     const callbackPort =
-      Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+      Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
         ? String(parsedPort)
         : null;
-    const oauthState = (params.get("state") || "").trim();
-    const providerKey = (params.get("provider") || "google").toLowerCase();
+    const rawState = (params.get("state") || "").trim();
+    const oauthState = /^[a-f0-9]{64}$/.test(rawState) ? rawState : null;
+    const rawProvider = (params.get("provider") || "google").trim().toLowerCase();
+    const providerKey = rawProvider === "google" || rawProvider === "github" ? rawProvider : null;
     const providerLabel = providerKey === "github" ? "GitHub" : "Google";
 
     const DEFAULT_FIREBASE_CONFIG = {
@@ -126,9 +129,22 @@
     const continueLabel = document.getElementById("continueLabel");
     const cancelBtn = document.getElementById("cancelBtn");
 
-    titleEl.textContent = `Nexus ${providerLabel} Sign-In`;
-    descEl.textContent = `Sign in with your ${providerLabel} account in the browser to return securely to Nexus.`;
-    continueLabel.textContent = `Continue with ${providerLabel}`;
+    titleEl.textContent = providerKey ? `Nexus ${providerLabel} Sign-In` : "Nexus Sign-In";
+    descEl.textContent = providerKey
+      ? `Sign in with your ${providerLabel} account in the browser to return securely to Nexus.`
+      : "Reopen sign-in from Nexus to continue.";
+    continueLabel.textContent = providerKey ? `Continue with ${providerLabel}` : "Continue";
+
+    const isLaunchValid = Boolean(callbackPort && oauthState && providerKey);
+    if (!isLaunchValid) {
+      continueBtn.disabled = true;
+      statusEl.className = "status err";
+      statusEl.textContent = !providerKey
+        ? "Unsupported sign-in provider. Reopen sign-in from Nexus."
+        : !callbackPort
+          ? "Reopen sign-in from Nexus."
+          : "Sign-in session expired. Please try again from Nexus.";
+    }
 
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
@@ -171,11 +187,13 @@
     }
 
     continueBtn.addEventListener("click", async () => {
-      if (!callbackPort || !oauthState) {
+      if (!callbackPort || !oauthState || !providerKey) {
         statusEl.className = "status err";
-        statusEl.textContent = !callbackPort
-          ? "Reopen sign-in from Nexus."
-          : "Sign-in session expired. Please try again from Nexus.";
+        statusEl.textContent = !providerKey
+          ? "Unsupported sign-in provider. Reopen sign-in from Nexus."
+          : !callbackPort
+            ? "Reopen sign-in from Nexus."
+            : "Sign-in session expired. Please try again from Nexus.";
         return;
       }
 
@@ -191,6 +209,12 @@
             : GoogleAuthProvider.credentialFromResult(result);
         const idToken = credential?.idToken || "";
         const accessToken = credential?.accessToken || "";
+        if (!idToken && !accessToken) {
+          continueBtn.disabled = false;
+          statusEl.className = "status err";
+          statusEl.textContent = `${providerLabel} did not return valid sign-in credentials. Please try again.`;
+          return;
+        }
 
         descEl.textContent = `${providerLabel} verified! Returning to Nexus...`;
         const target =
@@ -208,6 +232,12 @@
           const idToken = pendingCred?.idToken || "";
           const accessToken = pendingCred?.accessToken || "";
           const linkEmail = err?.customData?.email || "";
+          if (!idToken && !accessToken) {
+            continueBtn.disabled = false;
+            statusEl.className = "status err";
+            statusEl.textContent = `An account already exists for this email. Sign in with your original method in Nexus.`;
+            return;
+          }
 
           descEl.textContent = "Account exists for this email. Returning to Nexus to link your login...";
           const target =
@@ -229,6 +259,10 @@
     cancelBtn.addEventListener("click", () => {
       if (!callbackPort || !oauthState) {
         window.close();
+        continueBtn.disabled = true;
+        cancelBtn.disabled = true;
+        statusEl.className = "status";
+        statusEl.textContent = "Sign-in cancelled. You can safely close this tab.";
         return;
       }
       continueBtn.disabled = true;
