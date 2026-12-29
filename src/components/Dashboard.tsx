@@ -133,7 +133,9 @@ import {
 } from "../services/groupService";
 import { pickDefaultDownloadFolder } from "../services/downloadManager";
 import {
+  bumpOutboxRetry,
   enqueueOutboxMessage,
+  isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
 } from "../services/offlineOutbox";
@@ -145,9 +147,11 @@ import {
 } from "../services/privacyService";
 import type { VaultKeyWrap, VaultMeta, VaultRecoveryMeta } from "../services/e2ee";
 import {
+  drainAndroidDeliveredGroupNotifs,
   getNotificationPermissionState,
   getNotificationPreferences,
   hasNotificationPermission,
+  isGroupNotifAlreadyDelivered,
   notifyIncomingGroupMessage,
   requestNotificationPermission,
   showTestSystemNotification,
@@ -483,6 +487,7 @@ export function Dashboard({
   const bentoRef = useRef<HTMLDivElement | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const nonFriendReqSeqRef = useRef(0);
+  const nonFriendInFlightRef = useRef(0);
   useEffect(() => {
     return () => {
       resizeCleanupRef.current?.();
@@ -934,6 +939,7 @@ export function Dashboard({
     );
     const unsubAvatar = subscribeMyPublicAvatar(profile.uid, setMyAvatarUrl);
     const unsubPrivacy = subscribeMyPublicPrivacy(profile.uid, (allowed) => {
+      if (nonFriendInFlightRef.current > 0) return;
       if (getPrivacyPrefs().allowNonFriendMessages !== allowed) {
         updatePrivacyPrefs({ allowNonFriendMessages: allowed });
       }
@@ -1056,6 +1062,37 @@ export function Dashboard({
       unlistenNative?.();
     };
   }, [navigate]);
+
+  useEffect(() => {
+    const onAndroidBack = (e: Event) => {
+      if (mobileSidebarOpen) {
+        setMobileSidebarOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (dmInfoOpen) {
+        setDmInfoOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (groupInfoOpen) {
+        setGroupInfoOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (historyIndex > 0) {
+        setNavState((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev));
+        e.preventDefault();
+      } else if (activeView !== "friends") {
+        navigate({ view: "friends", tab: friendsTab });
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("nexus-android-back", onAndroidBack);
+    return () => {
+      window.removeEventListener("nexus-android-back", onAndroidBack);
+    };
+  }, [activeView, dmInfoOpen, friendsTab, groupInfoOpen, historyIndex, mobileSidebarOpen, navigate]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1254,6 +1291,7 @@ export function Dashboard({
     const unsubGroups = subscribeGroups(profile.uid, vaultKey, (next) => {
       setGroups(next);
       setGroupsLoaded(true);
+      drainAndroidDeliveredGroupNotifs(profile.uid);
       const wm = groupNotifWatermarksRef.current;
       if (!wm.init) {
         wm.init = true;
@@ -1267,6 +1305,8 @@ export function Dashboard({
         if (!msgId || wm.byGroup[g.id] === msgId) continue;
         wm.byGroup[g.id] = msgId;
         if (!g.lastMessageSenderUid || g.lastMessageSenderUid === profile.uid) continue;
+        const sentMs = g.lastMessageAt > 0 ? g.lastMessageAt : Date.now();
+        if (isGroupNotifAlreadyDelivered(profile.uid, g.id, msgId, sentMs)) continue;
         const p = groupPrefsRef.current[g.id];
         const mutedNow = Boolean(p?.muted && (!p.mutedUntilMs || Date.now() < p.mutedUntilMs));
         const senderProf = g.memberProfiles[g.lastMessageSenderUid];
@@ -1278,7 +1318,7 @@ export function Dashboard({
           senderAvatarUrl: senderProf?.avatarDataUrl ?? null,
           currentUid: profile.uid,
           previewText: g.lastMessagePreviewText || "New encrypted message",
-          sentAtMs: g.lastMessageAt > 0 ? g.lastMessageAt : Date.now(),
+          sentAtMs: sentMs,
           isInitialSnapshot: false,
           isGroupMutedRemote: mutedNow,
           messageId: msgId,
@@ -1635,7 +1675,9 @@ export function Dashboard({
         return added.length > 0 ? [...prev, ...added] : prev;
       });
       if (navigator.onLine) {
+        const nowMs = Date.now();
         for (const s of saved) {
+          if (s.nextRetryAtMs && s.nextRetryAtMs > nowMs) continue;
           const msg: SelfMessage = {
             id: s.id,
             text: s.text,
@@ -1653,8 +1695,15 @@ export function Dashboard({
                 prev.map((m) => (m.id === s.id ? { ...m, deliveryStatus: "sending" } : m))
               );
             }
-          } catch {
-            // stays queued for next reconnect
+          } catch (err) {
+            if (isPermanentOutboxError(err)) {
+              await removeOutboxMessage(profile.uid, s.id).catch(() => undefined);
+              if (alive) {
+                setOptimisticSelfMsgs((prev) => prev.filter((m) => m.id !== s.id));
+              }
+            } else {
+              await bumpOutboxRetry(profile.uid, vaultKey, s.id).catch(() => undefined);
+            }
           }
         }
       }
@@ -1678,13 +1727,19 @@ export function Dashboard({
     let alive = true;
     const flushAcceptedDms = async () => {
       if (!navigator.onLine) return;
+      const nowMs = Date.now();
       const dmItems = await listOutboxMessages(profile.uid, vaultKey, { kind: "dm" });
       if (!alive || dmItems.length === 0) return;
       for (const item of dmItems) {
         if (bgFlushingRef.current.has(item.id)) continue;
+        if (item.nextRetryAtMs && item.nextRetryAtMs > nowMs) continue;
         if (activeView === "dm" && activeConversationId === item.threadId) continue;
         const conv = conversations.find((c) => c.id === item.threadId);
         if (!conv || !conv.peerHasKey) continue;
+        if (conv.status === "blocked" || conv.status === "declined" || conv.peerProfile?.deleted === true) {
+          await removeOutboxMessage(profile.uid, item.id).catch(() => undefined);
+          continue;
+        }
         const allowed =
           conv.status === "accepted" ||
           (conv.status === "pending" && Boolean(conv.peerProfile?.allowNonFriendMessages));
@@ -1695,12 +1750,18 @@ export function Dashboard({
             replyTo: item.replyTo,
             clientMessageId: item.id,
             isRetry: true,
+            createdAtMs: item.createdAtMs,
+            timestamp: item.timestamp,
             peerPubKey: conv.peerProfile?.identityPubKey ?? undefined,
             conversationKnownOpen: true,
           });
           await removeOutboxMessage(profile.uid, item.id);
-        } catch {
-          // leave in encrypted outbox for next trigger
+        } catch (err) {
+          if (isPermanentOutboxError(err)) {
+            await removeOutboxMessage(profile.uid, item.id).catch(() => undefined);
+          } else {
+            await bumpOutboxRetry(profile.uid, vaultKey, item.id).catch(() => undefined);
+          }
         } finally {
           bgFlushingRef.current.delete(item.id);
         }
@@ -2879,21 +2940,29 @@ export function Dashboard({
                             const seq = ++nonFriendReqSeqRef.current;
                             const prev = privacyPrefs.allowNonFriendMessages;
                             updatePrivacyPrefs({ allowNonFriendMessages: next });
+                            nonFriendInFlightRef.current += 1;
                             void updateMyNonFriendSetting(
                               profile.uid,
                               profile.username,
                               profile.usernameLower,
                               next
-                            ).catch((err) => {
-                              if (nonFriendReqSeqRef.current === seq) {
-                                updatePrivacyPrefs({ allowNonFriendMessages: prev });
-                              }
-                              emitUiHint(
-                                "Privacy sync failed",
-                                toUserErrorMessage(err, "Could not update setting."),
-                                "warning"
-                              );
-                            });
+                            )
+                              .catch((err) => {
+                                if (nonFriendReqSeqRef.current === seq) {
+                                  updatePrivacyPrefs({ allowNonFriendMessages: prev });
+                                }
+                                emitUiHint(
+                                  "Privacy sync failed",
+                                  toUserErrorMessage(err, "Could not update setting."),
+                                  "warning"
+                                );
+                              })
+                              .finally(() => {
+                                nonFriendInFlightRef.current = Math.max(
+                                  0,
+                                  nonFriendInFlightRef.current - 1
+                                );
+                              });
                           }}
                         />
                         <span className={`dash-toggle-track ${privacyPrefs.allowNonFriendMessages ? "is-on" : ""}`}>
@@ -3797,6 +3866,7 @@ export function Dashboard({
                 />
               ) : activeView === "group" && activeGroup && vaultKey ? (
                 <GroupDmInfoPanel
+                  key={activeGroup.id}
                   myUid={profile.uid}
                   myDisplayName={displayName}
                   myUsername={profile.username}
@@ -3821,6 +3891,7 @@ export function Dashboard({
                 activeConversation &&
                 vaultKey && (
                   <FriendDmInfoPanel
+                    key={activeConversation.id}
                     myUid={profile.uid}
                     conversation={activeConversation}
                     messages={activeDmMessages}
@@ -4173,7 +4244,7 @@ export function Dashboard({
               avatarUrl: myAvatarUrl,
             },
             ...conversations
-              .filter((c) => c.status === "accepted" && c.peerHasKey)
+              .filter((c) => c.status === "accepted" && c.peerHasKey && c.peerProfile?.deleted !== true)
               .map(
                 (c): ForwardTarget => ({
                   id: c.id,

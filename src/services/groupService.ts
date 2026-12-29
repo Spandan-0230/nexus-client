@@ -29,7 +29,7 @@ import {
   type AttachmentMeta,
   type ReplyRef,
 } from "./chatSync";
-import { getPublicProfile, type PublicProfile } from "./dmService";
+import { getPublicProfile, checkOrPinPeerKey, type PublicProfile } from "./dmService";
 import { triggerRemoteGroupPush } from "./pushService";
 import {
   base64ToBytes,
@@ -198,6 +198,8 @@ function clearTypingTimersForKey(key: string): void {
   }
 }
 
+const prevLiveGroupIds = new Map<string, Set<string>>();
+
 function clearGroupLocalState(groupId: string): void {
   const keyPrefix = `${groupId}:`;
   for (const k of Array.from(groupKeyCache.keys())) {
@@ -242,6 +244,7 @@ export function clearGroupRuntimeCaches(): void {
   groupPreviewDecryptCache.clear();
   groupMessageDecryptCache.clear();
   healedGroupPreviewKeys.clear();
+  prevLiveGroupIds.clear();
   for (const timer of pendingGroupTypingTimers.values()) {
     window.clearTimeout(timer);
   }
@@ -463,6 +466,12 @@ async function resolveMyGroupKeyBundle(
       getCachedGroupProfile(wrapped.fromUid),
     ]);
     if (!fromProfile?.identityPubKey) return null;
+    const tofu = await checkOrPinPeerKey(myUid, wrapped.fromUid, fromProfile.identityPubKey);
+    if (tofu.status === "changed") {
+      throw new Error(
+        `@${fromProfile.username}'s encryption key changed. Verify their safety number before unlocking new group keys.`
+      );
+    }
     const pairConvId = getConversationId(myUid, wrapped.fromUid);
     const pairKey = await deriveConversationSharedKey(
       pair.privateKey,
@@ -554,6 +563,12 @@ export async function createEncryptedGroup(
             env: null as WrappedGroupMemberKey | null,
             profile: null as PublicProfile | null,
           };
+        }
+        const tofu = await checkOrPinPeerKey(myUid, memberUid, profile.identityPubKey);
+        if (tofu.status === "changed") {
+          throw new Error(
+            `@${profile.username}'s encryption key changed. Verify their safety number in your DM first.`
+          );
         }
         const pairConvId = getConversationId(myUid, memberUid);
         const pairKey = await deriveConversationSharedKey(
@@ -751,9 +766,18 @@ export function subscribeGroups(
 
       if (disposed || mySeq !== seq) return;
       if (!snap.metadata.fromCache) {
+        const prevIds = prevLiveGroupIds.get(myUid);
+        if (prevIds) {
+          for (const oldId of prevIds) {
+            if (!liveIds.has(oldId)) {
+              clearGroupLocalState(oldId);
+            }
+          }
+        }
+        prevLiveGroupIds.set(myUid, new Set(liveIds));
         for (const cachedGroupId of Array.from(groupPreviewDecryptCache.keys())) {
           if (!liveIds.has(cachedGroupId)) {
-            groupPreviewDecryptCache.delete(cachedGroupId);
+            clearGroupLocalState(cachedGroupId);
           }
         }
         // Background delivery receipts: mark groups delivered immediately whenever an online
@@ -1301,7 +1325,15 @@ export async function deleteGroup(myUid: string, groupId: string): Promise<void>
     throw new Error("Could not delete this group.");
   }
   const groupRef = doc(db, "groups", groupId);
-  const groupSnap = await getDoc(groupRef);
+  let groupSnap;
+  try {
+    groupSnap = await getDoc(groupRef);
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      throw new Error("This group is no longer available or you don't have permission to delete it.");
+    }
+    throw err;
+  }
   if (!groupSnap.exists()) {
     clearGroupLocalState(groupId);
     return;
@@ -1405,7 +1437,15 @@ export async function renameGroup(groupId: string, name: string): Promise<void> 
   const clean = name.trim().slice(0, 48);
   if (!clean) return;
   const ref = doc(db, "groups", groupId);
-  const snap = await getDoc(ref);
+  let snap;
+  try {
+    snap = await getDoc(ref);
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      throw new Error("This group is no longer available or you don't have permission to rename it.");
+    }
+    throw err;
+  }
   if (!snap.exists()) return;
   await updateDoc(ref, { name: clean, updatedAt: serverTimestamp() });
 }
@@ -1885,12 +1925,14 @@ export function markGroupRead(myUid: string, groupId: string, msgMs: number): vo
 
   if (!readReceiptsOn) {
     void recordGroupPrivateLastSeen(myUid, groupId, Math.max(rawMsgMs, readTs)).catch(() => undefined);
-    // Only write lastDeliveredAt if delivery watermark actually advances.
+    // Only write lastDeliveredAt if delivery watermark actually advances, and cap to msg time
+    // (never wall-clock open time) so peers cannot infer when you opened the group.
     if ((lastGroupDeliveredAt.get(key) ?? 0) >= rawMsgMs) return;
     const prevDelivered = lastGroupDeliveredAt.get(key);
     lastGroupDeliveredAt.set(key, rawMsgMs);
+    const safeDeliveredMs = Math.min(rawMsgMs, wallNow);
     void updateDoc(doc(db, "groups", groupId), {
-      [`lastDeliveredAt.${myUid}`]: readTs,
+      [`lastDeliveredAt.${myUid}`]: safeDeliveredMs,
       updatedAt: serverTimestamp(),
     }).catch((err) => {
       if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
@@ -1969,11 +2011,25 @@ export async function addGroupMember(
   if (!target?.identityPubKey) {
     throw new Error("This user hasn't set up encrypted chat yet.");
   }
+  const targetTofu = await checkOrPinPeerKey(myUid, newMemberUid, target.identityPubKey);
+  if (targetTofu.status === "changed") {
+    throw new Error(
+      `@${target.username}'s encryption key changed. Verify their safety number in your DM before adding them.`
+    );
+  }
 
   let senderProf =
     group.myWrappedKey && group.myWrappedKey.fromUid !== myUid
       ? await getCachedGroupProfile(group.myWrappedKey.fromUid)
       : null;
+  if (senderProf?.identityPubKey) {
+    const senderTofu = await checkOrPinPeerKey(myUid, senderProf.uid, senderProf.identityPubKey);
+    if (senderTofu.status === "changed") {
+      throw new Error(
+        `@${senderProf.username}'s encryption key changed. Verify their safety number before updating group keys.`
+      );
+    }
+  }
 
   const ref = doc(db, "groups", group.id);
   const pairKey = await deriveConversationSharedKey(
@@ -2129,10 +2185,19 @@ export async function removeGroupMember(
       ...fetchUids.map((u) => getCachedGroupProfile(u).catch(() => null)),
     ]);
     const memberPubs: Record<string, IdentityPublicKeyJwk> = {};
-    fetchUids.forEach((u, idx) => {
+    for (let idx = 0; idx < fetchUids.length; idx += 1) {
+      const u = fetchUids[idx];
       const p = profiles[idx];
-      if (p?.identityPubKey) memberPubs[u] = p.identityPubKey;
-    });
+      if (p?.identityPubKey) {
+        const tofu = await checkOrPinPeerKey(myUid, u, p.identityPubKey);
+        if (tofu.status === "changed") {
+          throw new Error(
+            `@${p.username}'s encryption key changed. Verify their safety number in your DM before rotating group keys.`
+          );
+        }
+        memberPubs[u] = p.identityPubKey;
+      }
+    }
     const rawBytes = new Uint8Array(32);
     crypto.getRandomValues(rawBytes);
     const newRawB64 = bytesToBase64(rawBytes);

@@ -540,10 +540,16 @@ export async function ensureVaultIdentityKeyPair(
       if (existingData) {
         return decryptAndCacheWinningDoc(existingData);
       }
+      if (startEpoch !== identityEpoch) {
+        return { pair: bundle.pair, publicJwk: bundle.publicJwk };
+      }
       if (cached && !sameIdentityPublicKey(cached.publicJwk, bundle.publicJwk)) {
         clearSharedKeyCache(uid);
       }
       await cacheIdentityKeyPair(uid, bundle.pair, bundle.publicJwk);
+      if (startEpoch !== identityEpoch) {
+        return { pair: bundle.pair, publicJwk: bundle.publicJwk };
+      }
       markIdentityVerifiedForKey(uid, vaultKey);
       return { pair: bundle.pair, publicJwk: bundle.publicJwk };
     } catch (txErr) {
@@ -663,6 +669,7 @@ export async function setupNewSyncVault(
   recoveryKey: string;
   identityPublicKey: IdentityPublicKeyJwk;
 }> {
+  const myVaultEpoch = getVaultAuthEpoch();
   const masterBytes = generateMasterKeyBytes();
   try {
     const masterKey = await importMasterKeyNonExtractable(masterBytes);
@@ -718,8 +725,14 @@ export async function setupNewSyncVault(
     });
     await batch.commit();
 
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while setting up encryption. Please sign in again.");
+    }
     await saveCachedVaultKey(uid, masterKey, masterBytes);
     await cacheIdentityKeyPair(uid, identityBundle.pair, identityBundle.publicJwk);
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while setting up encryption. Please sign in again.");
+    }
     markIdentityVerifiedForKey(uid, masterKey);
     lastActiveVaultUid = uid;
     return {
@@ -741,10 +754,17 @@ export async function unlockExistingSyncVault(
   meta: VaultMeta,
   keyWrap: VaultKeyWrap | null
 ): Promise<CryptoKey> {
+  const myVaultEpoch = getVaultAuthEpoch();
   const masterBytes = await unwrapMasterBytesWithPassphrase(passphrase, meta, keyWrap);
   try {
     const key = await importMasterKeyNonExtractable(masterBytes);
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while unlocking vault. Please sign in again.");
+    }
     await saveCachedVaultKey(uid, key, masterBytes);
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while unlocking vault. Please sign in again.");
+    }
     lastActiveVaultUid = uid;
     // Warm vault-backed ECDH identity keypair in background without delaying unlock UI.
     void ensureVaultIdentityKeyPair(uid, key).catch(() => undefined);
@@ -806,6 +826,7 @@ export async function recoverVaultWithRecoveryKey(
   meta: VaultMeta,
   recovery: VaultRecoveryMeta
 ): Promise<{ key: CryptoKey; keyWrap: VaultKeyWrap }> {
+  const myVaultEpoch = getVaultAuthEpoch();
   const recoveryKek = await deriveRecoveryKek(recoveryKeyInput);
   let masterBytes: Uint8Array<ArrayBuffer> | null = null;
   try {
@@ -821,16 +842,27 @@ export async function recoverVaultWithRecoveryKey(
     }
 
     const keyWrap = await buildKeyWrap(masterBytes, newPassphrase);
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while recovering vault. Please sign in again.");
+    }
     await setDoc(doc(db, "users", uid, "vault", "keywrap"), {
       ...keyWrap,
       updatedAt: serverTimestamp(),
     });
+    if (myVaultEpoch !== getVaultAuthEpoch()) {
+      throw new Error("Session changed while recovering vault. Please sign in again.");
+    }
     await saveCachedVaultKey(uid, masterKey, masterBytes);
     lastActiveVaultUid = uid;
     void ensureVaultIdentityKeyPair(uid, masterKey).catch(() => undefined);
     return { key: masterKey, keyWrap };
   } catch (err) {
-    if (err instanceof Error && err.message.includes("Recovery Key")) throw err;
+    if (
+      err instanceof Error &&
+      (err.message.includes("Recovery Key") || err.message.includes("Session changed"))
+    ) {
+      throw err;
+    }
     throw new Error("Incorrect Recovery Key. Double-check all characters and dashes.");
   } finally {
     masterBytes?.fill(0);

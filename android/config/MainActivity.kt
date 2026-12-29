@@ -83,7 +83,18 @@ class MainActivity : TauriActivity() {
   @Volatile private var pendingCameraFile: java.io.File? = null
   @Volatile private var pendingCameraUri: Uri? = null
   private val updateInProgress = AtomicBoolean(false)
+  private val fcmEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+  @Volatile private var pendingDeleteTokenTask: com.google.android.gms.tasks.Task<Void>? = null
   private val secureRandom = SecureRandom()
+
+  private val notificationPermissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    isRequestingNotificationPerm.set(false)
+    val effective = granted && hasNotificationPermissionInternal()
+    Log.i(TAG, "POST_NOTIFICATIONS result granted=$effective")
+    dispatchNotificationPermissionEvent(effective)
+  }
 
   private val cameraPermissionLauncher = registerForActivityResult(
     ActivityResultContracts.RequestPermission()
@@ -104,11 +115,21 @@ class MainActivity : TauriActivity() {
       .edit()
       .remove("pending_camera_path")
       .apply()
-    val file = pendingCameraFile ?: savedPath?.let { java.io.File(it) }
+    val camRoot = File(cacheDir, "camera")
+    val savedFile = savedPath?.let { path ->
+      try {
+        val candidate = File(path)
+        if (candidate.canonicalPath.startsWith(camRoot.canonicalPath + File.separator)) candidate else null
+      } catch (_: Exception) {
+        null
+      }
+    }
+    val file = pendingCameraFile ?: savedFile
     pendingCameraFile = null
     pendingCameraUri = null
     if (!success || file == null || !file.exists() || file.length() <= 0L) {
       try { file?.delete() } catch (_: Exception) {}
+      evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-cancelled'));")
       return@registerForActivityResult
     }
     lifecycleScope.launch(Dispatchers.IO) {
@@ -152,7 +173,7 @@ class MainActivity : TauriActivity() {
         getSharedPreferences("nexus_camera", Context.MODE_PRIVATE)
           .edit()
           .putString("pending_camera_path", photoFile.absolutePath)
-          .apply()
+          .commit()
         takePictureLauncher.launch(uri)
       } catch (e: Exception) {
         Log.w(TAG, "launchNativeCamera failed: ${e.message}")
@@ -190,8 +211,18 @@ class MainActivity : TauriActivity() {
     }
     val matrix = Matrix()
     when (orientation) {
-      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
       ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.postRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.postRotate(-90f)
+        matrix.postScale(-1f, 1f)
+      }
       ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
     }
     val longest = maxOf(bmp.width, bmp.height)
@@ -215,7 +246,7 @@ class MainActivity : TauriActivity() {
   private val channelEnsured = AtomicBoolean(false)
   private val isRequestingNotificationPerm = AtomicBoolean(false)
   private val callbackIdPattern = Regex("^[a-zA-Z0-9_-]{1,64}$")
-  private val conversationIdPattern = Regex("^[a-zA-Z0-9_:-]{1,128}$")
+  private val conversationIdPattern = Regex("^[a-zA-Z0-9_:-]{1,260}$")
 
   private var customTabsConnection: CustomTabsServiceConnection? = null
   private var customTabsSession: CustomTabsSession? = null
@@ -253,7 +284,11 @@ class MainActivity : TauriActivity() {
       "application/vnd.android.package-archive",
       "text/html",
       "application/xhtml+xml",
+      "text/webviewhtml",
+      "message/rfc822",
       "image/svg+xml",
+      "text/xml",
+      "application/xml",
       "application/javascript",
       "text/javascript",
       "application/x-javascript",
@@ -351,9 +386,9 @@ class MainActivity : TauriActivity() {
         wv.evaluateJavascript(
           "(function(){var ev=new CustomEvent('nexus-android-back',{cancelable:true});return !window.dispatchEvent(ev);})()"
         ) { result ->
-          if (result == "true") return@evaluateJavascript
+          if (result == "true" || isFinishing || isDestroyed || isStateSavedSafe()) return@evaluateJavascript
           isEnabled = false
-          onBackPressedDispatcher.onBackPressed()
+          runCatching { onBackPressedDispatcher.onBackPressed() }
           isEnabled = true
         }
       }
@@ -388,8 +423,16 @@ class MainActivity : TauriActivity() {
       dispatchOpenConversation(convId)
     } else if (intent.data?.scheme == "nexus") {
       Log.i(TAG, "onNewIntent auth redirect scheme=${intent.data?.scheme} host=${intent.data?.host}")
-    } else if (intent.action == Intent.ACTION_MAIN || intent.action == ACTION_OPEN_CONVERSATION) {
+    } else if (intent.action == Intent.ACTION_MAIN) {
       pendingConversationId = null
+    }
+  }
+
+  private fun isStateSavedSafe(): Boolean {
+    return try {
+      supportFragmentManager.isStateSaved
+    } catch (_: Exception) {
+      false
     }
   }
 
@@ -407,8 +450,10 @@ class MainActivity : TauriActivity() {
       val host = uri.host?.lowercase() ?: return false
       if (!uri.userInfo.isNullOrEmpty()) return false
       val port = uri.port
-      if (host == "tauri.localhost" && (scheme == "https" || scheme == "http")) {
-        return port == -1 || port == 443 || port == 80
+      if (host == "tauri.localhost") {
+        if (scheme == "https" && (port == -1 || port == 443)) return true
+        if (scheme == "http" && (port == -1 || port == 80)) return true
+        return false
       }
       val isDebug = NexusMessagingService.isDebugBuild(applicationContext)
       if (isDebug && scheme == "http" && (host == "localhost" || host == "127.0.0.1")) return true
@@ -420,8 +465,27 @@ class MainActivity : TauriActivity() {
 
   private fun isAllowedBridgeOrigin(): Boolean {
     val origin = lastKnownWebViewOrigin
-    if (origin.isEmpty()) return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
-    return isAllowedAppOrigin(origin)
+    if (origin.isNotEmpty()) return isAllowedAppOrigin(origin)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) return false
+    val wv = attachedWebView ?: return false
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      return isAllowedAppOrigin(wv.url)
+    }
+    val latch = java.util.concurrent.CountDownLatch(1)
+    var currentUrl: String? = null
+    android.os.Handler(Looper.getMainLooper()).post {
+      currentUrl = try { wv.url } catch (_: Exception) { null }
+      latch.countDown()
+    }
+    return try {
+      if (latch.await(150L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+        isAllowedAppOrigin(currentUrl)
+      } else {
+        false
+      }
+    } catch (_: InterruptedException) {
+      false
+    }
   }
 
   private fun openExternalUrlInCustomTab(rawUrl: String) {
@@ -483,11 +547,16 @@ class MainActivity : TauriActivity() {
             false
           }
         }
-        if (url.startsWith("https://", ignoreCase = true)) {
+        if (url.startsWith("https://", ignoreCase = true) && (request.isForMainFrame || request.hasGesture())) {
+          val clean = url.trim()
+          if (clean.contains('\\') || clean.any { it.isWhitespace() || it.code < 0x20 }) return true
           try {
-            val uri = Uri.parse(url)
+            val uri = Uri.parse(clean)
+            if (uri.scheme?.lowercase() != "https" || !uri.userInfo.isNullOrEmpty() || (uri.port != -1 && uri.port != 443)) {
+              return true
+            }
             if (ALLOWED_AUTH_CUSTOM_TAB_HOSTS.contains(uri.host?.lowercase())) {
-              openExternalUrlInCustomTab(url)
+              openExternalUrlInCustomTab(clean)
             } else {
               startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -624,6 +693,13 @@ class MainActivity : TauriActivity() {
         }
       }
     }
+  }
+
+  override fun onPause() {
+    if (activeInstanceRef?.get() === this) {
+      isActivityForeground = false
+    }
+    super.onPause()
   }
 
   override fun onStop() {
@@ -830,6 +906,7 @@ class MainActivity : TauriActivity() {
           packageName,
           PackageManager.GET_SIGNING_CERTIFICATES
         )
+        if (archiveInfo.longVersionCode <= currentInfo.longVersionCode) return false
         val newSigs = archiveInfo.signingInfo?.apkContentsSigners?.map {
           MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
         }?.toSet() ?: return false
@@ -846,6 +923,8 @@ class MainActivity : TauriActivity() {
         if (archiveInfo.packageName != packageName) return false
         @Suppress("DEPRECATION")
         val currentInfo = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+        @Suppress("DEPRECATION")
+        if (archiveInfo.versionCode <= currentInfo.versionCode) return false
         @Suppress("DEPRECATION")
         val newSigs = archiveInfo.signatures?.map {
           MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
@@ -965,22 +1044,50 @@ class MainActivity : TauriActivity() {
     evaluateJs(js)
   }
 
+  private fun isNewerSemver(candidate: String, current: String): Boolean {
+    val parse = { s: String ->
+      val core = s.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+')
+      val parts = core.split(".")
+      if (parts.size < 3) null else {
+        val nums = parts.take(3).map { it.toIntOrNull() }
+        if (nums.any { it == null || it < 0 }) null else Triple(nums[0]!!, nums[1]!!, nums[2]!!)
+      }
+    }
+    val c = parse(candidate) ?: return false
+    val cur = parse(current) ?: return false
+    if (c.first != cur.first) return c.first > cur.first
+    if (c.second != cur.second) return c.second > cur.second
+    return c.third > cur.third
+  }
+
   private fun fetchAndCacheFcmToken() {
-    try {
-      FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
-        if (!task.isSuccessful) {
-          Log.w(TAG, "FCM token fetch failed: ${task.exception?.message}")
-          return@addOnCompleteListener
-        }
-        val token = task.result?.trim() ?: return@addOnCompleteListener
-        if (token.isNotEmpty()) {
-          NexusMessagingService.saveToken(applicationContext, token)
-          Log.i(TAG, "FCM token ready (len=${token.length})")
-          dispatchFcmToken(token)
+    val myEpoch = fcmEpoch.get()
+    val runFetch = {
+      if (fcmEpoch.get() == myEpoch) {
+        try {
+          FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+            if (fcmEpoch.get() != myEpoch) return@addOnCompleteListener
+            if (!task.isSuccessful) {
+              Log.w(TAG, "FCM token fetch failed: ${task.exception?.message}")
+              return@addOnCompleteListener
+            }
+            val token = task.result?.trim() ?: return@addOnCompleteListener
+            if (token.isNotEmpty() && fcmEpoch.get() == myEpoch) {
+              NexusMessagingService.saveToken(applicationContext, token)
+              Log.i(TAG, "FCM token ready (len=${token.length})")
+              dispatchFcmToken(token)
+            }
+          }
+        } catch (e: Exception) {
+          Log.w(TAG, "FCM token request skipped: ${e.message}")
         }
       }
-    } catch (e: Exception) {
-      Log.w(TAG, "FCM token request skipped: ${e.message}")
+    }
+    val delTask = pendingDeleteTokenTask
+    if (delTask != null && !delTask.isComplete) {
+      delTask.addOnCompleteListener { runFetch() }
+    } else {
+      runFetch()
     }
   }
 
@@ -1225,7 +1332,10 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
-    fun hasNotificationPermission(): Boolean = hasNotificationPermissionInternal()
+    fun hasNotificationPermission(): Boolean {
+      if (!isAllowedBridgeOrigin()) return false
+      return hasNotificationPermissionInternal()
+    }
 
     @JavascriptInterface
     fun requestNotificationPermission() {
@@ -1243,14 +1353,7 @@ class MainActivity : TauriActivity() {
       }
       runOnUiThread {
         try {
-          this@MainActivity.requestPermissions(
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS)
-          ) { granted ->
-            isRequestingNotificationPerm.set(false)
-            val effective = granted == true && hasNotificationPermissionInternal()
-            Log.i(TAG, "POST_NOTIFICATIONS result granted=$effective")
-            dispatchNotificationPermissionEvent(effective)
-          }
+          notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } catch (e: Exception) {
           isRequestingNotificationPerm.set(false)
           Log.w(TAG, "requestNotificationPermission failed: ${e.message}")
@@ -1484,6 +1587,14 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun clearFcmToken() {
       if (!isAllowedBridgeOrigin()) return
+      fcmEpoch.incrementAndGet()
+      pendingConversationId = null
+      activeOpenConversationId = null
+      pendingUpdateApkPath = null
+      try { pendingCameraFile?.delete() } catch (_: Exception) {}
+      pendingCameraFile = null
+      pendingCameraUri = null
+      evaluateJs("delete window.__nexusFcmToken; delete window.__nexusPendingConversationId;")
       NexusMessagingService.clearToken(applicationContext)
       NexusMessagingService.clearAllNotificationState(applicationContext)
       try {
@@ -1492,7 +1603,11 @@ class MainActivity : TauriActivity() {
         // Non-fatal
       }
       try {
-        FirebaseMessaging.getInstance().deleteToken()
+        val task = FirebaseMessaging.getInstance().deleteToken()
+        pendingDeleteTokenTask = task
+        task.addOnCompleteListener {
+          if (pendingDeleteTokenTask === task) pendingDeleteTokenTask = null
+        }
       } catch (_: Exception) {
         // Non-fatal
       }
@@ -1534,7 +1649,10 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
-    fun getAppVersion(): String = getAppVersionName()
+    fun getAppVersion(): String {
+      if (!isAllowedBridgeOrigin()) return "0.0.0"
+      return getAppVersionName()
+    }
 
     @JavascriptInterface
     fun checkAppUpdate(callbackId: String) {
@@ -1612,6 +1730,10 @@ class MainActivity : TauriActivity() {
           manifestConn = null
 
           val manifest = JSONObject(rawManifest)
+          val manifestVersion = manifest.optString("version", "").trim()
+          if (!isNewerSemver(manifestVersion, getAppVersionName())) {
+            throw UserFacingUpdateException("You already have the latest version installed.")
+          }
           val androidAsset = manifest.optJSONObject("platforms")?.optJSONObject("android-universal")
           val verifiedUrl = androidAsset?.optString("url", "")?.trim() ?: ""
           val cleanHash = androidAsset?.optString("sha256", "")?.trim()?.lowercase() ?: ""
@@ -1668,7 +1790,7 @@ class MainActivity : TauriActivity() {
               .edit()
               .putString("pending_update_apk_path", apkFile.absolutePath)
               .putString("pending_update_sha256", cleanHash)
-              .apply()
+              .commit()
             emitUpdateProgress("permission_required", downloaded, downloaded, 100)
             runOnUiThread {
               if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1977,6 +2099,32 @@ class MainActivity : TauriActivity() {
         if (authority == ownAuthority) {
           val firstSeg = uri.pathSegments.firstOrNull()?.lowercase() ?: ""
           if (firstSeg !in setOf("saved_pictures", "saved_downloads", "saved_internal")) return false
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          val ownerOk = try {
+            contentResolver.query(
+              uri,
+              arrayOf(
+                MediaStore.MediaColumns.OWNER_PACKAGE_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH
+              ),
+              null,
+              null,
+              null
+            )?.use { c ->
+              if (!c.moveToFirst()) return@use false
+              val ownerPkg = if (!c.isNull(0)) c.getString(0)?.trim().orEmpty() else ""
+              val relPath = if (!c.isNull(1)) c.getString(1)?.trim().orEmpty() else ""
+              ownerPkg == packageName ||
+                relPath.startsWith("Pictures/Nexus", ignoreCase = true) ||
+                relPath.startsWith("Download/Nexus", ignoreCase = true) ||
+                relPath.startsWith("Downloads/Nexus", ignoreCase = true)
+            } ?: false
+          } catch (_: Exception) {
+            false
+          }
+          if (!ownerOk) return false
+        } else {
+          return false
         }
         val queriedName = try {
           contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -1988,8 +2136,9 @@ class MainActivity : TauriActivity() {
         val displayName = queriedName.ifEmpty { uri.lastPathSegment.orEmpty() }.trimEnd('.', ' ')
         val ext = displayName.substringAfterLast('.', "").trim().lowercase()
         val blockedExts = setOf(
-          "apk", "apks", "xapk", "aab", "dex", "jar", "so",
-          "html", "htm", "xhtml", "xht", "svg", "svgz",
+          "apk", "apks", "xapk", "apkx", "aab", "dex", "jar", "so",
+          "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "svg", "svgz",
+          "xml", "xsl", "xslt", "hta", "lnk", "ps1", "py",
           "js", "mjs", "sh", "bat", "cmd", "exe", "msi"
         )
         if (ext.isNotEmpty() && blockedExts.contains(ext)) {

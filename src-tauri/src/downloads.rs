@@ -20,6 +20,10 @@ const MAX_BASE64_LEN: usize = 17_000_000;
 #[cfg(target_os = "windows")]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 #[cfg(target_os = "windows")]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(target_os = "windows")]
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+#[cfg(target_os = "windows")]
 const MAX_RECORDED_DOWNLOADS: usize = 200;
 
 #[cfg(target_os = "windows")]
@@ -94,7 +98,15 @@ fn persist_allowed_folders(state: &DownloadAllowlists) {
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     lines.sort();
-    let _ = fs::write(dir.join("allowed_download_folders.txt"), lines.join("\n"));
+    let target = dir.join("allowed_download_folders.txt");
+    let tmp = dir.join(format!("allowed_download_folders.{}.tmp", std::process::id()));
+    if fs::write(&tmp, lines.join("\n")).is_ok() {
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -183,18 +195,53 @@ fn validate_local_abs_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "windows")]
+fn get_reparse_tag(path: &Path) -> Option<u32> {
+    if path.parent().is_none() {
+        return None;
+    }
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let mut data: win_ffi::WIN32_FIND_DATAW = std::mem::zeroed();
+        let handle = win_ffi::FindFirstFileW(wide.as_ptr(), &mut data);
+        if handle == win_ffi::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _ = win_ffi::FindClose(handle);
+        if (data.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            Some(data.dw_reserved0)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn has_reparse_point_in_chain(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
+        let is_leaf = p == path;
         match fs::symlink_metadata(p) {
             Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
+                if meta.file_type().is_symlink() {
                     return true;
+                }
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    // Only block symlinks and directory junctions; allow Windows 11 OneDrive /
+                    // cloud-placeholder reparse tags (IO_REPARSE_TAG_CLOUD*) so Known Folder Move works.
+                    match get_reparse_tag(p) {
+                        Some(tag)
+                            if tag == IO_REPARSE_TAG_SYMLINK
+                                || tag == IO_REPARSE_TAG_MOUNT_POINT =>
+                        {
+                            return true;
+                        }
+                        Some(_) => {}
+                        None => return true,
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if !is_leaf && e.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(_) => return true,
         }
         cur = p.parent();
@@ -329,10 +376,32 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "msh"
             | "msh1"
             | "msh2"
+            | "mshxml"
+            | "psc2"
             | "theme"
             | "themepack"
+            | "deskthemepack"
             | "diagpkg"
             | "ocx"
+            | "appref-ms"
+            | "searchconnector-ms"
+            | "wll"
+            | "xla"
+            | "ppa"
+            | "one"
+            | "onepkg"
+            | "accdb"
+            | "accdr"
+            | "mde"
+            | "mda"
+            | "vb"
+            | "ws"
+            | "msu"
+            | "pyc"
+            | "shs"
+            | "shb"
+            | "iqy"
+            | "slk"
             | "hlp"
             | "mdb"
             | "accde"
@@ -399,12 +468,19 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(target_os = "windows")]
 fn is_windows_reserved_name(name: &str) -> bool {
-    let base = name
+    let base: String = name
         .split('.')
         .next()
         .unwrap_or("")
         .trim_end_matches([' ', '.'])
-        .to_ascii_uppercase();
+        .chars()
+        .map(|c| match c {
+            '\u{00B9}' => '1',
+            '\u{00B2}' => '2',
+            '\u{00B3}' => '3',
+            _ => c.to_ascii_uppercase(),
+        })
+        .collect();
     matches!(
         base.as_str(),
         "CON"
@@ -454,8 +530,27 @@ fn sanitize_filename(name: &str) -> String {
     let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
     let base = if trimmed.is_empty() {
         "nexus_download".to_string()
-    } else {
-        let mut s: String = trimmed.chars().take(120).collect();
+    } else if trimmed.chars().count() > 120 {
+        // Preserve the final file extension when truncating so "a...a.exe.pdf" never becomes ".exe".
+        let mut s = if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+            let ext_len = ext.chars().count();
+            if !stem.is_empty() && ext_len > 0 && ext_len <= 24 {
+                let keep_stem = 120usize.saturating_sub(ext_len + 1);
+                let mut stem_part: String = stem.chars().take(keep_stem).collect();
+                while stem_part.ends_with('.') || stem_part.ends_with(' ') {
+                    stem_part.pop();
+                }
+                if stem_part.is_empty() {
+                    format!("nexus_download.{ext}")
+                } else {
+                    format!("{stem_part}.{ext}")
+                }
+            } else {
+                trimmed.chars().take(120).collect()
+            }
+        } else {
+            trimmed.chars().take(120).collect()
+        };
         while s.ends_with('.') || s.ends_with(' ') {
             s.pop();
         }
@@ -464,6 +559,8 @@ fn sanitize_filename(name: &str) -> String {
         } else {
             s
         }
+    } else {
+        trimmed.to_string()
     };
     if is_windows_reserved_name(&base) {
         let mut s: String = format!("_{base}").chars().take(120).collect();
@@ -480,7 +577,12 @@ fn sanitize_filename(name: &str) -> String {
 fn write_mark_of_the_web(path: &Path) {
     // Mark downloaded attachments as coming from the Internet zone (ZoneId=3)
     // so SmartScreen and Office Protected View treat them safely.
-    let ads_path = format!("{}:Zone.Identifier", path.to_string_lossy());
+    let raw = path.to_string_lossy();
+    let ads_path = if raw.len() > 240 && !raw.starts_with(r"\\?\") {
+        format!(r"\\?\{raw}:Zone.Identifier")
+    } else {
+        format!("{raw}:Zone.Identifier")
+    };
     if let Err(e) = fs::write(&ads_path, "[ZoneTransfer]\r\nZoneId=3\r\n") {
         eprintln!("[NexusDownloads] Mark-of-the-Web skipped: {e}");
     }
@@ -596,13 +698,39 @@ mod win_ffi {
         pub i_image: i32,
     }
 
+    #[repr(C)]
+    pub struct WIN32_FIND_DATAW {
+        pub dw_file_attributes: u32,
+        pub ft_creation_time: [u32; 2],
+        pub ft_last_access_time: [u32; 2],
+        pub ft_last_write_time: [u32; 2],
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub dw_reserved0: u32,
+        pub dw_reserved1: u32,
+        pub c_file_name: [u16; 260],
+        pub c_alternate_file_name: [u16; 14],
+    }
+
+    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     pub const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
     pub const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     pub const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    pub const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+    pub const OFN_DONTADDTORECENT: u32 = 0x0200_0000;
     pub const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
     pub const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
     pub const SW_SHOWNORMAL: i32 = 1;
     pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut WIN32_FIND_DATAW,
+        ) -> *mut c_void;
+        pub fn FindClose(h_find_file: *mut c_void) -> i32;
+    }
 
     #[link(name = "comdlg32")]
     extern "system" {
@@ -634,50 +762,67 @@ mod win_ffi {
 #[cfg(target_os = "windows")]
 pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<String>, String> {
     let safe_name = sanitize_filename(default_name);
-    let mut file_buf = vec![0u16; 1024];
-    for (i, unit) in safe_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
-        file_buf[i] = unit;
-    }
-    let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
-    let title = to_wide_null("Save attachment");
-    let ext_opt = Path::new(&safe_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(to_wide_null);
+    // Run GetSaveFileNameW on a dedicated STA thread so it never collides with MTA Tokio workers.
+    let handle = std::thread::spawn(move || -> Result<Option<String>, String> {
+        let mut file_buf = vec![0u16; 1024];
+        for (i, unit) in safe_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[i] = unit;
+        }
+        let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
+        let title = to_wide_null("Save attachment");
+        let ext_opt = Path::new(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(to_wide_null);
 
-    unsafe {
-        let mut ofn: win_ffi::OPENFILENAMEW = std::mem::zeroed();
-        ofn.l_struct_size = std::mem::size_of::<win_ffi::OPENFILENAMEW>() as u32;
-        ofn.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
-        ofn.lpstr_filter = filter.as_ptr();
-        ofn.n_filter_index = 1;
-        ofn.lpstr_file = file_buf.as_mut_ptr();
-        ofn.n_max_file = file_buf.len() as u32;
-        ofn.lpstr_title = title.as_ptr();
-        ofn.flags =
-            win_ffi::OFN_OVERWRITEPROMPT | win_ffi::OFN_PATHMUSTEXIST | win_ffi::OFN_NOCHANGEDIR;
-        if let Some(ref ext) = ext_opt {
-            ofn.lpstr_def_ext = ext.as_ptr();
-        }
-        let ok = win_ffi::GetSaveFileNameW(&mut ofn);
-        if ok == 0 {
-            return Ok(None);
-        }
-        let path = from_wide_buf(&file_buf);
-        if path.trim().is_empty() {
-            Ok(None)
-        } else {
-            let validated = validate_local_abs_path(&path)?;
-            if has_reparse_point_in_chain(&validated) {
-                return Err("Saving through links or junctions is not allowed.".to_string());
+        unsafe {
+            let hr =
+                win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
+            let should_uninit = hr >= 0;
+            let mut ofn: win_ffi::OPENFILENAMEW = std::mem::zeroed();
+            ofn.l_struct_size = std::mem::size_of::<win_ffi::OPENFILENAMEW>() as u32;
+            ofn.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
+            ofn.lpstr_filter = filter.as_ptr();
+            ofn.n_filter_index = 1;
+            ofn.lpstr_file = file_buf.as_mut_ptr();
+            ofn.n_max_file = file_buf.len() as u32;
+            ofn.lpstr_title = title.as_ptr();
+            ofn.flags = win_ffi::OFN_OVERWRITEPROMPT
+                | win_ffi::OFN_PATHMUSTEXIST
+                | win_ffi::OFN_NOCHANGEDIR
+                | win_ffi::OFN_NODEREFERENCELINKS
+                | win_ffi::OFN_DONTADDTORECENT;
+            if let Some(ref ext) = ext_opt {
+                ofn.lpstr_def_ext = ext.as_ptr();
             }
-            if let Ok(mut state) = allowlists().lock() {
-                ensure_allowlists_loaded(&mut state);
-                state.pending_save_paths.insert(normalize_key(&validated));
+            let ok = win_ffi::GetSaveFileNameW(&mut ofn);
+            let result = if ok == 0 {
+                Ok(None)
+            } else {
+                let path = from_wide_buf(&file_buf);
+                if path.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    let validated = validate_local_abs_path(&path)?;
+                    if has_reparse_point_in_chain(&validated) {
+                        return Err("Saving through links or junctions is not allowed.".to_string());
+                    }
+                    if let Ok(mut state) = allowlists().lock() {
+                        ensure_allowlists_loaded(&mut state);
+                        state.pending_save_paths.insert(normalize_key(&validated));
+                    }
+                    Ok(Some(validated.to_string_lossy().to_string()))
+                }
+            };
+            if should_uninit {
+                win_ffi::CoUninitialize();
             }
-            Ok(Some(validated.to_string_lossy().to_string()))
+            result
         }
-    }
+    });
+    handle
+        .join()
+        .map_err(|_| "Could not open save dialog. Please try again.".to_string())?
 }
 
 #[cfg(target_os = "windows")]
@@ -782,6 +927,9 @@ pub fn save_bytes_to_path(path: &str, data_base64: &str) -> Result<String, Strin
             eprintln!("[NexusDownloads] create_dir_all failed: {e}");
             return Err("Could not create destination folder.".to_string());
         }
+    }
+    if has_reparse_point_in_chain(&dest) {
+        return Err("Saving through links or junctions is not allowed.".to_string());
     }
     if let Err(e) = fs::write(&dest, &bytes) {
         restore_permit();
@@ -925,7 +1073,12 @@ mod tests {
         assert_eq!(sanitize_filename("con.png"), "_con.png");
         assert_eq!(sanitize_filename("LPT1.tar.gz"), "_LPT1.tar.gz");
         assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("COM\u{00B9}.txt"), "_COM\u{00B9}.txt");
         assert_eq!(sanitize_filename("invoice\u{202E}fdp.bat"), "invoicefdp.bat");
+        let long_trick = format!("{}.exe.pdf", "a".repeat(116));
+        let sanitized = sanitize_filename(&long_trick);
+        assert!(sanitized.ends_with(".pdf"), "expected .pdf extension preserved, got {sanitized}");
+        assert!(sanitized.chars().count() <= 120);
     }
 
     #[test]
@@ -944,6 +1097,9 @@ mod tests {
         assert!(is_blocked_open_extension(Path::new("app.msixbundle")));
         assert!(is_blocked_open_extension(Path::new("help.chm")));
         assert!(is_blocked_open_extension(Path::new("link.url")));
+        assert!(is_blocked_open_extension(Path::new("clickonce.appref-ms")));
+        assert!(is_blocked_open_extension(Path::new("addin.wll")));
+        assert!(is_blocked_open_extension(Path::new("note.onepkg")));
         assert!(!is_blocked_open_extension(Path::new("C:\\tmp\\photo.png")));
         assert!(!is_blocked_open_extension(Path::new("C:\\tmp\\notes.pdf")));
     }

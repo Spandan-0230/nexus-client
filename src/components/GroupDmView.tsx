@@ -62,6 +62,7 @@ import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
   bumpOutboxRetry,
   enqueueOutboxMessage,
+  isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
 } from "../services/offlineOutbox";
@@ -658,17 +659,21 @@ export function GroupDmView({
           setError(null);
         }
         const confirmed = new Set(list.map((m) => m.id));
+        const confirmedOutboxIds: string[] = [];
         setOptimisticMsgs((prev) => {
           const remaining: GroupMessage[] = [];
           for (const o of prev) {
             if (confirmed.has(o.id)) {
-              void removeOutboxMessage(myUid, o.id).catch(() => undefined);
+              confirmedOutboxIds.push(o.id);
             } else {
               remaining.push(o);
             }
           }
           return remaining.length === prev.length ? prev : remaining;
         });
+        for (const oid of confirmedOutboxIds) {
+          void removeOutboxMessage(myUid, oid).catch(() => undefined);
+        }
         const curGroup = groupRef.current;
         const newestMsg = list.length > 0 ? list[list.length - 1] : null;
         if (curGroup.myWrappedKey && !groupLoadErrorRef.current && !list.some((m) => m.deliveryStatus === "sending")) {
@@ -751,7 +756,12 @@ export function GroupDmView({
   useEffect(() => {
     if (!focusMessageId) return;
     const idx = mergedMessages.findIndex((m) => m.id === focusMessageId);
-    if (idx === -1) return;
+    if (idx === -1) {
+      if (!loading && !error) {
+        onFocusHandled?.();
+      }
+      return;
+    }
     if (searchOpen || filterMode !== "all") {
       setSearchOpen(false);
       setSearchQuery("");
@@ -771,6 +781,28 @@ export function GroupDmView({
       onFocusHandled?.();
     }
   }, [focusMessageId, mergedMessages, visibleLimit, searchOpen, filterMode, onFocusHandled]);
+
+  const jumpToMessage = useCallback(
+    (id: string) => {
+      const idx = mergedMessages.findIndex((m) => m.id === id);
+      if (idx === -1) return;
+      const needed = mergedMessages.length - idx;
+      if (needed > visibleLimit) {
+        setVisibleLimit(needed + 20);
+        window.setTimeout(() => {
+          const delayedEl = document.getElementById(`grp-msg-${id}`);
+          delayedEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 60);
+      } else {
+        const el = document.getElementById(`grp-msg-${id}`);
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      setHighlightedId(id);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+    },
+    [mergedMessages, visibleLimit]
+  );
 
   useEffect(() => {
     return () => {
@@ -907,7 +939,9 @@ export function GroupDmView({
     : [];
 
   const deletableSelected = selectedMessages.filter(
-    (m) => (m.authorUid === myUid || isCreator) && isSyncedMsg(m)
+    (m) =>
+      (m.authorUid === myUid || isCreator) &&
+      (isSyncedMsg(m) || (m.authorUid === myUid && m.deliveryStatus === "error"))
   );
 
   const buildSelectedBundleText = () => {
@@ -1464,6 +1498,10 @@ export function GroupDmView({
         ]);
         emitUiHint("Queued offline", "Will retry automatically when online.", "warning");
       } else {
+        if (isPermanentOutboxError(err)) {
+          await removeOutboxMessage(myUid, clientMessageId).catch(() => undefined);
+          setOptimisticMsgs((prev) => prev.filter((x) => x.id !== clientMessageId));
+        }
         if (!retryMsg && textOverride === undefined) {
           setDraft((cur) => cur || prevDraft);
           setReplyTarget((cur) => cur ?? prevReply);
@@ -2150,7 +2188,16 @@ export function GroupDmView({
                       className={`dash-dm-row dash-fdm-flat-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${msg.replyTo ? "has-reply" : ""} ${status === "sending" ? "is-sending" : ""} ${status === "error" ? "is-error" : ""}`}
                     >
                       {msg.replyTo && (
-                        <div className="dash-reply-row">
+                        <button
+                          type="button"
+                          className="dash-reply-row"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (msg.replyTo?.id) {
+                              jumpToMessage(msg.replyTo.id);
+                            }
+                          }}
+                        >
                           <span className="dash-reply-spline" aria-hidden="true" />
                           <CornerUpLeft size={11} strokeWidth={2} className="dash-reply-arrow" />
                           <span className="dash-reply-label">
@@ -2158,7 +2205,7 @@ export function GroupDmView({
                             <span className="dash-reply-dot">·</span>
                             <span className="dash-reply-snippet">{msg.replyTo.snippet}</span>
                           </span>
-                        </div>
+                        </button>
                       )}
 
                       <div className="dash-dm-row-main">

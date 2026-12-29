@@ -177,7 +177,7 @@ export function AvatarCropModal({
     const next = clampOffset(
       dragRef.current.origX + (e.clientX - dragRef.current.startX),
       dragRef.current.origY + (e.clientY - dragRef.current.startY),
-      zoom
+      zoomRef.current
     );
     setOffset(next);
   };

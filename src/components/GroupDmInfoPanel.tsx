@@ -209,7 +209,10 @@ export function GroupDmInfoPanel({
   const addableFriends = useMemo(
     () =>
       friends.filter(
-        (f) => f.status === "accepted" && !group.memberUids.includes(f.peerUid)
+        (f) =>
+          f.status === "accepted" &&
+          f.peerProfile?.deleted !== true &&
+          !group.memberUids.includes(f.peerUid)
       ),
     [friends, group.memberUids]
   );
@@ -228,7 +231,16 @@ export function GroupDmInfoPanel({
       .sort((a, b) => (presenceByUid[b]?.lastSeenAt ?? 0) - (presenceByUid[a]?.lastSeenAt ?? 0));
   }, [group.memberUids, myUid, presenceByUid, privacyPrefs.shareLastSeen]);
 
+  useEffect(() => {
+    if (!isCreator) {
+      setAddingMember(false);
+      setPendingRemoveUid(null);
+      setConfirmDeleteGroup(false);
+    }
+  }, [isCreator]);
+
   const handleSaveName = async () => {
+    const targetGroupId = group.id;
     const clean = nameDraft.trim().slice(0, 48);
     if (!clean || clean === group.name) {
       setEditingName(false);
@@ -237,13 +249,15 @@ export function GroupDmInfoPanel({
     }
     setNameBusy(true);
     try {
-      await renameGroup(group.id, clean);
+      await renameGroup(targetGroupId, clean);
+      if (activeGroupIdRef.current !== targetGroupId) return;
       setEditingName(false);
       emitUiHint("Group renamed", clean);
     } catch (err) {
+      if (activeGroupIdRef.current !== targetGroupId) return;
       emitUiHint("Rename failed", toUserErrorMessage(err, "Could not rename group."), "warning");
     } finally {
-      setNameBusy(false);
+      if (activeGroupIdRef.current === targetGroupId) setNameBusy(false);
     }
   };
 
@@ -618,8 +632,12 @@ export function GroupDmInfoPanel({
                 <button
                   type="button"
                   className="dash-inline-delete-btn"
-                  disabled={memberBusy === pendingRemoveUid}
+                  disabled={memberBusy === pendingRemoveUid || group.memberUids.length <= 2}
                   onClick={() => {
+                    if (group.memberUids.length <= 2) {
+                      setPendingRemoveUid(null);
+                      return;
+                    }
                     const targetGroupId = group.id;
                     const targetUid = pendingRemoveUid;
                     const targetLabel = memberIdentity(targetUid).label;

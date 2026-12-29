@@ -385,6 +385,8 @@ registerLogoutHook(() => {
   cachedPrefs = null;
   notifiedIdsQueue.length = 0;
   notifiedIdSet.clear();
+  clearDeliveredGroupNotifMemory();
+  bufferedDmDeliveredEntries.length = 0;
   if (audioCtx) {
     const ctxToClose = audioCtx;
     audioCtx = null;
@@ -620,7 +622,15 @@ export function getNotificationPermissionState():
   const androidBridge = getAndroidBridge();
   if (androidBridge?.hasNotificationPermission) {
     try {
-      return androidBridge.hasNotificationPermission() ? "granted" : "default";
+      if (androidBridge.hasNotificationPermission()) return "granted";
+      try {
+        if (typeof localStorage !== "undefined" && localStorage.getItem("nexus_android_notif_asked_v1") === "1") {
+          return "denied";
+        }
+      } catch {
+        // ignore storage errors
+      }
+      return "default";
     } catch {
       return "default";
     }
@@ -711,6 +721,14 @@ export async function requestNotificationPermission(): Promise<
         settled = true;
         window.clearTimeout(timer);
         const detail = (event as CustomEvent<{ granted?: boolean }>).detail;
+        try {
+          if (typeof localStorage !== "undefined") {
+            if (detail?.granted) localStorage.removeItem("nexus_android_notif_asked_v1");
+            else localStorage.setItem("nexus_android_notif_asked_v1", "1");
+          }
+        } catch {
+          // ignore storage errors
+        }
         resolve(detail?.granted ? "granted" : "denied");
       };
       const timer = window.setTimeout(() => {
@@ -1124,4 +1142,142 @@ export function notifyIncomingGroupMessage(
     isInitialSnapshot: input.isInitialSnapshot,
     isConversationMutedRemote: input.isGroupMutedRemote,
   });
+}
+
+// Shared persistent Android FCM -> JS watermark handoff for Group DMs (fixes M26 double alerts).
+const GRP_DELIVERED_PREFIX = "nexus_grp_delivered_v1:";
+const GRP_DELIVERED_MAX_KEYS = 200;
+
+interface StoredGroupDeliveredState {
+  keys: string[];
+  lastAtByGroup: Record<string, number>;
+}
+
+let cachedGrpDeliveredUid: string | null = null;
+let cachedGrpDeliveredState: StoredGroupDeliveredState | null = null;
+
+function clearDeliveredGroupNotifMemory(): void {
+  cachedGrpDeliveredUid = null;
+  cachedGrpDeliveredState = null;
+}
+
+function loadGroupDeliveredState(uid: string): StoredGroupDeliveredState {
+  if (cachedGrpDeliveredUid === uid && cachedGrpDeliveredState) {
+    return cachedGrpDeliveredState;
+  }
+  let state: StoredGroupDeliveredState = { keys: [], lastAtByGroup: {} };
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(`${GRP_DELIVERED_PREFIX}${uid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<StoredGroupDeliveredState>;
+        state = {
+          keys: Array.isArray(parsed.keys) ? parsed.keys.filter((k) => typeof k === "string").slice(-GRP_DELIVERED_MAX_KEYS) : [],
+          lastAtByGroup:
+            parsed.lastAtByGroup && typeof parsed.lastAtByGroup === "object"
+              ? (parsed.lastAtByGroup as Record<string, number>)
+              : {},
+        };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  cachedGrpDeliveredUid = uid;
+  cachedGrpDeliveredState = state;
+  return state;
+}
+
+function saveGroupDeliveredState(uid: string, state: StoredGroupDeliveredState): void {
+  cachedGrpDeliveredUid = uid;
+  cachedGrpDeliveredState = state;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(`${GRP_DELIVERED_PREFIX}${uid}`, JSON.stringify(state));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function recordDeliveredGroupNotif(
+  uid: string,
+  groupId: string,
+  notifKey: string,
+  sentAtMs: number
+): void {
+  if (!uid) return;
+  const state = loadGroupDeliveredState(uid);
+  let dirty = false;
+  if (notifKey && !state.keys.includes(notifKey)) {
+    state.keys.push(notifKey);
+    if (state.keys.length > GRP_DELIVERED_MAX_KEYS) {
+      state.keys = state.keys.slice(-GRP_DELIVERED_MAX_KEYS);
+    }
+    dirty = true;
+  }
+  if (groupId && sentAtMs > (state.lastAtByGroup[groupId] ?? 0)) {
+    state.lastAtByGroup[groupId] = sentAtMs;
+    dirty = true;
+  }
+  if (dirty) saveGroupDeliveredState(uid, state);
+}
+
+export function isGroupNotifAlreadyDelivered(
+  uid: string,
+  groupId: string,
+  messageId: string,
+  sentAtMs: number
+): boolean {
+  if (!uid) return false;
+  const state = loadGroupDeliveredState(uid);
+  const fullKey = messageId ? `${groupId}:${messageId}` : "";
+  if (fullKey && state.keys.includes(fullKey)) return true;
+  const wm = state.lastAtByGroup[groupId] ?? 0;
+  return wm > 0 && sentAtMs > 0 && sentAtMs <= wm;
+}
+
+export function drainAndroidDeliveredGroupNotifs(uid: string): void {
+  if (!uid) return;
+  const bridge = getAndroidBridge() as (AndroidNotificationBridge & { consumeDeliveredNotifIds?: () => string }) | null;
+  if (!bridge?.consumeDeliveredNotifIds) return;
+  try {
+    const raw = bridge.consumeDeliveredNotifIds();
+    if (!raw || raw === "[]") return;
+    const arr = JSON.parse(raw) as Array<{ k?: string; c?: string; cat?: string; t?: number }>;
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    // Dispatch through a custom window event so dmService (if mounted) also records DM/req IDs
+    // without losing them when subscribeGroups drains first.
+    const dmEntries: Array<{ k?: string; c?: string; cat?: string; t?: number }> = [];
+    for (const item of arr) {
+      if (item?.cat === "group_message") {
+        recordDeliveredGroupNotif(
+          uid,
+          typeof item.c === "string" ? item.c : "",
+          typeof item.k === "string" ? item.k : "",
+          typeof item.t === "number" && item.t > 0 ? item.t : 0
+        );
+      } else {
+        dmEntries.push(item);
+      }
+    }
+    if (dmEntries.length > 0 && typeof window !== "undefined") {
+      bufferedDmDeliveredEntries.push(...dmEntries);
+      if (bufferedDmDeliveredEntries.length > 200) {
+        bufferedDmDeliveredEntries.splice(0, bufferedDmDeliveredEntries.length - 200);
+      }
+    }
+  } catch {
+    // ignore malformed bridge JSON
+  }
+}
+
+const bufferedDmDeliveredEntries: Array<{ k?: string; c?: string; cat?: string; t?: number }> = [];
+
+export function consumeBufferedAndroidDeliveredDmEntries(
+  uid: string
+): Array<{ k?: string; c?: string; cat?: string; t?: number }> {
+  drainAndroidDeliveredGroupNotifs(uid);
+  if (bufferedDmDeliveredEntries.length === 0) return [];
+  return bufferedDmDeliveredEntries.splice(0, bufferedDmDeliveredEntries.length);
 }

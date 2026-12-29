@@ -89,9 +89,13 @@ export function useThreadReactions(
           for (const d of snap.docs) {
             const raw = d.data()?.emojis;
             if (Array.isArray(raw)) {
-              const clean = raw
-                .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-                .slice(0, 6);
+              const clean = Array.from(
+                new Set(
+                  raw
+                    .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+                    .map((x) => x.trim())
+                )
+              ).slice(0, 6);
               if (clean.length > 0) users[d.id] = clean;
             }
           }

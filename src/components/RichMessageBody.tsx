@@ -5,6 +5,7 @@ import { LinkPreviewCard } from "./LinkPreviewCard";
 interface RichMessageBodyProps {
   text: string;
   forceRaw?: boolean;
+  disableLinkPreviews?: boolean;
 }
 
 interface CodeBlockCardProps {
@@ -264,8 +265,19 @@ function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
       nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
     } else if (token.startsWith("http://") || token.startsWith("https://")) {
       const urlMatch = token.match(/^(.*?)([.,;:!?)]*)$/);
-      const cleanUrl = urlMatch ? urlMatch[1] : token;
-      const trailing = urlMatch ? urlMatch[2] : "";
+      let cleanUrl = urlMatch ? urlMatch[1] : token;
+      let trailing = urlMatch ? urlMatch[2] : "";
+      // Keep balanced closing parentheses in URLs such as Wikipedia links.
+      while (trailing.startsWith(")")) {
+        const openCount = (cleanUrl.match(/\(/g) || []).length;
+        const closeCount = (cleanUrl.match(/\)/g) || []).length;
+        if (closeCount < openCount) {
+          cleanUrl += ")";
+          trailing = trailing.slice(1);
+        } else {
+          break;
+        }
+      }
       nodes.push(
         <span key={key}>
           <a href={cleanUrl} target="_blank" rel="noopener noreferrer" className="dash-dm-link">
@@ -469,7 +481,11 @@ function renderMarkdownBlocks(rawText: string, keyPrefix: string): ReactNode[] {
   return blocks;
 }
 
-export function RichMessageBody({ text, forceRaw = false }: RichMessageBodyProps) {
+export function RichMessageBody({
+  text,
+  forceRaw = false,
+  disableLinkPreviews = false,
+}: RichMessageBodyProps) {
   const [preferPlain, setPreferPlain] = useState(forceRaw);
 
   useEffect(() => {
@@ -544,7 +560,7 @@ export function RichMessageBody({ text, forceRaw = false }: RichMessageBodyProps
   return (
     <div className="rich-body">
       {segments}
-      <LinkPreviewCard text={previewText} />
+      {!disableLinkPreviews && <LinkPreviewCard text={previewText} />}
     </div>
   );
 }

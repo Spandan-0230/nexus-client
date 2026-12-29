@@ -57,6 +57,14 @@ service cloud.firestore {
     //     - createdAt: timestamp (required, immutable — updates disabled)
     //     - updatedAt: timestamp (required, immutable — updates disabled)
     //
+    // Subcollection: users/{uid}/settings
+    // Document ID: {docId} (strictly 'privacy')
+    // Fields:
+    //   - readReceiptsEnabled: bool (required)
+    //   - typingIndicatorsEnabled: bool (required)
+    //   - shareLastSeen: bool (required)
+    //   - updatedAt: timestamp (required, must equal request.time)
+    //
     // Subcollection: users/{uid}/dm_prefs
     // Document ID: {convId} (3..257 chars)
     // Fields:
@@ -225,7 +233,8 @@ service cloud.firestore {
     //   - name: string (required, 1..48 chars)
     //   - creatorUid: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
     //   - memberUids: list<string> (required, 2..5 unique UIDs 1..128 chars; creator in memberUids on create;
-    //       creator may add/remove members while staying in memberUids; non-creator may remove only self)
+    //       creator may add/remove members while staying in memberUids, or shrink legacy >5-member groups
+    //       up to 19 remaining members; non-creator may remove only self)
     //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly;
     //       { v: 1, alg: 'AES-GCM-256', iv: 16 chars [12-byte Base64], ct: 16..1024, fromUid: string 1..128 };
     //       on create and for newly added/modified entries on update, fromUid must equal request.auth.uid)
@@ -664,8 +673,7 @@ service cloud.firestore {
              data.ct is string &&
              data.ct.size() >= 16 &&
              data.ct.size() <= 200000 &&
-             data.clientUpdatedAt is int &&
-             data.clientUpdatedAt >= 0 &&
+             isValidBoundedEpochMs(data.clientUpdatedAt) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -751,7 +759,24 @@ service cloud.firestore {
              data.uid == userId &&
              data.uid == request.auth.uid &&
              data.online is bool &&
-             data.lastSeenAt is timestamp;
+             data.lastSeenAt is timestamp &&
+             data.lastSeenAt == request.time;
+    }
+
+    function isValidPrivacySettings(data) {
+      let allowedFields = [
+        'readReceiptsEnabled',
+        'typingIndicatorsEnabled',
+        'shareLastSeen',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.readReceiptsEnabled is bool &&
+             data.typingIndicatorsEnabled is bool &&
+             data.shareLastSeen is bool &&
+             data.updatedAt is timestamp &&
+             data.updatedAt == request.time;
     }
 
     function isValidVaultIdentity(data) {
@@ -1065,7 +1090,7 @@ service cloud.firestore {
     }
 
     function isValidConversationFieldsUpdate(data, parts, affected) {
-      return (!('lastMessageAt' in affected) || (data.lastMessageAt is int && data.lastMessageAt >= 0)) &&
+      return (!('lastMessageAt' in affected) || isValidBoundedEpochMs(data.lastMessageAt)) &&
              (!('lastMessageId' in affected) || data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
              (!('lastMessageSenderUid' in affected) || data.lastMessageSenderUid == null || (data.lastMessageSenderUid is string && data.lastMessageSenderUid in parts)) &&
              (!('lastMessagePreview' in affected) || data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview));
@@ -1153,9 +1178,8 @@ service cloud.firestore {
              data.authorUid.size() >= 1 &&
              data.authorUid.size() <= 128 &&
              data.pinned is bool &&
-             (data.editedAt == null || (data.editedAt is int && data.editedAt >= 0)) &&
-             data.clientUpdatedAt is int &&
-             data.clientUpdatedAt >= 0 &&
+             (data.editedAt == null || isValidBoundedEpochMs(data.editedAt)) &&
+             isValidBoundedEpochMs(data.clientUpdatedAt) &&
              data.createdAt is timestamp &&
              data.updatedAt is timestamp;
     }
@@ -1177,7 +1201,8 @@ service cloud.firestore {
              data.ct is string &&
              data.ct.size() >= 1 &&
              data.ct.size() <= 850000 &&
-             data.createdAt is timestamp;
+             data.createdAt is timestamp &&
+             data.createdAt == request.time;
     }
 
     function isValidDmMedia(data) {
@@ -1305,9 +1330,26 @@ service cloud.firestore {
              isValidUidStr(env.fromUid);
     }
 
-    function isValidCreatorGroupKeyEnvelope(env, uid) {
-      return isValidGroupKeyEnvelope(env) &&
+    // Validates a creator-attributed group key envelope using a pre-allocated field list
+    // to keep legacy >5-member shrink rotations well under Firestore's 1,000-expression limit.
+    // Note: equality with string literal 'AES-GCM-256' and request.auth.uid enforces string type in CEL.
+    function isValidCreatorGroupKeyEnvelopeWithFields(env, uid, envFields) {
+      return env is map &&
+             env.size() == 5 &&
+             env.keys().hasOnly(envFields) &&
+             env.v is int &&
+             env.v == 1 &&
+             env.alg == 'AES-GCM-256' &&
+             env.iv is string &&
+             env.iv.size() == 16 &&
+             env.ct is string &&
+             env.ct.size() >= 16 &&
+             env.ct.size() <= 1024 &&
              env.fromUid == uid;
+    }
+
+    function isValidCreatorGroupKeyEnvelope(env, uid) {
+      return isValidCreatorGroupKeyEnvelopeWithFields(env, uid, ['v', 'alg', 'iv', 'ct', 'fromUid']);
     }
 
     // On group create, every memberKey entry (2..5 items matching memberUids) must be valid
@@ -1321,19 +1363,41 @@ service cloud.firestore {
              (n < 5 || isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[4]], uid));
     }
 
+    function isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, idx, uid, envFields) {
+      let m = memberUids[idx];
+      return !(m in changedOrAdded) ||
+             isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m], uid, envFields);
+    }
+
+    function hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, start, uid, envFields) {
+      return isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start, uid, envFields) &&
+             (n <= start + 1 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 1, uid, envFields)) &&
+             (n <= start + 2 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 2, uid, envFields)) &&
+             (n <= start + 3 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 3, uid, envFields)) &&
+             (n <= start + 4 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 4, uid, envFields));
+    }
+
     // On creator membership update, newly added or modified memberKey entries must be valid
     // with fromUid == uid; unchanged pre-existing entries (including legacy groups) stay valid.
-    function hasValidUpdatedMemberKeys(newKeys, prevKeys, memberUids, uid) {
+    // Supports up to 19 entries strictly when shrinking legacy >5-member groups (previous cap was 20),
+    // while group creation and member additions remain strictly capped at 5 via maxMembers.
+    function hasValidUpdatedMemberKeys(newKeys, prevKeys, memberUids, uid, maxMembers) {
       let mkDiff = newKeys.diff(prevKeys);
       let changedOrAdded = mkDiff.addedKeys().union(mkDiff.changedKeys());
       let n = memberUids.size();
+      let envFields = ['v', 'alg', 'iv', 'ct', 'fromUid'];
       return changedOrAdded.size() == 0 || (
-               n <= 5 &&
-               (!(memberUids[0] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[0]], uid)) &&
-               (!(memberUids[1] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[1]], uid)) &&
-               (n < 3 || !(memberUids[2] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[2]], uid)) &&
-               (n < 4 || !(memberUids[3] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[3]], uid)) &&
-               (n < 5 || !(memberUids[4] in changedOrAdded) || isValidCreatorGroupKeyEnvelope(newKeys[memberUids[4]], uid))
+               n <= maxMembers &&
+               n <= 19 &&
+               hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 0, uid, envFields) &&
+               (n <= 5 || hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 5, uid, envFields)) &&
+               (n <= 10 || hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 10, uid, envFields)) &&
+               (n <= 15 || (
+                 isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 15, uid, envFields) &&
+                 (n <= 16 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 16, uid, envFields)) &&
+                 (n <= 17 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 17, uid, envFields)) &&
+                 (n <= 18 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 18, uid, envFields))
+               ))
              );
     }
 
@@ -1508,8 +1572,7 @@ service cloud.firestore {
                   'lastMessagePreview',
                   'updatedAt'
                 ]) &&
-                data.lastMessageAt is int &&
-                data.lastMessageAt >= 0 &&
+                isValidBoundedEpochMs(data.lastMessageAt) &&
                 (data.lastMessageId == null || isValidMsgId(data.lastMessageId)) &&
                 (data.lastMessageSenderUid == null || isValidUidStr(data.lastMessageSenderUid)) &&
                 (data.lastMessagePreview == null || isValidPreviewEnvelope(data.lastMessagePreview)) &&
@@ -1552,7 +1615,15 @@ service cloud.firestore {
                   data.memberKeys.size() == data.memberUids.size() &&
                   data.memberKeys.keys().hasAll(data.memberUids) &&
                   isValidGroupKeyEnvelope(data.memberKeys[uid]) &&
-                  hasValidUpdatedMemberKeys(data.memberKeys, prev.memberKeys, data.memberUids, uid))) &&
+                  hasValidUpdatedMemberKeys(
+                    data.memberKeys,
+                    prev.memberKeys,
+                    data.memberUids,
+                    uid,
+                    (data.memberUids.size() < prev.memberUids.size() && prev.memberUids.size() > 5)
+                      ? prev.memberUids.size() - 1
+                      : 5
+                  ))) &&
                 isValidGroupStateMapsPruned(data, prev, affected, false, uid))
              );
     }
@@ -1568,6 +1639,7 @@ service cloud.firestore {
 
       allow create: if isOwner(uid) &&
                       uidUnchanged() &&
+                      request.resource.data.createdAt == request.time &&
                       isValidUser(request.resource.data, uid) &&
                       (!('email' in request.auth.token) ||
                        !(request.auth.token.email is string) ||
@@ -1607,6 +1679,18 @@ service cloud.firestore {
                     );
 
       allow delete: if isOwner(uid) && docId in ['meta', 'keywrap', 'recovery', 'identity'];
+    }
+
+    // Owner-only private cross-device privacy settings (strictly docId == 'privacy')
+    match /users/{uid}/settings/{docId} {
+      allow get: if isOwner(uid) && docId == 'privacy';
+      allow list: if false;
+
+      allow create, update: if isOwner(uid) &&
+                              docId == 'privacy' &&
+                              isValidPrivacySettings(request.resource.data);
+
+      allow delete: if isOwner(uid) && docId == 'privacy';
     }
 
     // Owner-only per-conversation DM preferences (muted/pinned/hidden)
@@ -1657,6 +1741,7 @@ service cloud.firestore {
       allow create: if isOwner(uid) &&
                       msgId.size() >= 1 &&
                       msgId.size() <= 128 &&
+                      request.resource.data.createdAt == request.time &&
                       isValidSelfMessage(request.resource.data);
 
       allow update: if isOwner(uid) &&
@@ -1676,6 +1761,7 @@ service cloud.firestore {
       allow create: if isOwner(uid) &&
                       mediaId.size() >= 1 &&
                       mediaId.size() <= 128 &&
+                      request.resource.data.createdAt == request.time &&
                       isValidSelfMedia(request.resource.data);
 
       allow update: if isOwner(uid) &&
@@ -1685,6 +1771,7 @@ service cloud.firestore {
                       request.resource.data.chunkCount == resource.data.chunkCount &&
                       request.resource.data.byteSize == resource.data.byteSize &&
                       request.resource.data.createdAt == resource.data.createdAt &&
+                      !(resource.data.complete == true && request.resource.data.complete == false) &&
                       isValidSelfMedia(request.resource.data);
 
       allow delete: if isOwner(uid);
@@ -1724,6 +1811,7 @@ service cloud.firestore {
                       !exists(/databases/$(database)/documents/usernames/$(usernameLower)) &&
                       usernameLower.matches('^[a-z0-9_]{3,20}$') &&
                       uidUnchanged() &&
+                      request.resource.data.createdAt == request.time &&
                       isValidUsernameIndex(request.resource.data);
 
       allow update: if false;
@@ -1775,6 +1863,7 @@ service cloud.firestore {
 
       allow create: if isAuthenticated() &&
                       isParticipantInConvId(convId) &&
+                      request.resource.data.createdAt == request.time &&
                       isValidConversation(request.resource.data, convId) &&
                       isValidConversationCreateState(request.resource.data);
 
@@ -1795,6 +1884,7 @@ service cloud.firestore {
                         request.resource.data.authorUid == request.auth.uid &&
                         request.resource.data.pinned == false &&
                         request.resource.data.editedAt == null &&
+                        request.resource.data.createdAt == request.time &&
                         isValidDmMessage(request.resource.data);
 
         allow update: if isConvOpenForMessages(convId) &&
@@ -1839,6 +1929,7 @@ service cloud.firestore {
         allow create: if isConvOpenForMessages(convId) &&
                         isValidMsgId(mediaId) &&
                         request.resource.data.uploaderUid == request.auth.uid &&
+                        request.resource.data.createdAt == request.time &&
                         isValidDmMedia(request.resource.data);
 
         allow update: if isConvOpenForMessages(convId) &&
@@ -1849,6 +1940,7 @@ service cloud.firestore {
                         request.resource.data.chunkCount == resource.data.chunkCount &&
                         request.resource.data.byteSize == resource.data.byteSize &&
                         request.resource.data.createdAt == resource.data.createdAt &&
+                        !(resource.data.complete == true && request.resource.data.complete == false) &&
                         isValidDmMedia(request.resource.data);
 
         allow delete: if isConvParticipant(convId) &&
@@ -1882,6 +1974,7 @@ service cloud.firestore {
                       isValidGroupId(groupId) &&
                       request.resource.data.creatorUid == request.auth.uid &&
                       request.auth.uid in request.resource.data.memberUids &&
+                      request.resource.data.createdAt == request.time &&
                       isValidGroup(request.resource.data, groupId) &&
                       isValidBoundedEpochMs(request.resource.data.lastMessageAt) &&
                       request.resource.data.lastMessageId == null &&
@@ -1917,6 +2010,7 @@ service cloud.firestore {
                         request.resource.data.authorUid == request.auth.uid &&
                         request.resource.data.pinned == false &&
                         request.resource.data.editedAt == null &&
+                        request.resource.data.createdAt == request.time &&
                         isValidDmMessage(request.resource.data);
 
         allow update: if isAuthenticated() &&
@@ -1969,6 +2063,7 @@ service cloud.firestore {
                         isGroupMember(groupId) &&
                         isValidMsgId(mediaId) &&
                         request.resource.data.uploaderUid == request.auth.uid &&
+                        request.resource.data.createdAt == request.time &&
                         isValidDmMedia(request.resource.data);
 
         allow update: if isAuthenticated() &&
@@ -1980,6 +2075,7 @@ service cloud.firestore {
                         request.resource.data.chunkCount == resource.data.chunkCount &&
                         request.resource.data.byteSize == resource.data.byteSize &&
                         request.resource.data.createdAt == resource.data.createdAt &&
+                        !(resource.data.complete == true && request.resource.data.complete == false) &&
                         isValidDmMedia(request.resource.data);
 
         allow delete: if isAuthenticated() &&

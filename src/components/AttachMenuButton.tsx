@@ -268,9 +268,14 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
       }
     };
     window.addEventListener("nexus-camera-photo", onNativePhoto);
+    const onNativeCancel = () => {
+      awaitingNativeCamRef.current = false;
+    };
+    window.addEventListener("nexus-camera-cancelled", onNativeCancel);
     return () => {
       awaitingNativeCamRef.current = false;
       window.removeEventListener("nexus-camera-photo", onNativePhoto);
+      window.removeEventListener("nexus-camera-cancelled", onNativeCancel);
     };
   }, [onAddFiles, onError]);
 
@@ -289,8 +294,13 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
     const bridge = (window as unknown as { NexusAndroidAuth?: NativeCameraBridge }).NexusAndroidAuth;
     if (bridge?.captureCameraPhoto) {
       awaitingNativeCamRef.current = true;
-      const started = bridge.captureCameraPhoto();
-      if (!started) {
+      try {
+        const started = bridge.captureCameraPhoto();
+        if (!started) {
+          awaitingNativeCamRef.current = false;
+          onError?.("Could not open camera.");
+        }
+      } catch {
         awaitingNativeCamRef.current = false;
         onError?.("Could not open camera.");
       }

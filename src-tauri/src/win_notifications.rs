@@ -217,14 +217,21 @@ fn write_hkcu_aumid(app_icon_path: &Path) -> Result<(), String> {
     res
 }
 
+fn badge_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Ensures the Nexus AUMID is set on the current process and registered under HKCU
 /// (zero admin privileges, zero PowerShell). Returns the cached 256×256 app icon path.
 pub fn ensure_identity() -> Result<PathBuf, String> {
-    if let Ok(guard) = identity_cache().lock() {
-        if let Some(ref cached) = *guard {
-            if cached.exists() {
-                return Ok(cached.clone());
-            }
+    let _guard = identity_cache()
+        .lock()
+        .map_err(|_| "Notification lock unavailable.".to_string())?;
+    let mut cached_ref = _guard;
+    if let Some(ref cached) = *cached_ref {
+        if cached.exists() {
+            return Ok(cached.clone());
         }
     }
     let root = notif_root_dir()?;
@@ -235,20 +242,28 @@ pub fn ensure_identity() -> Result<PathBuf, String> {
             .unwrap_or(true)
     {
         let png_bytes = render_nexus_icon_png(256)?;
-        fs::write(&icon_path, png_bytes).map_err(|e| {
+        let tmp_icon = root.join(format!("nexus-app-icon.{}.tmp", std::process::id()));
+        fs::write(&tmp_icon, &png_bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp_icon);
             eprintln!("[NexusNotifications] Failed to write app icon PNG: {e}");
             "Could not prepare notification icon.".to_string()
         })?;
+        if fs::rename(&tmp_icon, &icon_path).is_err() {
+            let _ = fs::remove_file(&tmp_icon);
+            if !icon_path.exists() {
+                return Err("Could not prepare notification icon.".to_string());
+            }
+        }
     }
 
     unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(w!("com.spandan.nexus"));
+        if let Err(e) = SetCurrentProcessExplicitAppUserModelID(w!("com.spandan.nexus")) {
+            eprintln!("[NexusNotifications] SetCurrentProcessExplicitAppUserModelID warning: {e}");
+        }
     }
 
     write_hkcu_aumid(&icon_path)?;
-    if let Ok(mut guard) = identity_cache().lock() {
-        *guard = Some(icon_path.clone());
-    }
+    *cached_ref = Some(icon_path.clone());
     Ok(icon_path)
 }
 
@@ -361,22 +376,39 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     };
 
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    let num_chunks = clean.len() / 4;
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == num_chunks;
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                return None;
+            }
+        } else {
             let c = val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last || (c & 0x03) != 0 {
+                    return None;
+                }
+            } else {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
             }
-        } else if chunk[3] != b'=' {
-            return None;
         }
     }
     Some(out)
+}
+
+fn has_safe_badge_png_ihdr(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    w > 0 && h > 0 && w <= 1024 && h <= 1024
 }
 
 fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
@@ -391,10 +423,15 @@ fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
         return None;
     }
     let bytes = decode_base64(trimmed)?;
-    if bytes.len() < 24 || bytes.len() > MAX_BADGE_BYTES || bytes[..8] != PNG_MAGIC {
+    if bytes.len() < 24
+        || bytes.len() > MAX_BADGE_BYTES
+        || bytes[..8] != PNG_MAGIC
+        || !has_safe_badge_png_ihdr(&bytes)
+    {
         return None;
     }
 
+    let _guard = badge_lock().lock().ok()?;
     let root = notif_root_dir().ok()?;
     let badges_dir = root.join("badges");
     let mut h: u64 = 0xcbf29ce484222325;
@@ -405,15 +442,25 @@ fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
     let content_tag = format!("{:08x}", h as u32);
     let path = badges_dir.join(format!("{safe_key}_{content_tag}.png"));
     if path.exists() {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
         return Some(path);
     }
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = badges_dir.join(format!("{safe_key}_{content_tag}.{}.{}.tmp", std::process::id(), seq));
-    if fs::write(&tmp_path, &bytes).is_err() {
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .ok()?;
+    if std::io::Write::write_all(&mut tmp_file, &bytes).is_err() {
+        drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return None;
     }
+    drop(tmp_file);
     if fs::rename(&tmp_path, &path).is_err() {
         let _ = fs::remove_file(&tmp_path);
         if !path.exists() {
@@ -443,14 +490,23 @@ fn path_to_file_uri(path: &Path) -> String {
     format!("file:///{encoded}")
 }
 
+fn is_unsafe_xml_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (cp < 0x20 && ch != '\n' && ch != '\r' && ch != '\t')
+        || (0x7F..=0x9F).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x2069).contains(&cp)
+        || (0xFDD0..=0xFDEF).contains(&cp)
+        || cp == 0xFEFF
+        || (cp & 0xFFFE) == 0xFFFE
+}
+
 fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        // Strip disallowed XML 1.0 control characters and non-characters
-        if ((ch as u32) < 0x20 && ch != '\n' && ch != '\r' && ch != '\t')
-            || ch == '\u{FFFE}'
-            || ch == '\u{FFFF}'
-        {
+        // Strip disallowed XML 1.0 controls, C1 controls, bidi/zero-width spoofing chars, and non-characters.
+        if is_unsafe_xml_char(ch) {
             continue;
         }
         match ch {
@@ -640,6 +696,7 @@ pub fn show_windows_toast(
         .target
         .as_deref()
         .map(|s| truncate_chars(s, 128))
+        .filter(|s| is_valid_launch_target(s))
         .unwrap_or_default();
 
     let now_ms = SystemTime::now()

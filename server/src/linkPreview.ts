@@ -651,19 +651,26 @@ export async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewR
   if (response.statusCode < 200 || response.statusCode >= 300) {
     throw new LinkPreviewError("Could not load preview.");
   }
-  if (
-    !response.contentType.includes("text/html") &&
-    !response.contentType.includes("application/xhtml+xml")
-  ) {
+  const pageBaseMime = response.contentType.split(";")[0].trim().toLowerCase();
+  if (pageBaseMime !== "text/html" && pageBaseMime !== "application/xhtml+xml") {
     throw new LinkPreviewError("URL is not an HTML page.");
   }
 
   const html = response.body.toString("utf8");
   const current = response.finalUrl;
-  const titleMatch = html.match(/<title[^>]*>([\s\S]{1,300}?)<\/title>/i);
+  const htmlLower = html.toLowerCase();
+  let rawTitle = "";
+  const titleOpen = htmlLower.indexOf("<title");
+  if (titleOpen !== -1) {
+    const titleGt = htmlLower.indexOf(">", titleOpen + 6);
+    const titleClose = titleGt !== -1 ? htmlLower.indexOf("</title>", titleGt + 1) : -1;
+    if (titleGt !== -1 && titleClose !== -1 && titleClose - (titleGt + 1) <= 300) {
+      rawTitle = html.slice(titleGt + 1, titleClose);
+    }
+  }
   const title =
     extractMeta(html, ["og:title", "twitter:title"]) ||
-    (titleMatch ? decodeEntities(titleMatch[1]).slice(0, 140) : "") ||
+    (rawTitle ? decodeEntities(rawTitle).slice(0, 140) : "") ||
     current.hostname;
 
   const description = extractMeta(html, [
@@ -742,7 +749,91 @@ export function hasValidRasterImageMagic(buf: Buffer, contentType: string): bool
     if (buf.length < 12) return false;
     if (buf.subarray(4, 8).toString("ascii") !== "ftyp") return false;
     const brand = buf.subarray(8, 12).toString("ascii");
-    return brand === "avif" || brand === "avis" || brand === "mif1" || brand === "msf1";
+    return brand === "avif" || brand === "avis";
+  }
+  return false;
+}
+
+const MAX_PREVIEW_IMAGE_DIM = 8192;
+const MAX_PREVIEW_IMAGE_PIXELS = 36_000_000;
+
+export function hasSafeRasterImageDimensions(buf: Buffer, contentType: string): boolean {
+  const mime = contentType.split(";")[0].trim().toLowerCase();
+  const check = (w: number, h: number) =>
+    w > 0 && h > 0 && w <= MAX_PREVIEW_IMAGE_DIM && h <= MAX_PREVIEW_IMAGE_DIM && w * h <= MAX_PREVIEW_IMAGE_PIXELS;
+
+  if (mime === "image/png") {
+    if (buf.length < 24 || buf.subarray(12, 16).toString("ascii") !== "IHDR") return false;
+    return check(buf.readUInt32BE(16), buf.readUInt32BE(20));
+  }
+  if (mime === "image/gif") {
+    if (buf.length < 10) return false;
+    return check(buf.readUInt16LE(6), buf.readUInt16LE(8));
+  }
+  if (mime === "image/bmp") {
+    if (buf.length < 26) return false;
+    return check(Math.abs(buf.readInt32LE(18)), Math.abs(buf.readInt32LE(22)));
+  }
+  if (mime === "image/webp") {
+    if (buf.length < 21) return false;
+    const chunk = buf.subarray(12, 16).toString("ascii");
+    if (chunk === "VP8X" && buf.length >= 30) {
+      return check(1 + buf.readUIntLE(24, 3), 1 + buf.readUIntLE(27, 3));
+    }
+    if (chunk === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      return check(1 + (bits & 0x3fff), 1 + ((bits >>> 14) & 0x3fff));
+    }
+    if (chunk === "VP8 " && buf.length >= 30) {
+      return check(buf.readUInt16LE(26) & 0x3fff, buf.readUInt16LE(28) & 0x3fff);
+    }
+    return false;
+  }
+  if (mime === "image/jpeg" || mime === "image/jpg") {
+    let offset = 2;
+    while (offset + 4 <= buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      if (offset >= buf.length) return false;
+      const marker = buf[offset++];
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+        continue;
+      }
+      if (offset + 2 > buf.length) return false;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) return false;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (segLen < 7) return false;
+        const h = buf.readUInt16BE(offset + 3);
+        const w = buf.readUInt16BE(offset + 5);
+        return check(w, h);
+      }
+      offset += segLen;
+    }
+    return false;
+  }
+  if (mime === "image/x-icon" || mime === "image/vnd.microsoft.icon") {
+    if (buf.length < 6) return false;
+    const count = Math.min(buf.readUInt16LE(4), 32);
+    if (count === 0 || buf.length < 6 + count * 16) return false;
+    for (let i = 0; i < count; i += 1) {
+      const w = buf[6 + i * 16] || 256;
+      const h = buf[6 + i * 16 + 1] || 256;
+      if (!check(w, h)) return false;
+    }
+    return true;
+  }
+  if (mime === "image/avif") {
+    // Allow valid AVIF headers while transfer size remains capped at MAX_IMAGE_BYTES (2 MB).
+    return true;
   }
   return false;
 }
@@ -783,6 +874,9 @@ export async function fetchSafeLinkPreviewImage(rawUrl: string): Promise<LinkPre
   }
   if (!hasValidRasterImageMagic(response.body, baseMime)) {
     throw new LinkPreviewError("URL is not a valid raster image.");
+  }
+  if (!hasSafeRasterImageDimensions(response.body, baseMime)) {
+    throw new LinkPreviewError("Preview image dimensions exceed safe limits.");
   }
 
   return {

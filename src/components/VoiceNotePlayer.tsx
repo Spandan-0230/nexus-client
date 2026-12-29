@@ -95,6 +95,18 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
         probingInfinity = true;
         try {
           audio.currentTime = 1e101;
+          window.setTimeout(() => {
+            if (probingInfinity && !disposed) {
+              probingInfinity = false;
+              if (audio.paused) {
+                try {
+                  audio.currentTime = 0;
+                } catch {
+                  // ignore seek error
+                }
+              }
+            }
+          }, 1500);
         } catch {
           probingInfinity = false;
         }
@@ -113,6 +125,14 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
     };
     const onPlay = () => {
+      if (probingInfinity) {
+        probingInfinity = false;
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // ignore seek error
+        }
+      }
       if (activeVoiceAudio && activeVoiceAudio !== audio) {
         activeVoiceAudio.pause();
       }

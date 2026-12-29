@@ -10,8 +10,9 @@ mkdirSync(releasesDir, { recursive: true });
 const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 const tauriConf = JSON.parse(readFileSync(join(repoRoot, "src-tauri", "tauri.conf.json"), "utf8"));
 const cargoToml = readFileSync(join(repoRoot, "src-tauri", "Cargo.toml"), "utf8");
+const cargoPkgSection = (cargoToml.split(/^\[package\]\r?\n/m)[1] || "").split(/^\[/m)[0];
 const updaterSrc = readFileSync(join(repoRoot, "src", "services", "updaterService.ts"), "utf8");
-const cargoVerMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+const cargoVerMatch = cargoPkgSection.match(/^version\s*=\s*"([^"]+)"/m);
 const updaterVerMatch = updaterSrc.match(/APP_VERSION_FALLBACK\s*=\s*"([^"]+)"/);
 const version = pkg.version;
 const versionChecks = [
@@ -51,12 +52,23 @@ for (let i = 0; i < args.length; i += 1) {
   } else if (arg === "--allow-partial") {
     allowPartial = true;
   } else if (arg === "--notes") {
-    if (i + 1 < args.length) {
-      notes = args[i + 1];
-      i += 1;
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith("--") || !next.trim()) {
+      console.error("Flag --notes requires a non-empty value (use --notes=... if text starts with --).");
+      process.exit(1);
     }
+    notes = next;
+    i += 1;
   } else if (arg.startsWith("--notes=")) {
-    notes = arg.slice("--notes=".length);
+    const val = arg.slice("--notes=".length);
+    if (!val.trim()) {
+      console.error("Flag --notes= requires a non-empty value.");
+      process.exit(1);
+    }
+    notes = val;
+  } else {
+    console.error(`Unknown argument: "${arg}"`);
+    process.exit(1);
   }
 }
 
@@ -157,26 +169,90 @@ console.log(`Staged artifacts & manifest in ${releasesDir}:`);
 console.log(JSON.stringify(manifest, null, 2));
 
 if (publish) {
-  const checkTag = spawnSync("gh", ["release", "view", tag, "--repo", repo], { stdio: "ignore" });
-  const ghArgs =
-    checkTag.status === 0
-      ? ["release", "upload", tag, "--repo", repo, "--clobber", ...uploadFiles, manifestPath]
-      : [
-          "release",
-          "create",
-          tag,
-          "--repo",
-          repo,
-          "--title",
-          `Nexus ${tag}`,
-          "--notes",
-          notes,
-          ...(isPrerelease ? ["--prerelease"] : ["--latest"]),
-          ...uploadFiles,
-          manifestPath,
-        ];
-  console.log(`Running: gh ${ghArgs.join(" ")}`);
-  const res = spawnSync("gh", ghArgs, { cwd: repoRoot, stdio: "inherit" });
-  if (res.status !== 0) process.exit(res.status || 1);
+  const checkTag = spawnSync("gh", ["release", "view", tag, "--repo", repo], {
+    encoding: "utf8",
+  });
+  const stderrLower = String(checkTag.stderr || "").toLowerCase();
+  const isMissingRelease =
+    checkTag.status !== 0 &&
+    (stderrLower.includes("release not found") || stderrLower.includes("404"));
+  if (checkTag.status !== 0 && !isMissingRelease) {
+    console.error(`Failed checking existing release ${tag}: ${checkTag.stderr || "unknown error"}`);
+    process.exit(1);
+  }
+
+  // If publishing partially onto an existing release, preserve existing platform manifest entries.
+  if (allowPartial && checkTag.status === 0 && Object.keys(platforms).length < 2) {
+    const dl = spawnSync(
+      "gh",
+      ["release", "download", tag, "--repo", repo, "--pattern", "latest.json", "--output", "-"],
+      { encoding: "utf8" }
+    );
+    if (dl.status === 0 && dl.stdout) {
+      try {
+        const prev = JSON.parse(dl.stdout);
+        if (prev?.platforms && typeof prev.platforms === "object") {
+          for (const [k, v] of Object.entries(prev.platforms)) {
+            if (!platforms[k] && v && typeof v === "object") {
+              platforms[k] = v;
+            }
+          }
+          manifest.platforms = platforms;
+          writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+        }
+      } catch {
+        // leave current manifest untouched if existing latest.json is malformed
+      }
+    }
+  }
+
+  const shouldMarkLatest = !isPrerelease;
+  if (checkTag.status === 0) {
+    const uploadArgs = [
+      "release",
+      "upload",
+      tag,
+      "--repo",
+      repo,
+      "--clobber",
+      ...uploadFiles,
+      manifestPath,
+    ];
+    console.log(`Running: gh ${uploadArgs.join(" ")}`);
+    const res = spawnSync("gh", uploadArgs, { cwd: repoRoot, stdio: "inherit" });
+    if (res.status !== 0) process.exit(res.status || 1);
+  } else {
+    // Create as draft first, then publish once all assets & latest.json are completely uploaded.
+    const createArgs = [
+      "release",
+      "create",
+      tag,
+      "--repo",
+      repo,
+      "--draft",
+      "--title",
+      `Nexus ${tag}`,
+      "--notes",
+      notes,
+      ...(isPrerelease ? ["--prerelease"] : []),
+      ...uploadFiles,
+      manifestPath,
+    ];
+    console.log(`Running: gh ${createArgs.join(" ")}`);
+    const res = spawnSync("gh", createArgs, { cwd: repoRoot, stdio: "inherit" });
+    if (res.status !== 0) process.exit(res.status || 1);
+    const editArgs = [
+      "release",
+      "edit",
+      tag,
+      "--repo",
+      repo,
+      "--draft=false",
+      ...(shouldMarkLatest ? ["--latest"] : []),
+    ];
+    console.log(`Running: gh ${editArgs.join(" ")}`);
+    const pubRes = spawnSync("gh", editArgs, { cwd: repoRoot, stdio: "inherit" });
+    if (pubRes.status !== 0) process.exit(pubRes.status || 1);
+  }
   console.log(`Published release ${tag}!`);
 }

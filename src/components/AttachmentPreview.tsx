@@ -578,7 +578,7 @@ export function AttachmentPreview({
         </div>
         <div className="att-doc-body">
           {isMarkdown ? (
-            <RichMessageBody text={truncated} />
+            <RichMessageBody text={truncated} disableLinkPreviews />
           ) : (
             <pre className="att-plain-pre">{truncated}</pre>
           )}

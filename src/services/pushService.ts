@@ -13,13 +13,12 @@
 import { deleteDoc, doc, serverTimestamp, setDoc } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
+import { getOrCreateLocalDeviceId } from "./deviceSessionService";
 import type { NotificationCategory } from "./notificationService";
 
 const AUTH_API_URL = (
   import.meta.env.VITE_AUTH_API_URL || "https://nexus-client-eta.vercel.app"
 ).replace(/\/+$/, "");
-
-const DEVICE_ID_STORAGE_KEY = "nexus_device_id_v1";
 
 interface AndroidFcmBridge {
   getFcmToken?: () => string;
@@ -31,20 +30,6 @@ function getAndroidFcmBridge(): AndroidFcmBridge | null {
   if (typeof window === "undefined") return null;
   const win = window as unknown as { NexusAndroidAuth?: AndroidFcmBridge };
   return win.NexusAndroidAuth ?? null;
-}
-
-function getStableDeviceId(): string {
-  try {
-    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
-    if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
-      return existing;
-    }
-    const created = `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-    localStorage.setItem(DEVICE_ID_STORAGE_KEY, created);
-    return created;
-  } catch {
-    return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  }
 }
 
 let activePushUid: string | null = null;
@@ -65,7 +50,7 @@ async function saveTokenToFirestore(uid: string, token: string): Promise<void> {
     return;
   }
 
-  const deviceId = getStableDeviceId();
+  const deviceId = getOrCreateLocalDeviceId();
   try {
     if (epochAtStart !== pushEpoch || activePushUid !== uid) return;
     await setDoc(doc(db, "users", uid, "devices", deviceId), {
@@ -164,6 +149,12 @@ registerLogoutHook(async (uid) => {
   pendingRegistration = null;
   const bridge = getAndroidFcmBridge();
   try {
+    delete (window as unknown as { __nexusFcmToken?: string }).__nexusFcmToken;
+    delete (window as unknown as { __nexusPendingConversationId?: string }).__nexusPendingConversationId;
+  } catch {
+    // Non-fatal
+  }
+  try {
     bridge?.clearFcmToken?.();
   } catch {
     // Non-fatal
@@ -171,7 +162,7 @@ registerLogoutHook(async (uid) => {
   // Only delete Firestore device doc when this device actually registered an Android FCM token.
   // Await it here (bounded by runLogoutHooks' timeout) so it executes before signOut strips auth.
   if (targetUid && (bridge?.getFcmToken || hadRegisteredToken)) {
-    const deviceId = getStableDeviceId();
+    const deviceId = getOrCreateLocalDeviceId();
     try {
       await deleteDoc(doc(db, "users", targetUid, "devices", deviceId));
     } catch {

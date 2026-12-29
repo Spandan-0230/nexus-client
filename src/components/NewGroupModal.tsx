@@ -29,7 +29,7 @@ export function NewGroupModal({
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const selectable = useMemo(
-    () => friends.filter((c) => c.status === "accepted"),
+    () => friends.filter((c) => c.status === "accepted" && c.peerProfile?.deleted !== true),
     [friends]
   );
 

@@ -147,13 +147,13 @@ export function VoiceRecorderBar({ onSend, onCancel, onError }: VoiceRecorderBar
             if (cancelled || stoppingRef.current) return;
             if (recorder.state === "recording") {
               stoppingRef.current = true;
-              actionRef.current = "send";
+              actionRef.current = "cancel";
+              onErrorRef.current("Microphone disconnected. Recording was cancelled.");
               try {
                 recorder.stop();
               } catch {
                 stoppingRef.current = false;
                 cleanupMedia();
-                onErrorRef.current("Microphone disconnected during recording.");
                 onCancelRef.current();
               }
             }

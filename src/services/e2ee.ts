@@ -618,23 +618,28 @@ export function getVaultAuthEpoch(): number {
 
 const lastVaultWriteEpoch = new Map<string, number>();
 
+const lastVaultWriteSeq = new Map<string, number>();
+let vaultWriteSeqCounter = 0;
+
 export async function saveCachedVaultKey(
   uid: string,
   key: CryptoKey,
   rawBytesForFallback?: Uint8Array<ArrayBufferLike>
 ): Promise<"idb" | "localStorage" | "memory"> {
   const myEpoch = vaultAuthEpoch;
+  const mySeq = (vaultWriteSeqCounter += 1);
   const storeKey = `vault_v1:${uid}`;
   lastVaultWriteEpoch.set(uid, myEpoch);
+  lastVaultWriteSeq.set(uid, mySeq);
   memoryKeyFallback.set(storeKey, key);
 
   const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, key);
-  if (myEpoch !== vaultAuthEpoch) {
-    // Only clear in-memory slot if it still holds THIS stale key; only delete IDB if no newer login wrote a key for this uid.
+  if (myEpoch !== vaultAuthEpoch || lastVaultWriteSeq.get(uid) !== mySeq) {
+    // Only clear in-memory slot if it still holds THIS stale key; only delete IDB if no newer write superseded it.
     if (memoryKeyFallback.get(storeKey) === key) {
       memoryKeyFallback.delete(storeKey);
     }
-    if (lastVaultWriteEpoch.get(uid) === myEpoch) {
+    if (lastVaultWriteEpoch.get(uid) === myEpoch && lastVaultWriteSeq.get(uid) === mySeq) {
       void idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
     }
     return "memory";
@@ -740,7 +745,10 @@ export async function verifyCachedKeyMatchesVault(key: CryptoKey, meta: VaultMet
 }
 
 export async function clearCachedVaultKey(uid: string): Promise<void> {
+  vaultAuthEpoch += 1;
   const storeKey = `vault_v1:${uid}`;
+  lastVaultWriteEpoch.delete(uid);
+  lastVaultWriteSeq.delete(uid);
   memoryKeyFallback.delete(storeKey);
   clearSharedKeyCache(uid);
   safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);
@@ -791,6 +799,7 @@ export function clearSharedKeyCache(uid?: string): void {
 /* ================= Local Fallback Key & ECDH Identity ================= */
 
 export async function getOrCreateLocalChatKey(uid: string): Promise<CryptoKey> {
+  const myEpoch = vaultAuthEpoch;
   const storeKey = `aes_self_v1:${uid}`;
   const existing = await idbGet<CryptoKey>(
     KEYSTORE_DB_NAME,
@@ -804,7 +813,14 @@ export async function getOrCreateLocalChatKey(uid: string): Promise<CryptoKey> {
   if (cached) return cached;
 
   const key = await crypto.subtle.generateKey(AES_ALGO, false, ["encrypt", "decrypt"]);
+  if (myEpoch !== vaultAuthEpoch) return key;
   const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, key);
+  if (myEpoch !== vaultAuthEpoch) {
+    if (stored) {
+      void idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
+    }
+    return key;
+  }
   if (!stored) {
     memoryKeyFallback.set(storeKey, key);
   }
@@ -857,6 +873,7 @@ export function getConversationId(uidA: string, uidB: string): string {
 }
 
 export async function getOrCreateIdentityKeyPair(uid: string): Promise<CryptoKeyPair> {
+  const myEpoch = vaultAuthEpoch;
   const storeKey = `ecdh_id_v1:${uid}`;
   const cached = memoryPairFallback.get(storeKey);
   if (cached && cached.privateKey.usages.includes("deriveBits")) return cached;
@@ -868,13 +885,20 @@ export async function getOrCreateIdentityKeyPair(uid: string): Promise<CryptoKey
     storeKey
   );
   if (existing && existing.privateKey.usages.includes("deriveBits")) {
-    memoryPairFallback.set(storeKey, existing);
+    if (myEpoch === vaultAuthEpoch) {
+      memoryPairFallback.set(storeKey, existing);
+    }
     return existing;
   }
 
   const pair = await crypto.subtle.generateKey(ECDH_ALGO, false, ["deriveKey", "deriveBits"]);
+  if (myEpoch !== vaultAuthEpoch) return pair;
   memoryPairFallback.set(storeKey, pair);
-  await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, pair);
+  const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, pair);
+  if (myEpoch !== vaultAuthEpoch) {
+    if (memoryPairFallback.get(storeKey) === pair) memoryPairFallback.delete(storeKey);
+    if (stored) void idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
+  }
   return pair;
 }
 
@@ -966,6 +990,7 @@ export async function cacheIdentityKeyPair(
   pair: CryptoKeyPair,
   publicJwk: IdentityPublicKeyJwk
 ): Promise<void> {
+  const myEpoch = vaultAuthEpoch;
   const pairKey = `ecdh_id_v1:${uid}`;
   const pubKey = `ecdh_pub_v1:${uid}`;
   memoryPairFallback.set(pairKey, pair);
@@ -975,11 +1000,20 @@ export async function cacheIdentityKeyPair(
     idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey, pair),
     idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey, publicJwk),
   ]);
+  if (myEpoch !== vaultAuthEpoch) {
+    if (memoryPairFallback.get(pairKey) === pair) memoryPairFallback.delete(pairKey);
+    if (memoryPubJwkFallback.get(pubKey) === publicJwk) memoryPubJwkFallback.delete(pubKey);
+    void Promise.all([
+      idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
+      idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
+    ]);
+  }
 }
 
 export async function loadCachedIdentityKeyPair(
   uid: string
 ): Promise<{ pair: CryptoKeyPair; publicJwk: IdentityPublicKeyJwk } | null> {
+  const myEpoch = vaultAuthEpoch;
   const pairKey = `ecdh_id_v1:${uid}`;
   const pubKey = `ecdh_pub_v1:${uid}`;
 
@@ -993,6 +1027,7 @@ export async function loadCachedIdentityKeyPair(
     idbGet<CryptoKeyPair>(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pairKey),
     idbGet<IdentityPublicKeyJwk>(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, pubKey),
   ]);
+  if (myEpoch !== vaultAuthEpoch) return null;
 
   if (!idbPair || !idbPair.privateKey.usages.includes("deriveBits")) {
     return null;
@@ -1006,6 +1041,7 @@ export async function loadCachedIdentityKeyPair(
       return null;
     }
   }
+  if (myEpoch !== vaultAuthEpoch) return null;
 
   memoryPairFallback.set(pairKey, idbPair);
   memoryPubJwkFallback.set(pubKey, publicJwk);

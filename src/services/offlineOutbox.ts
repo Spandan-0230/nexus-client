@@ -35,6 +35,44 @@ const MAX_ITEMS_PER_USER = 100;
 const MAX_RETRY_ATTEMPTS = 8;
 const IDB_TIMEOUT_MS = 4000;
 
+/**
+ * Shared classifier for outbox send errors that can never succeed on retry
+ * and should be evicted from IndexedDB immediately.
+ */
+export function isPermanentOutboxError(err: unknown): boolean {
+  const code =
+    typeof err === "object" && err !== null && "code" in err
+      ? String((err as { code?: unknown }).code || "").toLowerCase()
+      : "";
+  if (
+    code === "permission-denied" ||
+    code === "firestore/permission-denied" ||
+    code === "not-found" ||
+    code === "firestore/not-found" ||
+    code === "invalid-argument" ||
+    code === "firestore/invalid-argument"
+  ) {
+    return true;
+  }
+  const msg = (
+    err instanceof Error ? err.message : typeof err === "string" ? err : ""
+  ).toLowerCase();
+  return (
+    msg.includes("permission-denied") ||
+    msg.includes("permission denied") ||
+    msg.includes("insufficient permissions") ||
+    msg.includes("blocked") ||
+    msg.includes("declined") ||
+    msg.includes("exceeds the") ||
+    msg.includes("cannot be empty") ||
+    msg.includes("no longer available") ||
+    msg.includes("only accepts messages from friends") ||
+    msg.includes("account has been deleted") ||
+    msg.includes("user has been deleted") ||
+    msg.includes("saved space")
+  );
+}
+
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryFallback = new Map<string, StoredOutboxRow>();
 let outboxEpoch = 0;
@@ -133,6 +171,7 @@ export async function enqueueOutboxMessage(
     ct: env.ct,
   };
   const db = await openOutboxDb();
+  if (epochAtStart !== outboxEpoch) return;
   if (!db) {
     memoryFallback.set(row.id, row);
     const userRows = Array.from(memoryFallback.values())
@@ -184,7 +223,9 @@ export async function listOutboxMessages(
   filter?: { kind?: OutboxTargetKind; threadId?: string }
 ): Promise<OutboxMessage[]> {
   if (!uid) return [];
+  const epochAtStart = outboxEpoch;
   const db = await openOutboxDb();
+  if (epochAtStart !== outboxEpoch) return [];
   let rows: StoredOutboxRow[] = [];
   if (!db) {
     rows = Array.from(memoryFallback.values()).filter((r) => r.uid === uid);
@@ -234,6 +275,7 @@ export async function listOutboxMessages(
   const out: OutboxMessage[] = [];
   const corruptKeys: string[] = [];
   for (const r of rows) {
+    if (epochAtStart !== outboxEpoch) return [];
     try {
       const item = await decryptJsonPayload<OutboxMessage>(vaultKey, {
         v: r.v,
@@ -241,6 +283,7 @@ export async function listOutboxMessages(
         iv: r.iv,
         ct: r.ct,
       });
+      if (epochAtStart !== outboxEpoch) return [];
       if ((item.retryCount ?? 0) >= MAX_RETRY_ATTEMPTS) {
         corruptKeys.push(r.id);
         continue;

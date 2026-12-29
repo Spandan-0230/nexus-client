@@ -77,12 +77,14 @@ interface IdentityPublicKeyJwk {
   y: string;
 }
 
+const JWK_COORD_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
 function sanitizeIdentityPubKey(raw: unknown): IdentityPublicKeyJwk | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.kty !== "EC" || obj.crv !== "P-256") return null;
-  if (typeof obj.x !== "string" || obj.x.length < 32 || obj.x.length > 128) return null;
-  if (typeof obj.y !== "string" || obj.y.length < 32 || obj.y.length > 128) return null;
+  if (typeof obj.x !== "string" || !JWK_COORD_RE.test(obj.x)) return null;
+  if (typeof obj.y !== "string" || !JWK_COORD_RE.test(obj.y)) return null;
   return { kty: "EC", crv: "P-256", x: obj.x, y: obj.y };
 }
 
@@ -101,7 +103,9 @@ function logServerError(context: string, err: unknown): void {
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_RESEND_COOLDOWN_MS = 45 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
-const OTP_LOCK_MS = 15 * 1000;
+const OTP_LOCK_MS = 45 * 1000;
+const MAX_PUSH_AGE_MS = 10 * 60 * 1000;
+const PURGE_LEASE_MS = 2 * 60 * 1000;
 const DELETION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
@@ -230,9 +234,10 @@ function isSafeFirestoreDocId(id: string, minLen: number, maxLen: number): boole
   );
 }
 
-function createMailer() {
+function createMailer(timeoutMs = 15_000) {
   const host = process.env.SMTP_HOST?.trim() || "smtp.gmail.com";
-  const port = Number(process.env.SMTP_PORT || 465);
+  const rawPort = Number(process.env.SMTP_PORT || 465);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 465;
   const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === "true" : port === 465;
   const user = (process.env.SMTP_USER || process.env.GMAIL_USER)?.trim();
   const pass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD)?.trim();
@@ -248,16 +253,19 @@ function createMailer() {
       host,
       port,
       secure,
-      connectionTimeout: 10_000,
-      greetingTimeout: 10_000,
-      socketTimeout: 15_000,
+      connectionTimeout: Math.min(timeoutMs, 10_000),
+      greetingTimeout: Math.min(timeoutMs, 10_000),
+      socketTimeout: timeoutMs,
       auth: { user, pass },
     }),
   };
 }
 
-async function sendNexusMail(mail: Omit<nodemailer.SendMailOptions, "from">): Promise<void> {
-  const { from, transporter } = createMailer();
+async function sendNexusMail(
+  mail: Omit<nodemailer.SendMailOptions, "from">,
+  timeoutMs = 15_000
+): Promise<void> {
+  const { from, transporter } = createMailer(timeoutMs);
   try {
     await transporter.sendMail({ from, ...mail });
   } finally {
@@ -684,7 +692,15 @@ async function purgeAccountPermanently(
 
   await Promise.all(cleanupTasks);
 
-  // Free username only after profile/data cleanup completes so mid-purge failures don't release it early.
+  // Delete Auth account BEFORE releasing username so transient Auth failures never free a live username.
+  try {
+    await admin.auth().deleteUser(uid);
+  } catch (err) {
+    if (extractFirebaseErrorCode(err) !== "auth/user-not-found") {
+      throw err;
+    }
+  }
+
   if (usernameLower) {
     const unameRef = db.collection("usernames").doc(usernameLower);
     await db.runTransaction(async (tx) => {
@@ -695,16 +711,13 @@ async function purgeAccountPermanently(
     });
   }
 
-  try {
-    await admin.auth().deleteUser(uid);
-  } catch (err) {
-    if (extractFirebaseErrorCode(err) !== "auth/user-not-found") {
-      throw err;
-    }
-  }
-
   // Delete pending marker only after all cleanup and Auth deletion succeed so retries never leave orphans.
   await pendingRef.delete();
+}
+
+async function isAccountPendingDeletion(uid: string): Promise<boolean> {
+  const snap = await admin.firestore().collection(PENDING_DELETIONS_COLLECTION).doc(uid).get();
+  return snap.exists;
 }
 
 async function getActivePendingDeletion(
@@ -742,14 +755,13 @@ async function getActivePendingDeletion(
     if (!triggerPurge) {
       return { state: "purged" };
     }
-    const leaseMs = 5 * 60_000;
     const claimResult = await db.runTransaction(async (tx) => {
       const fresh = await tx.get(pendingRef);
       if (!fresh.exists) return "gone" as const;
       const d = fresh.data() ?? {};
       const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
       if (leaseUntil > Date.now()) return "leased" as const;
-      tx.update(pendingRef, { purgeLeaseUntil: Date.now() + leaseMs });
+      tx.update(pendingRef, { purgeLeaseUntil: Date.now() + PURGE_LEASE_MS });
       return "claimed" as const;
     });
     if (claimResult === "claimed") {
@@ -786,42 +798,47 @@ async function issueScopedOtp(opts: {
   const db = admin.firestore();
   const emailHash = hashEmailKey(opts.purpose, opts.email);
   const otpRef = db.collection(OTP_COLLECTION).doc(emailHash);
-  const existingOtpSnap = await otpRef.get();
-  const now = Date.now();
-
-  if (existingOtpSnap.exists) {
-    const resendAvailableAt = Number(existingOtpSnap.data()?.resendAvailableAt ?? 0);
-    if (resendAvailableAt > now) {
-      const retryAfterSecs = Math.max(1, Math.ceil((resendAvailableAt - now) / 1000));
-      return {
-        ok: false,
-        status: 429,
-        error: `Please wait ${retryAfterSecs}s before requesting another code.`,
-        retryAfterSecs,
-      };
-    }
-  }
-
   const otp = generateOtp();
   const salt = crypto.randomBytes(16).toString("hex");
   const otpHash = hashSecret(salt, otp, `${opts.purpose}:${opts.email}`);
-  const expiresAt = now + OTP_TTL_MS;
-  const resendAvailableAt = now + OTP_RESEND_COOLDOWN_MS;
 
-  await otpRef.set({
-    purpose: opts.purpose,
-    emailHash,
-    uid: opts.uid || "",
-    usernameLower: opts.username.toLowerCase(),
-    salt,
-    otpHash,
-    expiresAt,
-    expireAt: admin.firestore.Timestamp.fromMillis(expiresAt),
-    resendAvailableAt,
-    attempts: 0,
-    verifyingUntil: 0,
-    createdAt: now,
+  const reserveResult = await db.runTransaction(async (tx) => {
+    const existingOtpSnap = await tx.get(otpRef);
+    const now = Date.now();
+    if (existingOtpSnap.exists) {
+      const resendAvailableAt = Number(existingOtpSnap.data()?.resendAvailableAt ?? 0);
+      if (resendAvailableAt > now) {
+        const retryAfterSecs = Math.max(1, Math.ceil((resendAvailableAt - now) / 1000));
+        return {
+          ok: false as const,
+          status: 429,
+          error: `Please wait ${retryAfterSecs}s before requesting another code.`,
+          retryAfterSecs,
+        };
+      }
+    }
+    const expiresAt = now + OTP_TTL_MS;
+    const resendAvailableAt = now + OTP_RESEND_COOLDOWN_MS;
+    tx.set(otpRef, {
+      purpose: opts.purpose,
+      emailHash,
+      uid: opts.uid || "",
+      usernameLower: opts.username.toLowerCase(),
+      salt,
+      otpHash,
+      expiresAt,
+      expireAt: admin.firestore.Timestamp.fromMillis(expiresAt),
+      resendAvailableAt,
+      attempts: 0,
+      verifyingUntil: 0,
+      createdAt: now,
+    });
+    return { ok: true as const };
   });
+
+  if (!reserveResult.ok) {
+    return reserveResult;
+  }
 
   const subject =
     opts.purpose === "delete"
@@ -952,15 +969,8 @@ async function consumeScopedOtpCheck(opts: {
       };
     }
 
-    // Legacy register OTPs created before purpose namespacing hashed `${salt}:${otp}:${email}`
     const candidateHash = hashSecret(salt, opts.otp, `${opts.purpose}:${opts.email}`);
-    const legacyHash =
-      opts.purpose === "register"
-        ? hashSecret(salt, opts.otp, opts.email)
-        : "";
-    const matched =
-      safeEqualHex(storedHash, candidateHash) ||
-      (Boolean(legacyHash) && safeEqualHex(storedHash, legacyHash));
+    const matched = safeEqualHex(storedHash, candidateHash);
 
     if (!matched) {
       const nextAttempts = attempts + 1;
@@ -1585,9 +1595,11 @@ app.post("/api/push/ack-delivered", async (req, res) => {
 
     const db = admin.firestore();
     const convRef = db.collection(CONVERSATIONS_COLLECTION).doc(conversationId);
+    const msgRef = convRef.collection("messages").doc(messageId);
     const txOutcome = await db.runTransaction(async (tx) => {
-      const [convSnap, pendingDelSnap] = await Promise.all([
+      const [convSnap, msgSnap, pendingDelSnap] = await Promise.all([
         tx.get(convRef),
+        tx.get(msgRef),
         tx.get(db.collection(PENDING_DELETIONS_COLLECTION).doc(recipientUid)),
       ]);
       if (pendingDelSnap.exists) {
@@ -1595,6 +1607,9 @@ app.post("/api/push/ack-delivered", async (req, res) => {
       }
       if (!convSnap.exists) {
         return { status: 404, body: { error: "Conversation not found." } };
+      }
+      if (!msgSnap.exists) {
+        return { status: 200, body: { ok: true, skipped: "deleted" } };
       }
       const convData = convSnap.data() ?? {};
       const participants = Array.isArray(convData.participants)
@@ -1760,6 +1775,10 @@ app.post("/api/push/notify", async (req, res) => {
       if (msgCreatedAt && typeof msgCreatedAt.toMillis === "function") {
         const serverMs = Math.floor(msgCreatedAt.toMillis());
         if (serverMs > 1_600_000_000_000) {
+          if (nowMs - serverMs > MAX_PUSH_AGE_MS) {
+            res.json({ ok: true, sent: 0, skipped: "stale_message" });
+            return;
+          }
           sentAtMs = Math.min(serverMs, nowMs);
         }
       }
@@ -1809,17 +1828,16 @@ app.post("/api/push/notify", async (req, res) => {
       return;
     }
 
-    const tokens: string[] = [];
-    const tokenDocRefs: admin.firestore.DocumentReference[] = [];
-    const seenTokens = new Set<string>();
+    const tokenToRefs = new Map<string, admin.firestore.DocumentReference[]>();
     for (const d of devicesSnap.docs) {
       const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
-      if (token.length >= 20 && token.length <= 4096 && !seenTokens.has(token)) {
-        seenTokens.add(token);
-        tokens.push(token);
-        tokenDocRefs.push(d.ref);
+      if (token.length >= 20 && token.length <= 4096) {
+        const refs = tokenToRefs.get(token);
+        if (refs) refs.push(d.ref);
+        else tokenToRefs.set(token, [d.ref]);
       }
     }
+    const tokens = Array.from(tokenToRefs.keys());
     if (tokens.length === 0) {
       res.json({ ok: true, sent: 0 });
       return;
@@ -1893,7 +1911,6 @@ app.post("/api/push/notify", async (req, res) => {
 
     for (let i = 0; i < tokens.length; i += 500) {
       const batchTokens = tokens.slice(i, i + 500);
-      const batchRefs = tokenDocRefs.slice(i, i + 500);
       const response = await admin.messaging().sendEachForMulticast({
         tokens: batchTokens,
         data: dataPayload,
@@ -1913,17 +1930,19 @@ app.post("/api/push/notify", async (req, res) => {
             code === "messaging/invalid-registration-token"
           ) {
             const deadToken = batchTokens[idx];
-            const deadRef = batchRefs[idx];
-            pruneOps.push(
-              db
-                .runTransaction(async (tx) => {
-                  const fresh = await tx.get(deadRef);
-                  if (fresh.exists && String(fresh.data()?.token ?? "").trim() === deadToken) {
-                    tx.delete(deadRef);
-                  }
-                })
-                .catch(() => undefined)
-            );
+            const deadRefs = tokenToRefs.get(deadToken) ?? [];
+            for (const deadRef of deadRefs) {
+              pruneOps.push(
+                db
+                  .runTransaction(async (tx) => {
+                    const fresh = await tx.get(deadRef);
+                    if (fresh.exists && String(fresh.data()?.token ?? "").trim() === deadToken) {
+                      tx.delete(deadRef);
+                    }
+                  })
+                  .catch(() => undefined)
+              );
+            }
           } else {
             nonTokenErrors.set(code, (nonTokenErrors.get(code) ?? 0) + 1);
           }
@@ -2013,6 +2032,10 @@ app.post("/api/push/notify-group", async (req, res) => {
     if (grpMsgCreatedAt && typeof grpMsgCreatedAt.toMillis === "function") {
       const serverMs = Math.floor(grpMsgCreatedAt.toMillis());
       if (serverMs > 1_600_000_000_000) {
+        if (nowMs - serverMs > MAX_PUSH_AGE_MS) {
+          res.json({ ok: true, sent: 0, skipped: "stale_message" });
+          return;
+        }
         sentAtMs = Math.min(serverMs, nowMs);
       }
     }
@@ -2403,7 +2426,15 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
     }
     lockRef = null;
 
-    await admin.auth().revokeRefreshTokens(decoded.uid).catch(() => undefined);
+    try {
+      await admin.auth().revokeRefreshTokens(decoded.uid);
+    } catch {
+      try {
+        await admin.auth().revokeRefreshTokens(decoded.uid);
+      } catch (revErr) {
+        logServerError("account/delete/revokeRefreshTokens", revErr);
+      }
+    }
 
     const devicesSnap = await db
       .collection("users")
@@ -2707,16 +2738,34 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
     }
 
     if (!purgeAt || Date.now() >= purgeAt) {
-      const leaseMs = 5 * 60_000;
       const claimResult = await db.runTransaction(async (tx) => {
         const fresh = await tx.get(pendingRef);
         if (!fresh.exists) return "gone" as const;
         const d = fresh.data() ?? {};
         const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
         if (leaseUntil > Date.now()) return "leased" as const;
-        tx.update(pendingRef, { purgeLeaseUntil: Date.now() + leaseMs });
+        const freshPurgeAt = Number(d.purgeAt ?? 0);
+        const freshSalt = String(d.recoverySalt ?? "");
+        const freshHash = String(d.recoveryTokenHash ?? "");
+        if (!safeEqualHex(freshHash, hashSecret(freshSalt, token, `recover-link:${uid}`))) {
+          return "bad-token" as const;
+        }
+        if (freshPurgeAt > 0 && Date.now() < freshPurgeAt) {
+          return "not-expired" as const;
+        }
+        tx.update(pendingRef, { purgeLeaseUntil: Date.now() + PURGE_LEASE_MS });
         return "claimed" as const;
       });
+      if (claimResult === "bad-token") {
+        res.status(403).json({ error: "Invalid or expired recovery token." });
+        return;
+      }
+      if (claimResult === "gone") {
+        res.status(404).json({
+          error: "This recovery link has already been used or no deletion is currently pending.",
+        });
+        return;
+      }
       if (claimResult === "claimed") {
         try {
           await purgeAccountPermanently(uid, usernameLower, email);
@@ -2724,12 +2773,19 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
           await pendingRef.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
           throw purgeErr;
         }
+        res.status(410).json({
+          error: "The 7-day recovery window has expired and this account has been permanently deleted.",
+        });
+        return;
       }
-      const alreadyGone = claimResult === "claimed" || claimResult === "gone";
-      res.status(alreadyGone ? 410 : 409).json({
-        error: alreadyGone
-          ? "The 7-day recovery window has expired and this account has been permanently deleted."
-          : "This account is currently completing permanent deletion.",
+      if (claimResult === "not-expired") {
+        res.status(409).json({
+          error: "This account recovery window is still open. Please refresh and try again.",
+        });
+        return;
+      }
+      res.status(409).json({
+        error: "This account is currently completing permanent deletion. Please try again shortly.",
       });
       return;
     }
@@ -2816,25 +2872,26 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
 
   try {
     const now = Date.now();
+    const deadlineMs = now + 35_000;
     const db = admin.firestore();
     const expiredSnap = await db
       .collection(PENDING_DELETIONS_COLLECTION)
       .where("purgeAt", "<=", now)
       .orderBy("purgeAt", "asc")
-      .limit(10)
+      .limit(5)
       .get();
 
     let purged = 0;
     let failed = 0;
-    const leaseMs = 5 * 60_000;
     for (const docSnap of expiredSnap.docs) {
+      if (Date.now() >= deadlineMs) break;
       const claimed = await db.runTransaction(async (tx) => {
         const fresh = await tx.get(docSnap.ref);
         if (!fresh.exists) return null;
         const d = fresh.data() ?? {};
         const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
         if (leaseUntil > Date.now()) return null;
-        tx.update(docSnap.ref, { purgeLeaseUntil: Date.now() + leaseMs });
+        tx.update(docSnap.ref, { purgeLeaseUntil: Date.now() + PURGE_LEASE_MS });
         return d;
       });
       if (!claimed) continue;
@@ -2885,7 +2942,7 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
   const recoveryKey = typeof req.body?.recoveryKey === "string" ? req.body.recoveryKey.trim() : "";
   const keyId =
     (typeof req.body?.keyId === "string"
-      ? req.body.keyId.replace(/[\r\n]/g, "").trim().slice(0, 32)
+      ? req.body.keyId.replace(/[\r\n\u0000-\u001f\u007f]/g, "").trim().slice(0, 32)
       : "") || "default";
   if (!/^NX-[A-Z2-9]{4}(?:-[A-Z2-9]{4}){7}$/.test(recoveryKey)) {
     res.status(400).json({ error: "Invalid recovery key format." });
@@ -2893,6 +2950,10 @@ app.post("/api/auth/vault/send-recovery-key", async (req, res) => {
   }
 
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const db = admin.firestore();
     const [authUser, userSnap] = await Promise.all([
       admin.auth().getUser(decoded.uid),
@@ -3282,6 +3343,10 @@ app.post("/api/auth/devices/heartbeat", async (req, res) => {
   }
 
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const db = admin.firestore();
     const ref = db
       .collection("users")
@@ -3340,15 +3405,20 @@ app.get("/api/auth/devices", async (req, res) => {
   }
 
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const db = admin.firestore();
     const snap = await db
       .collection("users")
       .doc(decoded.uid)
       .collection(USER_SESSIONS_SUBCOLLECTION)
+      .where("revoked", "==", false)
+      .limit(50)
       .get();
     const devices = snap.docs
       .map((d) => d.data())
-      .filter((d) => d.revoked !== true)
       .map((d) => ({
         deviceId: typeof d.deviceId === "string" ? d.deviceId : "",
         name:
@@ -3400,6 +3470,10 @@ app.patch("/api/auth/devices/:deviceId", async (req, res) => {
       : "";
 
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const db = admin.firestore();
     const ref = db
       .collection("users")
@@ -3460,6 +3534,10 @@ app.delete("/api/auth/devices/:deviceId", async (req, res) => {
   }
 
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const db = admin.firestore();
     const userDocRef = db.collection("users").doc(decoded.uid);
     const sessionRef = userDocRef.collection(USER_SESSIONS_SUBCOLLECTION).doc(targetId);
@@ -3515,6 +3593,11 @@ app.get("/api/link-preview", async (req, res) => {
     return;
   }
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const preview = await fetchSafeLinkPreview(rawUrl);
     res.setHeader("Cache-Control", "private, max-age=300");
     res.json(preview);
@@ -3551,6 +3634,11 @@ app.get("/api/link-preview-image", async (req, res) => {
     return;
   }
   try {
+    if (await isAccountPendingDeletion(decoded.uid)) {
+      res.setHeader("Cache-Control", "no-store");
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const img = await fetchSafeLinkPreviewImage(rawUrl);
     res.setHeader("Content-Type", img.contentType);
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -3603,6 +3691,17 @@ app.post("/api/auth/email-change/send-otp", async (req, res) => {
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!isValidEmail(newEmail)) {
     res.status(400).json({ error: "Enter a valid new email address." });
+    return;
+  }
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-send-email",
+      hashEmailKey("email_change", newEmail),
+      OTP_SEND_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many verification codes sent to this email. Please wait 15 minutes." });
     return;
   }
 
@@ -3729,6 +3828,17 @@ app.post("/api/auth/email-change/confirm", async (req, res) => {
     res.status(400).json({ error: "Enter a valid email address and 6-digit code." });
     return;
   }
+  if (
+    await checkDistributedRateLimit(
+      "email-chg-confirm-email",
+      hashEmailKey("email_change", newEmail),
+      OTP_VERIFY_RATE_MAX_REQUESTS,
+      RATE_WINDOW_MS
+    )
+  ) {
+    res.status(429).json({ error: "Too many verification attempts for this email. Please wait 15 minutes." });
+    return;
+  }
 
   let lockRef: FirebaseFirestore.DocumentReference | null = null;
   try {
@@ -3818,34 +3928,34 @@ app.post("/api/auth/email-change/confirm", async (req, res) => {
     }
 
     if (oldEmail && oldEmail !== newEmail) {
-      try {
-        await sendNexusMail({
-          to: oldEmail,
-          subject: "Your Nexus account email was changed",
-          text: `Your Nexus account email was updated from ${oldEmail} to ${newEmail}. If you did not make this change, contact support immediately and secure your account.`,
-          html: renderEmailShell(
-            "N · NEXUS SECURITY",
-            "Email address updated",
-            `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email was changed from <strong style="color:#ffffff;">${escapeHtml(oldEmail)}</strong> to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>. If you did not authorize this change, reset your credentials immediately.</p>`
-          ),
-        });
-      } catch {
-        // Non-fatal alert failure after atomic update.
-      }
-      try {
-        await sendNexusMail({
-          to: newEmail,
-          subject: "Your Nexus account email is updated",
-          text: `Your Nexus account email has been updated to ${newEmail}. You can now use this address to sign in and recover your account.`,
-          html: renderEmailShell(
-            "N · NEXUS SECURITY",
-            "New email confirmed",
-            `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email is now set to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>.</p>`
-          ),
-        });
-      } catch {
-        // Non-fatal confirmation failure after atomic update.
-      }
+      await Promise.allSettled([
+        sendNexusMail(
+          {
+            to: oldEmail,
+            subject: "Your Nexus account email was changed",
+            text: `Your Nexus account email was updated from ${oldEmail} to ${newEmail}. If you did not make this change, contact support immediately and secure your account.`,
+            html: renderEmailShell(
+              "N · NEXUS SECURITY",
+              "Email address updated",
+              `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email was changed from <strong style="color:#ffffff;">${escapeHtml(oldEmail)}</strong> to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>. If you did not authorize this change, reset your credentials immediately.</p>`
+            ),
+          },
+          7_000
+        ),
+        sendNexusMail(
+          {
+            to: newEmail,
+            subject: "Your Nexus account email is updated",
+            text: `Your Nexus account email has been updated to ${newEmail}. You can now use this address to sign in and recover your account.`,
+            html: renderEmailShell(
+              "N · NEXUS SECURITY",
+              "New email confirmed",
+              `<p style="margin:0;font-size:14px;line-height:1.55;color:#a0a0a5;">Your Nexus account email is now set to <strong style="color:#ffffff;">${escapeHtml(newEmail)}</strong>.</p>`
+            ),
+          },
+          7_000
+        ),
+      ]);
     }
 
     res.json({

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_BYTES: u64 = 100 * 1024 * 1024;
 const MIN_EXE_BYTES: u64 = 200 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const DOWNLOAD_WALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestPlatformEntry {
@@ -159,21 +159,30 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_semver_parts(v: &str) -> (Vec<u64>, Vec<String>) {
+fn parse_semver_parts(v: &str) -> Option<(Vec<u64>, Vec<String>)> {
     let without_meta = v
         .trim()
         .trim_start_matches(['v', 'V'])
         .split('+')
         .next()
-        .unwrap_or("0");
+        .unwrap_or("");
+    if without_meta.is_empty() {
+        return None;
+    }
     let (core_str, pre_str) = match without_meta.split_once('-') {
         Some((c, p)) => (c, p),
         None => (without_meta, ""),
     };
-    let core = core_str
-        .split('.')
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect();
+    let mut core = Vec::new();
+    for part in core_str.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        core.push(part.parse::<u64>().ok()?);
+    }
+    if core.is_empty() {
+        return None;
+    }
     let pre = if pre_str.is_empty() {
         Vec::new()
     } else {
@@ -183,12 +192,15 @@ fn parse_semver_parts(v: &str) -> (Vec<u64>, Vec<String>) {
             .map(|s| s.to_string())
             .collect()
     };
-    (core, pre)
+    Some((core, pre))
 }
 
 fn is_newer_version(remote: &str, current: &str) -> bool {
-    let (a_core, a_pre) = parse_semver_parts(remote);
-    let (b_core, b_pre) = parse_semver_parts(current);
+    let (Some((a_core, a_pre)), Some((b_core, b_pre))) =
+        (parse_semver_parts(remote), parse_semver_parts(current))
+    else {
+        return false;
+    };
     let len = a_core.len().max(b_core.len());
     for i in 0..len {
         let av = *a_core.get(i).unwrap_or(&0);
@@ -439,10 +451,14 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, Stri
         eprintln!("[NexusUpdater] Invalid update manifest JSON: {e}");
         "Update details could not be read. Please try again later.".to_string()
     })?;
+    let clean_ver = manifest.version.trim().trim_start_matches(['v', 'V']);
+    let expected_asset_url = format!(
+        "https://github.com/Spandan-0230/nexus-client/releases/download/v{clean_ver}/nexus-client.exe"
+    );
     let entry = manifest.platforms.get("windows-x86_64");
     let valid_entry = entry.filter(|e| {
         is_valid_sha256_hex(e.sha256.trim())
-            && e.url.starts_with("https://github.com/Spandan-0230/nexus-client/releases/download/")
+            && e.url.trim() == expected_asset_url
             && parse_https_url(&e.url).is_ok()
     });
     let update_available =
@@ -488,6 +504,7 @@ fn escape_cmd_path(path: &str) -> Result<String, String> {
         || path.contains('\r')
         || path.contains('\n')
         || path.contains('%')
+        || path.contains('!')
         || path.contains('&')
         || path.contains('|')
         || path.contains('^')
@@ -549,7 +566,13 @@ pub fn download_and_install(
 
     // Fail fast if installed in a read-only folder (e.g. Program Files without elevation).
     let probe_path = exe_dir.join(format!(".nexus-update-probe-{}", std::process::id()));
-    if File::create(&probe_path).is_err() {
+    let _ = fs::remove_file(&probe_path);
+    if File::options()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .is_err()
+    {
         return Err(
             "Nexus is in a protected folder. Move Nexus to a writable folder or download the latest release manually."
                 .to_string(),
@@ -558,6 +581,24 @@ pub fn download_and_install(
     let _ = fs::remove_file(&probe_path);
 
     let dir = updates_dir()?;
+    // Best-effort cleanup of stale update artifacts older than 1 hour.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if (name.starts_with("nexus-client-update-") && name.ends_with(".exe"))
+                || (name.starts_with("apply-update-") && name.ends_with(".cmd"))
+            {
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600))
+                {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -581,16 +622,26 @@ pub fn download_and_install(
         return Err("Update package exceeds allowed size limit.".to_string());
     }
 
-    let mut file = File::create(&staged_exe).map_err(|e| {
-        eprintln!("[NexusUpdater] Failed creating staged update: {e}");
-        "Could not prepare update file. Please try again.".to_string()
-    })?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&staged_exe)
+        .map_err(|e| {
+            eprintln!("[NexusUpdater] Failed creating staged update: {e}");
+            "Could not prepare update file. Please try again.".to_string()
+        })?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 32 * 1024];
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = 255;
+    let download_deadline = Instant::now() + DOWNLOAD_WALL_TIMEOUT;
 
     loop {
+        if Instant::now() >= download_deadline {
+            drop(file);
+            let _ = fs::remove_file(&staged_exe);
+            return Err("Update download timed out. Please try again.".to_string());
+        }
         let mut read: u32 = 0;
         let read_res = unsafe {
             WinHttpReadData(
@@ -722,29 +773,46 @@ pub fn download_and_install(
 
     let script = format!(
         "@echo off\r\n\
-         setlocal\r\n\
+         chcp 65001 >NUL\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          set \"SRC={src}\"\r\n\
          set \"DST={dst}\"\r\n\
+         set \"NEW={dst}.new\"\r\n\
+         set \"BAK={dst}.bak\"\r\n\
          set \"FAIL={fail}\"\r\n\
          set /a TRIES=0\r\n\
          :waitpid\r\n\
          \"{tasklist}\" /FI \"PID eq {pid}\" /FO CSV /NH 2>NUL | \"{findstr}\" /R /C:\",[^0-9]{pid}[^0-9],\" >NUL\r\n\
          if \"%ERRORLEVEL%\"==\"0\" (\r\n\
            set /a TRIES+=1\r\n\
-           if %TRIES% GEQ 20 goto copyfile\r\n\
+           if %TRIES% GEQ 19 goto copyfile\r\n\
            \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
            goto waitpid\r\n\
          )\r\n\
          :copyfile\r\n\
          set /a CTRIES=0\r\n\
          :copyloop\r\n\
-         copy /Y \"%SRC%\" \"%DST%\" >NUL 2>NUL\r\n\
+         copy /Y \"%SRC%\" \"%NEW%\" >NUL 2>NUL\r\n\
          if errorlevel 1 (\r\n\
            set /a CTRIES+=1\r\n\
-           if %CTRIES% GEQ 12 goto copyfailed\r\n\
+           if %CTRIES% GEQ 11 goto copyfailed\r\n\
            \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
            goto copyloop\r\n\
          )\r\n\
+         del /Q \"%BAK%\" >NUL 2>NUL\r\n\
+         move /Y \"%DST%\" \"%BAK%\" >NUL 2>NUL\r\n\
+         if errorlevel 1 (\r\n\
+           set /a CTRIES+=1\r\n\
+           if %CTRIES% GEQ 11 goto copyfailed\r\n\
+           \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
+           goto copyloop\r\n\
+         )\r\n\
+         move /Y \"%NEW%\" \"%DST%\" >NUL 2>NUL\r\n\
+         if errorlevel 1 (\r\n\
+           move /Y \"%BAK%\" \"%DST%\" >NUL 2>NUL\r\n\
+           goto copyfailed\r\n\
+         )\r\n\
+         del /Q \"%BAK%\" >NUL 2>NUL\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
          :launch\r\n\
          start \"\" \"%DST%\"\r\n\
@@ -752,6 +820,7 @@ pub fn download_and_install(
          exit /b 0\r\n\
          :copyfailed\r\n\
          echo failed>\"%FAIL%\"\r\n\
+         del /Q \"%NEW%\" >NUL 2>NUL\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
          start \"\" \"%DST%\"\r\n\
          del /Q \"%~f0\" >NUL 2>NUL\r\n",
@@ -772,7 +841,7 @@ pub fn download_and_install(
 
     Command::new(&cmd_exe)
         .args(["/D", "/C", &script_arg])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| {
             let _ = fs::remove_file(&staged_exe);
@@ -785,4 +854,28 @@ pub fn download_and_install(
     std::thread::sleep(std::time::Duration::from_millis(350));
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_rejects_malformed_and_orders_correctly() {
+        assert!(is_newer_version("0.2.9", "0.2.8"));
+        assert!(!is_newer_version("0.2.8", "0.2.8"));
+        assert!(!is_newer_version("0.2.7", "0.2.8"));
+        assert!(!is_newer_version("1.abc.0", "0.2.8"));
+        assert!(is_newer_version("1.0.0", "1.0.0-beta.1"));
+        assert!(!is_newer_version("1.0.0-beta.1", "1.0.0"));
+    }
+
+    #[test]
+    fn escape_cmd_path_blocks_delayed_expansion_and_metachars() {
+        assert!(escape_cmd_path(r"C:\Users\Alice\nexus-client.exe").is_ok());
+        assert!(escape_cmd_path(r"C:\Users\Ali!ce\nexus.exe").is_err());
+        assert!(escape_cmd_path(r"C:\Users\A(1)\nexus.exe").is_err());
+        assert!(escape_cmd_path(r"C:\Users\A%B\nexus.exe").is_err());
+        assert!(escape_cmd_path(r"C:\Users\A&B\nexus.exe").is_err());
+    }
 }

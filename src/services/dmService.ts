@@ -67,7 +67,11 @@ import {
   type EncryptedEnvelope,
   type IdentityPublicKeyJwk,
 } from "./e2ee";
-import { notifyEvent, notifyIncomingMessage } from "./notificationService";
+import {
+  consumeBufferedAndroidDeliveredDmEntries,
+  notifyEvent,
+  notifyIncomingMessage,
+} from "./notificationService";
 import { triggerRemotePush } from "./pushService";
 
 const AUTH_API_URL = (
@@ -311,16 +315,13 @@ function maybeSyncConversationKeyToAndroid(
     });
 }
 
-function mergeAndroidDeliveredNotifIds(state: StoredNotifState): boolean {
-  const bridge = getAndroidCryptoNotifBridge();
-  if (!bridge?.consumeDeliveredNotifIds) return false;
+function mergeAndroidDeliveredNotifIds(myUid: string, state: StoredNotifState): boolean {
   try {
-    const raw = bridge.consumeDeliveredNotifIds();
-    if (!raw || raw === "[]") return false;
-    const arr = JSON.parse(raw) as Array<{ k?: string; c?: string; cat?: string; t?: number }>;
+    const arr = consumeBufferedAndroidDeliveredDmEntries(myUid);
     if (!Array.isArray(arr) || arr.length === 0) return false;
     let dirty = false;
     for (const item of arr) {
+      if (item?.cat === "group_message") continue;
       const k = typeof item?.k === "string" ? item.k : "";
       const c = typeof item?.c === "string" ? item.c : "";
       const t = typeof item?.t === "number" && item.t > 0 ? item.t : 0;
@@ -758,7 +759,15 @@ export async function uploadEncryptedDmMedia(
     throw new Error(`"${file.name}" exceeds the 10 MB synced file limit.`);
   }
 
-  const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid);
+  const cryptoCtx = await resolveConversationCrypto(
+    myUid,
+    vaultKey,
+    conversationId,
+    peerUid,
+    undefined,
+    false,
+    true
+  );
   if (!cryptoCtx.sharedKey) {
     throw new Error("Peer encryption key is unavailable; cannot encrypt attachment.");
   }
@@ -1008,7 +1017,8 @@ async function resolveConversationCrypto(
   conversationId: string,
   peerUid: string,
   peerPubKeyOverride?: IdentityPublicKeyJwk | null,
-  skipAndroidKeySync = false
+  skipAndroidKeySync = false,
+  requireTrustedKey = false
 ): Promise<{
   sharedKey: CryptoKey | null;
   myPublicJwk: IdentityPublicKeyJwk;
@@ -1062,10 +1072,17 @@ async function resolveConversationCrypto(
     safetyFpCache.set(fpCacheKey, safetyFingerprint);
   }
 
-  if (!skipAndroidKeySync) {
-    // Enforce TOFU check inside resolveConversationCrypto so NO caller can push an unverified changed key to Android.
+  if (!skipAndroidKeySync || requireTrustedKey) {
+    // Enforce TOFU check inside resolveConversationCrypto so NO caller can push an unverified
+    // changed key to Android or encrypt outbound messages/media to a changed peer key.
     const tofu = await checkOrPinPeerKey(myUid, peerUid, peerPublicJwk);
-    if (tofu.status !== "changed") {
+    if (tofu.status === "changed") {
+      if (requireTrustedKey) {
+        throw new Error(
+          "This user's encryption key changed. Verify their safety number before sending."
+        );
+      }
+    } else if (!skipAndroidKeySync) {
       maybeSyncConversationKeyToAndroid(conversationId, pair.privateKey, peerPublicJwk, myKeySig);
     }
   }
@@ -2264,7 +2281,7 @@ export function subscribeConversations(
 
     if (effectiveAllowNotifications) {
       pendingAllowNotifications = false;
-      let stateDirty = mergeAndroidDeliveredNotifIds(notifState);
+      let stateDirty = mergeAndroidDeliveredNotifIds(myUid, notifState);
       for (const item of notifCandidates) {
         if (disposed) return;
         const prevMeta = notifState.knownStatusByConv[item.convId];
@@ -3072,7 +3089,9 @@ export async function sendDmMessage(
     vaultKey,
     convId,
     peerUid,
-    opts?.peerPubKey ?? undefined
+    opts?.peerPubKey ?? undefined,
+    false,
+    true
   );
   if (!cryptoCtx.sharedKey) {
     throw new Error(
@@ -3124,7 +3143,7 @@ export async function sendDmMessage(
       id: msgId,
       text: trimmed,
       timestamp: optimisticMsg.timestamp,
-      createdAtMs: now,
+      createdAtMs: msgCreatedAtMs,
       ...(replyTo ? { replyTo } : {}),
       ...(attachments ? { attachments } : {}),
     };
@@ -3263,7 +3282,15 @@ export async function editDmMessage(
     throw new Error(`Message exceeds the ${MAX_DM_TEXT_LENGTH.toLocaleString()} character limit.`);
   }
 
-  const cryptoCtx = await resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid);
+  const cryptoCtx = await resolveConversationCrypto(
+    myUid,
+    vaultKey,
+    conversationId,
+    peerUid,
+    undefined,
+    false,
+    true
+  );
   if (!cryptoCtx.sharedKey) {
     throw new Error("Peer encryption key is unavailable; cannot re-encrypt edited message.");
   }
@@ -3563,9 +3590,12 @@ export async function markConversationRead(
   const prevMsgAt = lastDeliveredMsgAt.get(key);
   const prevWritten = lastDeliveredWritten.get(key);
   if (!alreadyDelivered) {
-    patch[`lastDeliveredAt.${myUid}`] = safeReadAtMs;
+    // When read receipts are disabled, cap delivered timestamp to the message time so peers
+    // cannot infer when the chat was opened from wall-clock lastDeliveredAt.
+    const safeDeliveredMs = sendReadReceipt ? safeReadAtMs : Math.min(safeMsgMs, wallNow);
+    patch[`lastDeliveredAt.${myUid}`] = safeDeliveredMs;
     lastDeliveredMsgAt.set(key, safeMsgMs);
-    lastDeliveredWritten.set(key, safeReadAtMs);
+    lastDeliveredWritten.set(key, safeDeliveredMs);
   }
   try {
     await updateDoc(doc(db, "conversations", conversationId), patch);

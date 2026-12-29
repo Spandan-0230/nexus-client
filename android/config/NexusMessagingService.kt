@@ -113,7 +113,8 @@ class NexusMessagingService : FirebaseMessagingService() {
 
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
     const val DEFAULT_NOTIFICATION_ID = 2000
-    private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,128}$")
+    private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,260}$")
+    private val KEYSTORE_LOCK = Any()
     private val GROUP_SENDER_PREFIX_RE = Regex("^@([A-Za-z0-9_.-]{1,32}):\\s*([\\s\\S]*)$")
 
     fun isDebugBuild(context: Context): Boolean {
@@ -251,13 +252,23 @@ class NexusMessagingService : FirebaseMessagingService() {
         context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
         return
       }
-      if (clean.length in 32..80_000 && clean.startsWith("data:image/")) {
+      if (
+        clean.length in 32..80_000 &&
+        (clean.startsWith("data:image/webp;base64,", ignoreCase = true) ||
+          clean.startsWith("data:image/jpeg;base64,", ignoreCase = true) ||
+          clean.startsWith("data:image/png;base64,", ignoreCase = true))
+      ) {
         try {
           val commaIdx = clean.indexOf(',')
           if (commaIdx > 0) {
             val bytes = Base64.decode(clean.substring(commaIdx + 1), Base64.DEFAULT)
             if (bytes.isNotEmpty() && bytes.size <= 64 * 1024) {
-              file.writeBytes(bytes)
+              val tmp = File(file.parentFile, "${file.name}.tmp")
+              tmp.writeBytes(bytes)
+              if (!tmp.renameTo(file)) {
+                file.writeBytes(bytes)
+                tmp.delete()
+              }
               // Remove legacy SharedPreferences copy once migrated to file storage.
               context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
             }
@@ -497,24 +508,26 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey? {
-      return try {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        val spec = KeyGenParameterSpec.Builder(
-          KEYSTORE_ALIAS,
-          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-          .setKeySize(256)
-          .build()
-        gen.init(spec)
-        gen.generateKey()
-      } catch (e: Exception) {
-        Log.w(TAG, "Keystore key unavailable: ${e.message}")
-        null
+      synchronized(KEYSTORE_LOCK) {
+        return try {
+          val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+          val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+          if (existing != null) return existing
+          val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+          val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+          )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+          gen.init(spec)
+          gen.generateKey()
+        } catch (e: Exception) {
+          Log.w(TAG, "Keystore key unavailable: ${e.message}")
+          null
+        }
       }
     }
 
@@ -548,14 +561,24 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     fun clearAllNotificationState(context: Context) {
-      context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().apply()
-      context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().commit()
+      context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().commit()
+      synchronized(KEYSTORE_LOCK) {
+        try {
+          val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+          if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            ks.deleteEntry(KEYSTORE_ALIAS)
+          }
+        } catch (_: Exception) {
+          // Non-fatal
+        }
+      }
       synchronized(DELIVERED_LOCK) {
         context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().commit()
       }
-      context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
-      context.getSharedPreferences("nexus_updater", Context.MODE_PRIVATE).edit().clear().apply()
-      context.getSharedPreferences("nexus_camera", Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().commit()
+      context.getSharedPreferences("nexus_updater", Context.MODE_PRIVATE).edit().clear().commit()
+      context.getSharedPreferences("nexus_camera", Context.MODE_PRIVATE).edit().clear().commit()
       try {
         File(context.cacheDir, "camera").deleteRecursively()
       } catch (_: Exception) {
@@ -935,7 +958,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
         .edit()
         .remove(KEY_FCM_TOKEN)
-        .apply()
+        .commit()
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -1154,6 +1177,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         .setWhen(sentAtMs)
         .setShowWhen(true)
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setOnlyAlertOnce(true)
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
 
@@ -1204,7 +1228,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       // Post the notification first for instant alerts, then send delivery ack synchronously
       // on the FCM worker thread (bounded <=4.5s) before onMessageReceived returns so Doze
       // never kills the process mid-request and drops double grey ticks.
-      if (shouldAck) {
+      if (shouldAck && getCachedToken(applicationContext).isNotEmpty()) {
         postDeliveryAck(
           ackRecipientUid,
           conversationId,

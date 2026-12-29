@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -23,6 +27,25 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Verify version consistency across manifests
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const pkgSec = (cargo.split(/^\[package\]/m)[1] || "").split(/^\[/m)[0];
+            const cargoV = (pkgSec.match(/^version\s*=\s*"([^"]+)"/m) || [])[1];
+            const upd = (fs.readFileSync("src/services/updaterService.ts", "utf8").match(/APP_VERSION_FALLBACK\s*=\s*"([^"]+)"/) || [])[1];
+            if (!pkg || pkg !== tauri || pkg !== cargoV || pkg !== upd) {
+              console.error("Version mismatch:", { pkg, tauri, cargoV, upd });
+              process.exit(1);
+            }
+            if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME !== "v" + pkg) {
+              console.error("Tag mismatch:", process.env.GITHUB_REF_NAME, "vs v" + pkg);
+              process.exit(1);
+            }
+          '
       - run: npm ci
       - run: npm --prefix server ci
       - run: npx tsc --noEmit
@@ -44,7 +67,7 @@ jobs:
         with:
           workspaces: src-tauri -> target
       - run: npm ci
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: npx tauri build --no-bundle
       - uses: actions/upload-artifact@v4
         with:
@@ -80,27 +103,52 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          umask 077
           node android/scripts/run-device.mjs --init
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
             echo "::error::Missing required ANDROID_KEYSTORE_* release secrets."
             exit 1
           fi
           case "$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" in
-            *$'\n'*|*$'\r'*)
-              echo "::error::Keystore secret contains invalid newline characters."
+            *$'\n'*|*$'\r'*|*$'\f'*)
+              echo "::error::Keystore secret contains invalid control characters."
               exit 1
               ;;
           esac
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > src-tauri/gen/android/release.keystore
+          chmod 600 src-tauri/gen/android/release.keystore
           python3 - <<'PY'
           import os
           def esc(val):
-              s = val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:").replace("#", "\\#").replace("!", "\\!")
-              if s.startswith(" "):
-                  s = "\\" + s
-              if s.startswith("\t"):
-                  s = "\\t" + s[1:]
-              return s
+              if "\x00" in val:
+                  raise SystemExit("Keystore secret contains NUL byte.")
+              out = []
+              leading = True
+              for ch in val:
+                  cp = ord(ch)
+                  if ch == "\\":
+                      out.append("\\\\")
+                      leading = False
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif ch == "\f":
+                      out.append("\\f")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == " " and leading:
+                      out.append("\\ ")
+                  elif ch in ("=", ":", "#", "!"):
+                      out.append("\\" + ch)
+                      leading = False
+                  elif cp < 0x20 or cp > 0x7E:
+                      out.append(f"\\u{cp:04x}")
+                      leading = False
+                  else:
+                      out.append(ch)
+                      leading = False
+              return "".join(out)
           lines = [
               f"storePassword={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
               f"password={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
@@ -108,9 +156,10 @@ jobs:
               f"keyPassword={esc(os.environ['ANDROID_KEY_PASSWORD'])}",
               "storeFile=release.keystore",
           ]
-          with open("src-tauri/gen/android/keystore.properties", "w", encoding="utf-8", newline="\n") as f:
+          with open("src-tauri/gen/android/keystore.properties", "w", encoding="ascii", newline="\n") as f:
               f.write("\n".join(lines) + "\n")
           PY
+          chmod 600 src-tauri/gen/android/keystore.properties
       - name: Build universal release APK
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
@@ -118,8 +167,9 @@ jobs:
         run: |
           node android/scripts/sync.mjs
           npx tauri android build --apk
-      - name: Stage APK
+      - name: Verify APK signature & stage
         run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
           mkdir -p releases
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk releases/nexus-client.apk
       - name: Clean signing secrets

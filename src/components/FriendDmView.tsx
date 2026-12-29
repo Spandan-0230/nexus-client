@@ -92,6 +92,7 @@ import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
   clearOutboxThread,
   enqueueOutboxMessage,
+  isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
 } from "../services/offlineOutbox";
@@ -1224,8 +1225,13 @@ export function FriendDmView({
         );
         return false;
       }
-      const nowMs = Date.now();
-      const timestamp = new Date(nowMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const origMs =
+        retryMeta?.createdAtMs && retryMeta.createdAtMs > 0
+          ? retryMeta.createdAtMs
+          : Date.now();
+      const timestamp =
+        retryMeta?.timestamp ||
+        new Date(origMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       setComposerError(null);
       await enqueueOutboxMessage(myUid, vaultKey, {
         id: clientMessageId,
@@ -1234,7 +1240,7 @@ export function FriendDmView({
         peerUid: conversation.peerUid,
         text: trimmed,
         replyTo,
-        createdAtMs: nowMs,
+        createdAtMs: origMs,
         timestamp,
         queuedForAccept: true,
       });
@@ -1246,7 +1252,7 @@ export function FriendDmView({
           authorUid: myUid,
           text: trimmed,
           timestamp,
-          createdAtMs: nowMs,
+          createdAtMs: origMs,
           pinned: false,
           replyTo,
           deliveryStatus: "queued",
@@ -1301,18 +1307,7 @@ export function FriendDmView({
           prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
         );
         if ((!attachments || attachments.length === 0) && trimmed) {
-          const msgCode =
-            typeof err === "object" && err !== null && "code" in err
-              ? String((err as { code?: unknown }).code || "")
-              : "";
-          const lowerErr = errMsg.toLowerCase();
-          const isPermanent =
-            msgCode === "permission-denied" ||
-            lowerErr.includes("blocked") ||
-            lowerErr.includes("declined") ||
-            lowerErr.includes("only accepts messages from friends") ||
-            lowerErr.includes("exceeds");
-          if (isPermanent) {
+          if (isPermanentOutboxError(err)) {
             await removeOutboxMessage(myUid, clientMessageId).catch(() => undefined);
           } else {
             const origMs =
@@ -2279,8 +2274,8 @@ export function FriendDmView({
                   <MessageGestureItem
                     id={`fdm-msg-${msg.id}`}
                     isOwn={isMine}
-                    canEdit={editable}
-                    disabled={isEditing || isEditingNote || selectMode}
+                    canEdit={editable && !isBlocked && !isDeclined}
+                    disabled={isEditing || isEditingNote || selectMode || isBlocked || isDeclined}
                     ariaLabel={`${authorLabel}: ${msg.text}`}
                     className={`dash-dm-row dash-fdm-flat-row ${isGrouped ? "is-grouped" : ""} ${msg.pinned ? "is-pinned" : ""} ${highlightedId === msg.id ? "is-highlighted" : ""} ${msg.replyTo ? "has-reply" : ""} ${status === "sending" ? "is-sending" : ""} ${status === "error" ? "is-error" : ""}`}
                     onReply={() => handleReplyAction(msg)}
@@ -3206,6 +3201,16 @@ export function FriendDmInfoPanel({
   const [avatarPreviewOpen, setAvatarPreviewOpen] = useState(false);
   const privacyPrefs = usePrivacyPrefs();
   const [holdPct, setHoldPct] = useState(0);
+
+  useEffect(() => {
+    setPanelTab("pinned");
+    setCopiedKey(false);
+    setEditingNick(false);
+    setNickDraft(conversation.nickname || "");
+    setNickBusy(false);
+    setMuteMenuOpen(false);
+    setAvatarPreviewOpen(false);
+  }, [conversation.id]);
 
   useEffect(() => {
     if (!muteMenuOpen) return;

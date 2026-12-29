@@ -259,6 +259,14 @@ export function toUserErrorMessage(
   }
   if (typeof err === "object" && err !== null && "code" in err) {
     const code = String((err as { code: unknown }).code);
+    // Preserve friendly server-authored provider guidance on AuthApiError (e.g., which
+    // OAuth provider owns an existing email) instead of overwriting with generic Firebase text.
+    if (err instanceof AuthApiError && code === "auth/email-already-in-use") {
+      const apiMsg = err.message.trim();
+      if (apiMsg && apiMsg.length <= 180 && !apiMsg.includes("\n") && !INTERNAL_ERROR_RE.test(apiMsg)) {
+        return apiMsg;
+      }
+    }
     if (
       code.startsWith("auth/") ||
       code.startsWith("firestore/") ||

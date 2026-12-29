@@ -269,7 +269,12 @@ export function LinkPreviewCard({ text }: { text: string }) {
           alt=""
           loading="lazy"
           className="nx-link-preview-img"
-          onError={() => setThumbUrl(null)}
+          onError={() => {
+            setThumbUrl((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return null;
+            });
+          }}
         />
       )}
     </a>

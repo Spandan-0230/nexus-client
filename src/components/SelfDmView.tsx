@@ -399,11 +399,15 @@ export function SelfDmView({
   };
 
   const handleBulkDelete = async () => {
-    if (selectedMessages.length === 0) return;
+    const targets = selectedMessages.filter((m) => m.deliveryStatus !== "sending");
+    if (targets.length === 0) {
+      emitUiHint("Syncing", "Wait until messages finish sending before deleting.", "warning");
+      return;
+    }
     setBulkBusy(true);
     let ok = 0;
     try {
-      for (const m of selectedMessages) {
+      for (const m of targets) {
         try {
           await onDeleteMessage(m);
           ok += 1;
@@ -793,10 +797,12 @@ export function SelfDmView({
     setSending(true);
     setComposerError(null);
     const replyToSend = replyTarget ?? undefined;
-    setReplyTarget(null);
     void onSendMessage("", [file], replyToSend, (label, pct) => {
       setUploadState({ label, pct });
     })
+      .then(() => {
+        setReplyTarget((cur) => (cur === replyTarget ? null : cur));
+      })
       .catch((err) => {
         setComposerError(toUserErrorMessage(err, "Could not send voice message."));
       })

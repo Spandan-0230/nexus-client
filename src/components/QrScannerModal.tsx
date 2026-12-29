@@ -14,7 +14,8 @@ function parseQrPayload(raw: string): { sessionId: string; secret: string } | nu
   if (!trimmed) return null;
   try {
     const url = new URL(trimmed);
-    if (url.protocol !== "nexus:" || (url.hostname !== "qr" && url.pathname !== "//qr" && url.pathname !== "/qr")) {
+    const isQrPath = url.hostname === "qr" || (!url.hostname && (url.pathname === "/qr" || url.pathname === "//qr"));
+    if (url.protocol !== "nexus:" || !isQrPath) {
       return null;
     }
     const s = url.searchParams.get("s") || "";

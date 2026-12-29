@@ -25,17 +25,24 @@ export function isAndroidClient(): boolean {
   return /Android/i.test(navigator.userAgent || "");
 }
 
+let volatileDeviceId: string | null = null;
+
 export function getOrCreateLocalDeviceId(): string {
   try {
     const existing = localStorage.getItem(DEVICE_ID_KEY);
     if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
+      volatileDeviceId = existing;
       return existing;
     }
-    const created = `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const created = volatileDeviceId || `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    volatileDeviceId = created;
     localStorage.setItem(DEVICE_ID_KEY, created);
     return created;
   } catch {
-    return `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    if (!volatileDeviceId) {
+      volatileDeviceId = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return volatileDeviceId;
   }
 }
 

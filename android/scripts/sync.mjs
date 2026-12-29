@@ -14,7 +14,7 @@ const GRADLE_RELEASE_SIGNING_BLOCK = `    ${SIGNING_MARKER_START}
     val nexusKeystorePropertiesFile = rootProject.file("keystore.properties")
     val nexusKeystoreProperties = Properties().apply {
         if (nexusKeystorePropertiesFile.exists()) {
-            nexusKeystorePropertiesFile.inputStream().use { load(it) }
+            nexusKeystorePropertiesFile.reader(Charsets.UTF_8).use { load(it) }
         }
     }
     signingConfigs {
@@ -133,6 +133,11 @@ function syncGradleDependencies() {
   content = content
     .replace(/JavaVersion\.VERSION_1_8/g, "JavaVersion.VERSION_17")
     .replace(/JvmTarget\.JVM_1_8/g, "JvmTarget.JVM_17");
+
+  // Pin compileSdk & targetSdk to match CI (.github/workflows/release.yml installs android-36).
+  content = content
+    .replace(/\bcompileSdk\s*=\s*\d+/g, "compileSdk = 36")
+    .replace(/\btargetSdk\s*=\s*\d+/g, "targetSdk = 36");
 
   // Wire release signingConfig from src-tauri/gen/android/keystore.properties when present.
   // Never silently debug-sign release builds unless NEXUS_ALLOW_DEBUG_RELEASE_SIGNING=1.

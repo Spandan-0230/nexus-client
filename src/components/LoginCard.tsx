@@ -397,7 +397,10 @@ export function LoginCard({
           setOtpDigits(EMPTY_OTP);
         } else if (err.code === "account-purged") {
           switchMode("login");
-          setFeedback({ kind: "error", text: err.message });
+          setFeedback({
+            kind: "error",
+            text: toUserErrorMessage(err, "This account has been permanently deleted."),
+          });
           return;
         } else if (
           err.code === "otp-expired" ||
@@ -411,7 +414,10 @@ export function LoginCard({
       }
       if (mode === "recover-account" && err instanceof AuthApiError && err.code === "account-purged") {
         switchMode("login");
-        setFeedback({ kind: "error", text: err.message });
+        setFeedback({
+          kind: "error",
+          text: toUserErrorMessage(err, "This account has been permanently deleted."),
+        });
         return;
       }
       setFeedback({

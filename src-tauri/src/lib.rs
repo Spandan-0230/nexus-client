@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,7 +39,14 @@ fn save_close_pref(app: &AppHandle, minimize_to_tray: bool) {
     if let Ok(dir) = app.path().app_config_dir() {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("close_behavior.txt");
-        let _ = std::fs::write(path, if minimize_to_tray { "tray" } else { "exit" });
+        let tmp = dir.join(format!("close_behavior.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, if minimize_to_tray { "tray" } else { "exit" }).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -259,6 +268,9 @@ const CALLBACK_SUCCESS_HTML: &str = r##"<!doctype html>
     <a id="returnBtn" class="return-btn" href="nexus://auth/done">Return to Nexus</a>
   </div>
   <script>
+    if (window.location.search) {
+      try { history.replaceState(null, "", window.location.pathname); } catch (_) {}
+    }
     if (/android/i.test(navigator.userAgent)) {
       document.getElementById("returnBtn").style.display = "inline-block";
       window.setTimeout(() => { window.location.href = "nexus://auth/done"; }, 250);
@@ -319,6 +331,9 @@ const CALLBACK_CANCEL_HTML: &str = r##"<!doctype html>
     <a id="returnBtn" class="return-btn" href="nexus://auth/done">Return to Nexus</a>
   </div>
   <script>
+    if (window.location.search) {
+      try { history.replaceState(null, "", window.location.pathname); } catch (_) {}
+    }
     if (/android/i.test(navigator.userAgent)) {
       document.getElementById("returnBtn").style.display = "inline-block";
       window.setTimeout(() => { window.location.href = "nexus://auth/done"; }, 250);
@@ -386,6 +401,11 @@ fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Re
 
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Result<(), String> {
+    if !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Refused to open invalid URL.".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -467,8 +487,7 @@ fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "bcrypt")]
-        #[link(name = "shell32")]
-    extern "system" {
+        extern "system" {
             fn BCryptGenRandom(
                 h_algorithm: *mut core::ffi::c_void,
                 pb_buffer: *mut u8,
@@ -527,7 +546,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn parse_callback_query(path: &str) -> (GoogleBrowserTokens, Option<String>) {
+fn parse_callback_query(path: &str) -> Result<(GoogleBrowserTokens, Option<String>), &'static str> {
     let mut id_token: Option<String> = None;
     let mut access_token: Option<String> = None;
     let mut conflict_provider: Option<String> = None;
@@ -539,18 +558,33 @@ fn parse_callback_query(path: &str) -> (GoogleBrowserTokens, Option<String>) {
                 let decoded = percent_decode(v);
                 if !decoded.is_empty() {
                     match k {
-                        "idToken" => id_token = Some(decoded),
-                        "accessToken" => access_token = Some(decoded),
-                        "conflictProvider" => conflict_provider = Some(decoded),
-                        "linkEmail" => link_email = Some(decoded),
-                        "state" => returned_state = Some(decoded),
+                        "idToken" => {
+                            if id_token.is_some() { return Err("Duplicate query param"); }
+                            id_token = Some(decoded);
+                        }
+                        "accessToken" => {
+                            if access_token.is_some() { return Err("Duplicate query param"); }
+                            access_token = Some(decoded);
+                        }
+                        "conflictProvider" => {
+                            if conflict_provider.is_some() { return Err("Duplicate query param"); }
+                            conflict_provider = Some(decoded);
+                        }
+                        "linkEmail" => {
+                            if link_email.is_some() { return Err("Duplicate query param"); }
+                            link_email = Some(decoded);
+                        }
+                        "state" => {
+                            if returned_state.is_some() { return Err("Duplicate query param"); }
+                            returned_state = Some(decoded);
+                        }
                         _ => {}
                     }
                 }
             }
         }
     }
-    (
+    Ok((
         GoogleBrowserTokens {
             id_token,
             access_token,
@@ -558,18 +592,39 @@ fn parse_callback_query(path: &str) -> (GoogleBrowserTokens, Option<String>) {
             link_email,
         },
         returned_state,
-    )
+    ))
 }
 
-fn read_request_line(
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CallbackPostBody {
+    id_token: Option<String>,
+    access_token: Option<String>,
+    conflict_provider: Option<String>,
+    link_email: Option<String>,
+    state: Option<String>,
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    host: String,
+    origin: String,
+    body: String,
+}
+
+fn read_http_request(
     stream: &mut TcpStream,
     session_seq: &AtomicU64,
     my_seq: u64,
-) -> Option<(String, String)> {
+) -> Option<ParsedHttpRequest> {
     let mut buffer = [0u8; 8192];
     let mut total = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
 
     loop {
         if Instant::now() >= deadline || session_seq.load(Ordering::SeqCst) != my_seq {
@@ -579,7 +634,24 @@ fn read_request_line(
             Ok(0) => break,
             Ok(n) => {
                 total.extend_from_slice(&buffer[..n]);
-                if total.windows(4).any(|w| w == b"\r\n\r\n") || total.len() > 32768 {
+                if header_end.is_none() {
+                    if let Some(pos) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&total[..pos]);
+                        for line in hdr_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().unwrap_or(0).min(32768);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(h_end) = header_end {
+                    if total.len() >= h_end + content_length || total.len() > 65536 {
+                        break;
+                    }
+                } else if total.len() > 32768 {
                     break;
                 }
             }
@@ -593,17 +665,57 @@ fn read_request_line(
         }
     }
 
-    let raw = String::from_utf8_lossy(&total);
-    let req_line = raw.lines().next()?;
+    let h_end = header_end.unwrap_or(total.len());
+    let hdr_bytes = if header_end.is_some() { &total[..h_end - 4] } else { &total[..] };
+    let hdr_str = String::from_utf8_lossy(hdr_bytes);
+    let mut lines = hdr_str.lines();
+    let req_line = lines.next()?;
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
-    Some((method, path))
+    let mut host = String::new();
+    let mut origin = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                host = v.trim().to_ascii_lowercase();
+            } else if k.trim().eq_ignore_ascii_case("origin") {
+                origin = v.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    let body = if header_end.is_some() && total.len() >= h_end {
+        let end = (h_end + content_length).min(total.len());
+        String::from_utf8_lossy(&total[h_end..end]).into_owned()
+    } else {
+        String::new()
+    };
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        body,
+    })
 }
 
 fn send_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_cors_json_response(
+    stream: &mut TcpStream,
+    status: &str,
+    allow_origin: &str,
+    body: &str,
+) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -665,9 +777,14 @@ async fn start_oauth_browser_auth(
         let encoded_provider = percent_encode(&provider_name);
         let encoded_state = percent_encode(&expected_state);
         let _ = &api_key;
+        let expected_host = format!("127.0.0.1:{port}");
+        let expected_origin = format!("https://{clean_auth_domain}");
         let live_url = format!(
             "https://{encoded_auth_domain}/google-auth.html?provider={encoded_provider}&port={port}&state={encoded_state}"
         );
+        if session_seq.load(Ordering::SeqCst) != my_seq {
+            return Err("Sign-in cancelled.".to_string());
+        }
         open_system_browser(&app_handle, &live_url, prefer_custom_tab)?;
 
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -679,10 +796,76 @@ async fn start_oauth_browser_auth(
                 Ok((mut stream, _)) => {
                     // Accepted sockets inherit non-blocking mode on Winsock; restore blocking so SO_RCVTIMEO applies.
                     let _ = stream.set_nonblocking(false);
-                    if let Some((method, path)) = read_request_line(&mut stream, &session_seq, my_seq) {
-                        let route_path = path.split_once('?').map(|(p, _)| p).unwrap_or(&path);
-                        if method == "GET" && route_path == "/callback" {
-                            let (tokens, returned_state) = parse_callback_query(&path);
+                    if let Some(req) = read_http_request(&mut stream, &session_seq, my_seq) {
+                        if req.host != expected_host {
+                            send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid host");
+                            continue;
+                        }
+                        let route_path = req.path.split_once('?').map(|(p, _)| p).unwrap_or(&req.path);
+                        if req.method == "OPTIONS" && (route_path == "/callback" || route_path == "/cancel") {
+                            if req.origin == expected_origin {
+                                send_cors_json_response(&mut stream, "204 No Content", &expected_origin, "");
+                            } else {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", "Forbidden");
+                            }
+                            continue;
+                        }
+                        if req.method == "POST" && route_path == "/callback" {
+                            if req.origin != expected_origin {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid origin");
+                                continue;
+                            }
+                            let Ok(payload) = serde_json::from_str::<CallbackPostBody>(&req.body) else {
+                                send_cors_json_response(&mut stream, "400 Bad Request", &expected_origin, r#"{"ok":false}"#);
+                                continue;
+                            };
+                            let state_ok = payload
+                                .state
+                                .as_deref()
+                                .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+                            if !state_ok {
+                                send_cors_json_response(&mut stream, "403 Forbidden", &expected_origin, r#"{"ok":false}"#);
+                                continue;
+                            }
+                            let has_token = payload.id_token.as_deref().is_some_and(|s| !s.is_empty())
+                                || payload.access_token.as_deref().is_some_and(|s| !s.is_empty());
+                            if !has_token {
+                                send_cors_json_response(&mut stream, "400 Bad Request", &expected_origin, r#"{"ok":false}"#);
+                                continue;
+                            }
+                            send_cors_json_response(&mut stream, "200 OK", &expected_origin, r#"{"ok":true}"#);
+                            return Ok(GoogleBrowserTokens {
+                                id_token: payload.id_token.filter(|s| !s.is_empty()),
+                                access_token: payload.access_token.filter(|s| !s.is_empty()),
+                                conflict_provider: payload.conflict_provider.filter(|s| !s.is_empty()),
+                                link_email: payload.link_email.filter(|s| !s.is_empty()),
+                            });
+                        }
+                        if req.method == "POST" && route_path == "/cancel" {
+                            if req.origin != expected_origin {
+                                send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid origin");
+                                continue;
+                            }
+                            let Ok(payload) = serde_json::from_str::<CallbackPostBody>(&req.body) else {
+                                send_cors_json_response(&mut stream, "400 Bad Request", &expected_origin, r#"{"ok":false}"#);
+                                continue;
+                            };
+                            let state_ok = payload
+                                .state
+                                .as_deref()
+                                .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
+                            if !state_ok {
+                                send_cors_json_response(&mut stream, "403 Forbidden", &expected_origin, r#"{"ok":false}"#);
+                                continue;
+                            }
+                            send_cors_json_response(&mut stream, "200 OK", &expected_origin, r#"{"ok":true}"#);
+                            return Err("Sign-in was cancelled.".to_string());
+                        }
+                        if req.method == "GET" && route_path == "/callback" {
+                            let Ok((tokens, returned_state)) = parse_callback_query(&req.path) else {
+                                send_http_response(&mut stream, "400 Bad Request", "text/plain", "Invalid callback parameters");
+                                continue;
+                            };
                             let state_ok = returned_state
                                 .as_deref()
                                 .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));
@@ -690,10 +873,17 @@ async fn start_oauth_browser_auth(
                                 send_http_response(&mut stream, "403 Forbidden", "text/plain", "Invalid OAuth state");
                                 continue;
                             }
+                            if tokens.id_token.is_none() && tokens.access_token.is_none() {
+                                send_http_response(&mut stream, "400 Bad Request", "text/plain", "Missing authentication token");
+                                continue;
+                            }
                             send_http_response(&mut stream, "200 OK", "text/html", CALLBACK_SUCCESS_HTML);
                             return Ok(tokens);
-                        } else if method == "GET" && route_path == "/cancel" {
-                            let (_, returned_state) = parse_callback_query(&path);
+                        } else if req.method == "GET" && route_path == "/cancel" {
+                            let Ok((_, returned_state)) = parse_callback_query(&req.path) else {
+                                send_http_response(&mut stream, "400 Bad Request", "text/plain", "Invalid callback parameters");
+                                continue;
+                            };
                             let state_ok = returned_state
                                 .as_deref()
                                 .is_some_and(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()));

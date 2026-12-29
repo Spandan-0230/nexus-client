@@ -499,7 +499,11 @@ describe("Client notification dedupe & outbox ID guards", () => {
     assert.ok(dm.includes("nexus-window-hidden"), "Desktop tray hide must flip presence offline immediately");
     assert.ok(priv.includes('type ReadReceiptStyle = "ticks" | "dots" | "line"'), "Missing ReadReceiptStyle union");
     assert.ok(fdv.includes("dash-kb-toolbar ${reactPopId === msg.id ? \"is-react-open\" : \"\"}"), "FriendDmView must lock hover toolbar open while reaction popover is open");
-    assert.ok(gdv.includes("(m.authorUid === myUid || isCreator) && isSyncedMsg(m)"), "GroupDmView multi-select must allow creator delete on synced messages only");
+    assert.ok(
+      gdv.includes("(m.authorUid === myUid || isCreator) &&") &&
+        gdv.includes('(isSyncedMsg(m) || (m.authorUid === myUid && m.deliveryStatus === "error"))'),
+      "GroupDmView multi-select must allow creator delete on synced messages and author delete on failed unsynced items"
+    );
     assert.ok(gdv.includes("onLatestMessageSyncRef.current?.("), "GroupDmView must report live latest message to heal stale sidebar preview");
     assert.ok(lp.includes("tryFetchYoutubeOembed"), "linkPreview must support YouTube oEmbed fast-path");
     assert.ok(lp.includes("MAX_BODY_BYTES = 512 * 1024"), "linkPreview HTML cap must allow >= 512 KB for modern heads");
@@ -582,9 +586,9 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
     const ab = fs.readFileSync(path.join(root, "src/services/authBridge.ts"), "utf8");
     assert.ok(srv.includes("getActivePendingDeletion(targetUid, false)"), "users/lookup must not trigger synchronous purge on GET");
     assert.ok(
-      srv.includes("const seenTokens = new Set<string>();") &&
-        srv.includes("const tokenToRefs = new Map"),
-      "notify and notify-group must deduplicate FCM tokens"
+      (srv.match(/const tokenToRefs = new Map/g) || []).length >= 2 &&
+        !srv.includes("const seenTokens = new Set"),
+      "notify and notify-group must deduplicate FCM tokens with tokenToRefs"
     );
     assert.ok(srv.includes("senderPendingSnap.exists"), "push endpoints must reject soft-deleted senders");
     assert.ok(lp.includes("HTTPS redirect downgrade blocked."), "linkPreview must block HTTPS->HTTP downgrade redirects");
@@ -670,5 +674,58 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
     assert.ok(updRs.includes('"/D", "/C"') && updRs.includes("/C:\\\",[^0-9]{pid}[^0-9],\\\""), "updater.rs must run cmd /D /C and use quote-safe findstr pattern");
     assert.ok(dm.includes("if (!peer || peer.deleted === true)"), "sendFriendRequest must check peer.deleted instead of usernameLower");
     assert.ok(dlMgr.includes("pendingBatchIds.clear()"), "downloadManager logout must clear pendingBatchIds");
+  });
+
+  it("enforces v3 audit fixes and real behavioral checks across hosting, release, Android, Rust, and server", async () => {
+    const { hasSafeRasterImageDimensions } = await import("../server/dist/linkPreview.js");
+    // Valid 100x100 PNG header
+    const okPng = Buffer.alloc(24);
+    okPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    okPng.write("IHDR", 12, "ascii");
+    okPng.writeUInt32BE(100, 16);
+    okPng.writeUInt32BE(100, 20);
+    assert.equal(hasSafeRasterImageDimensions(okPng, "image/png"), true);
+    // Decompression-bomb 10000x10000 PNG header must be rejected
+    const bombPng = Buffer.from(okPng);
+    bombPng.writeUInt32BE(10000, 16);
+    bombPng.writeUInt32BE(10000, 20);
+    assert.equal(hasSafeRasterImageDimensions(bombPng, "image/png"), false);
+
+    // Hosting CSP must not allow unsafe-inline scripts and external JS files must exist
+    const fbJson = JSON.parse(fs.readFileSync(path.join(root, "firebase.json"), "utf8"));
+    const csp = fbJson.hosting.headers[0].headers.find((h) => h.key === "Content-Security-Policy").value;
+    assert.ok(csp.includes("script-src 'self' https://www.gstatic.com/firebasejs/11.6.0/"), "firebase.json must pin script-src without unsafe-inline");
+    assert.ok(csp.includes("http://127.0.0.1:*"), "firebase.json must allow loopback POST callback");
+    assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"), "firebase.json must drop unsafe-inline from script-src");
+
+    const authActionHtml = fs.readFileSync(path.join(root, "hosting/auth-action.html"), "utf8");
+    const authActionJs = fs.readFileSync(path.join(root, "hosting/auth-action.js"), "utf8");
+    const googleAuthHtml = fs.readFileSync(path.join(root, "hosting/google-auth.html"), "utf8");
+    const googleAuthJs = fs.readFileSync(path.join(root, "hosting/google-auth.js"), "utf8");
+    assert.ok(authActionHtml.includes('<script type="module" src="/auth-action.js"></script>'));
+    assert.ok(authActionJs.includes("a-zA-Z0-9_-]{1,128}") && authActionJs.includes("sessionStorage"));
+    assert.ok(googleAuthHtml.includes('<script type="module" src="/google-auth.js"></script>'));
+    assert.ok(googleAuthJs.includes('method: "POST"') && googleAuthJs.includes("replaceState"));
+
+    // AndroidManifest must include MODIFY_AUDIO_SETTINGS so WebView voice recording works
+    const manifest = fs.readFileSync(path.join(root, "android/config/AndroidManifest.xml"), "utf8");
+    assert.ok(manifest.includes("android.permission.MODIFY_AUDIO_SETTINGS"));
+    assert.ok(manifest.includes('android:name=".NexusUpdateJobService"') && manifest.includes('android:exported="false"'));
+
+    // Desktop Rust OneDrive reparse-tag check + updater UTF-8 atomic swap
+    const dlRs = fs.readFileSync(path.join(root, "src-tauri/src/downloads.rs"), "utf8");
+    const updRs = fs.readFileSync(path.join(root, "src-tauri/src/updater.rs"), "utf8");
+    assert.ok(dlRs.includes("IO_REPARSE_TAG_SYMLINK") && dlRs.includes("IO_REPARSE_TAG_MOUNT_POINT"));
+    assert.ok(updRs.includes("chcp 65001 >NUL") && updRs.includes("DisableDelayedExpansion") && !updRs.includes("DETACHED_PROCESS"));
+    assert.ok(updRs.includes('releases/download/v{clean_ver}/nexus-client.exe'));
+
+    // scripts/release.mjs must reject unsafe/malformed flags at runtime
+    const { spawnSync } = await import("node:child_process");
+    for (const badArgs of [["--notes", "--publish"], ["--notes", ""], ["--unknown-flag"]]) {
+      const r = spawnSync(process.execPath, [path.join(root, "scripts/release.mjs"), ...badArgs], {
+        encoding: "utf8",
+      });
+      assert.notEqual(r.status, 0, `release.mjs must reject args ${JSON.stringify(badArgs)}`);
+    }
   });
 });
