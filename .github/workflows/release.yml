@@ -95,7 +95,12 @@ jobs:
           python3 - <<'PY'
           import os
           def esc(val):
-              return val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:")
+              s = val.replace("\\", "\\\\").replace("=", "\\=").replace(":", "\\:").replace("#", "\\#").replace("!", "\\!")
+              if s.startswith(" "):
+                  s = "\\" + s
+              if s.startswith("\t"):
+                  s = "\\t" + s[1:]
+              return s
           lines = [
               f"storePassword={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
               f"password={esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
@@ -117,6 +122,9 @@ jobs:
         run: |
           mkdir -p releases
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk releases/nexus-client.apk
+      - name: Clean signing secrets
+        if: always()
+        run: rm -f src-tauri/gen/android/release.keystore src-tauri/gen/android/keystore.properties
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk

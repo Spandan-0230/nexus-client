@@ -498,7 +498,10 @@ export function FriendDmView({
       if (navigator.onLine && !requiresAcceptToDeliver) {
         for (const s of saved) {
           if (!alive) break;
-          await dispatchSend(s.text, s.replyTo, s.id);
+          await dispatchSend(s.text, s.replyTo, s.id, undefined, undefined, {
+            createdAtMs: s.createdAtMs,
+            timestamp: s.timestamp,
+          });
         }
       }
     };
@@ -516,7 +519,10 @@ export function FriendDmView({
         void (async () => {
           for (const m of failed) {
             if (!alive) break;
-            await dispatchSend(m.text, m.replyTo, m.id);
+            await dispatchSend(m.text, m.replyTo, m.id, undefined, undefined, {
+              createdAtMs: m.createdAtMs,
+              timestamp: m.timestamp,
+            });
           }
         })();
       }
@@ -1187,7 +1193,8 @@ export function FriendDmView({
     replyTo?: ReplyRef,
     retryId?: string,
     restoreOnPreOptimisticError?: { text: string; replyTarget: ReplyRef | null },
-    attachments?: AttachmentMeta[]
+    attachments?: AttachmentMeta[],
+    retryMeta?: { createdAtMs?: number; timestamp?: string }
   ): Promise<boolean> => {
     const trimmed = text.trim();
     const hasAtts = Boolean(attachments && attachments.length > 0);
@@ -1266,6 +1273,8 @@ export function FriendDmView({
         attachments,
         clientMessageId,
         isRetry: Boolean(retryId),
+        createdAtMs: retryMeta?.createdAtMs,
+        timestamp: retryMeta?.timestamp,
         peerPubKey: conversation.peerProfile?.identityPubKey ?? undefined,
         conversationKnownOpen: conversation.status === "accepted" || conversation.status === "pending",
         onOptimistic: (optMsg) => {
@@ -1292,17 +1301,37 @@ export function FriendDmView({
           prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
         );
         if ((!attachments || attachments.length === 0) && trimmed) {
-          const nowMs = Date.now();
-          await enqueueOutboxMessage(myUid, vaultKey, {
-            id: clientMessageId,
-            kind: "dm",
-            threadId: conversation.id,
-            peerUid: conversation.peerUid,
-            text: trimmed,
-            replyTo,
-            createdAtMs: nowMs,
-            timestamp: new Date(nowMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          });
+          const msgCode =
+            typeof err === "object" && err !== null && "code" in err
+              ? String((err as { code?: unknown }).code || "")
+              : "";
+          const lowerErr = errMsg.toLowerCase();
+          const isPermanent =
+            msgCode === "permission-denied" ||
+            lowerErr.includes("blocked") ||
+            lowerErr.includes("declined") ||
+            lowerErr.includes("only accepts messages from friends") ||
+            lowerErr.includes("exceeds");
+          if (isPermanent) {
+            await removeOutboxMessage(myUid, clientMessageId).catch(() => undefined);
+          } else {
+            const origMs =
+              retryMeta?.createdAtMs && retryMeta.createdAtMs > 0
+                ? retryMeta.createdAtMs
+                : Date.now();
+            await enqueueOutboxMessage(myUid, vaultKey, {
+              id: clientMessageId,
+              kind: "dm",
+              threadId: conversation.id,
+              peerUid: conversation.peerUid,
+              text: trimmed,
+              replyTo,
+              createdAtMs: origMs,
+              timestamp:
+                retryMeta?.timestamp ||
+                new Date(origMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            });
+          }
         }
       }
       return false;
@@ -2031,7 +2060,7 @@ export function FriendDmView({
                 const pubKey = conversation.peerProfile?.identityPubKey;
                 if (!pubKey) return;
                 setTrustKeyBusy(true);
-                void trustPeerNewKey(myUid, conversation.peerUid, pubKey)
+                void trustPeerNewKey(myUid, conversation.peerUid, pubKey, vaultKey)
                   .then(() => {
                     setPeerKeyChanged(null);
                     emitUiHint("Key verified", `Trusted new safety code for ${peerLabel}.`);
@@ -2530,7 +2559,12 @@ export function FriendDmView({
                           <button
                             type="button"
                             className="dash-msg-retry-btn"
-                            onClick={() => void dispatchSend(msg.text, msg.replyTo, msg.id, undefined, msg.attachments)}
+                            onClick={() =>
+                              void dispatchSend(msg.text, msg.replyTo, msg.id, undefined, msg.attachments, {
+                                createdAtMs: msg.createdAtMs,
+                                timestamp: msg.timestamp,
+                              })
+                            }
                           >
                             <RotateCcw size={11} strokeWidth={2.2} />
                             <span>Retry</span>

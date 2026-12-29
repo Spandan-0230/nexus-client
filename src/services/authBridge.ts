@@ -1202,7 +1202,7 @@ function checkPendingDeletionStatus(
       const idToken = await user.getIdToken();
       const payload = await postAuthApi<{
         ok: boolean;
-        status: "active" | "pending_deletion" | "purged";
+        status: "active" | "pending_deletion" | "purged" | "purging";
         email?: string;
         username?: string;
         purgeAt?: number;
@@ -1227,6 +1227,14 @@ function checkPendingDeletionStatus(
         };
       }
 
+      if (payload.status === "purging") {
+        lastDeletionCheckOk = null;
+        return {
+          status: "purged",
+          message: "This account is currently completing permanent deletion. Please try again shortly.",
+        };
+      }
+
       if (payload.status === "purged") {
         lastDeletionCheckOk = null;
         return {
@@ -1237,7 +1245,14 @@ function checkPendingDeletionStatus(
 
       lastDeletionCheckOk = { uid: user.uid, at: Date.now() };
       return null;
-    } catch {
+    } catch (err) {
+      if (err instanceof AuthApiError && err.status === 409 && err.code === "account-purging") {
+        lastDeletionCheckOk = null;
+        return {
+          status: "purged",
+          message: "This account is currently completing permanent deletion. Please try again shortly.",
+        };
+      }
       return null;
     }
   })().finally(() => {

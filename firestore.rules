@@ -124,7 +124,7 @@ service cloud.firestore {
     // Subcollection: users/{uid}/self_media/{mediaId}/chunks
     // Document ID: {chunkId} (matches ^[0-9]{1,2}$ and equals string(index))
     // Fields:
-    //   - index: int (required, 0..24, immutable — updates disabled)
+    //   - index: int (required, 0..24 and < parent chunkCount, immutable — updates disabled)
     //   - iv: string (required, 16 chars [12-byte Base64], immutable — updates disabled)
     //   - ct: string (required, 1..850000 chars, immutable — updates disabled)
     //   - createdAt: timestamp (required, immutable — updates disabled)
@@ -173,10 +173,10 @@ service cloud.firestore {
     //   - lastMessageId: string | null (required, 1..128 chars when non-null)
     //   - lastMessageSenderUid: string | null (required, participant UID when non-null)
     //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
-    //   - lastReadAt: map<uid, int >= 0> (required, keys subset of participants)
-    //   - lastDeliveredAt: map<uid, int >= 0> (optional for legacy 15-field docs, keys subset of participants)
+    //   - lastReadAt: map<uid, int 0..now+5m> (required, keys subset of participants)
+    //   - lastDeliveredAt: map<uid, int 0..now+5m> (optional for legacy 15-field docs, keys subset of participants)
     //   - unreadCounts: map<uid, int >= 0> (required, keys subset of participants)
-    //   - typing: map<uid, int >= 0> (required, keys subset of participants)
+    //   - typing: map<uid, int 0..now+5m> (required, keys subset of participants)
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
     //
@@ -227,15 +227,15 @@ service cloud.firestore {
     //   - memberUids: list<string> (required, 2..5 unique UIDs 1..128 chars; creator in memberUids on create;
     //       creator may add/remove members while staying in memberUids; non-creator may remove only self)
     //   - memberKeys: map<uid, envelope map> (required, keys match memberUids exactly;
-    //       { v: 1, alg: 'AES-GCM-256', iv: 16 chars [12-byte Base64], ct: 16..512, fromUid: string 1..128 };
+    //       { v: 1, alg: 'AES-GCM-256', iv: 16 chars [12-byte Base64], ct: 16..1024, fromUid: string 1..128 };
     //       on create and for newly added/modified entries on update, fromUid must equal request.auth.uid)
-    //   - lastMessageAt: int (required, >= 0)
-    //   - lastMessageId: string | null (required, valid msgId when non-null)
-    //   - lastMessageSenderUid: string | null (required, in memberUids on create/meta update, 1..128 chars otherwise)
-    //   - lastMessagePreview: map | null (required, encrypted AES-GCM-256 envelope when non-null)
-    //   - typing: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
-    //   - lastReadAt: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
-    //   - lastDeliveredAt: map<uid, int >= 0> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
+    //   - lastMessageAt: int (required, >= 0; bounded <= now+5m on create)
+    //   - lastMessageId: string | null (required, null on create, valid msgId when non-null)
+    //   - lastMessageSenderUid: string | null (required, null on create, 1..128 chars otherwise)
+    //   - lastMessagePreview: map | null (required, null on create, encrypted AES-GCM-256 envelope when non-null)
+    //   - typing: map<uid, int 0..now+5m> (optional, size <= 20; self-only on create/update, 0 if present on create; departing/former UIDs prunable on remove/leave)
+    //   - lastReadAt: map<uid, int 0..now+5m> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
+    //   - lastDeliveredAt: map<uid, int 0..now+5m> (optional, size <= 20; self-only on create/update; departing/former UIDs prunable on remove/leave)
     //   - createdAt: timestamp (required, immutable on update)
     //   - updatedAt: timestamp (required)
     //   - lastMessage* rollback/clear allowed when prev.lastMessageId no longer exists (cleared to null/0 or rolled back to existing message's authorUid)
@@ -501,6 +501,13 @@ service cloud.firestore {
              m.keys().hasOnly(participants) &&
              m[p0] is int && m[p0] >= 0 &&
              m[p1] is int && m[p1] >= 0;
+    }
+
+    // Validate non-negative epoch millisecond timestamps with a 5-minute future clock-skew buffer.
+    function isValidBoundedEpochMs(val) {
+      return val is int &&
+             val >= 0 &&
+             val <= request.time.toMillis() + 300000;
     }
 
     // ===============================================================
@@ -918,13 +925,18 @@ service cloud.firestore {
              (data.status == 'blocked'
                ? data.blockedBy == request.auth.uid
                : data.blockedBy == null) &&
-             (data.lastMessageSenderUid == null ||
-              data.lastMessageSenderUid == request.auth.uid) &&
+             data.lastMessageAt == 0 &&
+             data.lastMessageId == null &&
+             data.lastMessageSenderUid == null &&
+             data.lastMessagePreview == null &&
+             isValidBoundedEpochMs(data.lastReadAt[data.initiatorUid]) &&
              data.lastReadAt[data.recipientUid] == 0 &&
              (!('lastDeliveredAt' in data) ||
-              data.lastDeliveredAt[data.recipientUid] == 0) &&
+              (isValidBoundedEpochMs(data.lastDeliveredAt[data.initiatorUid]) &&
+               data.lastDeliveredAt[data.recipientUid] == 0)) &&
              data.unreadCounts[data.initiatorUid] == 0 &&
              data.unreadCounts[data.recipientUid] == 0 &&
+             data.typing[data.initiatorUid] == 0 &&
              data.typing[data.recipientUid] == 0;
     }
 
@@ -999,7 +1011,7 @@ service cloud.firestore {
     function isValidParticipantMapSelfDiff(newMap, oldMap, uid) {
       let diffKeys = newMap.diff(oldMap).affectedKeys();
       return diffKeys.hasOnly([uid]) &&
-             (!(uid in diffKeys) || (uid in newMap && newMap[uid] is int && newMap[uid] >= 0));
+             (!(uid in diffKeys) || (uid in newMap && isValidBoundedEpochMs(newMap[uid])));
     }
 
     // Allows map size < 2 on update so surviving participants keep working after a deleted peer's keys are purged.
@@ -1018,8 +1030,7 @@ service cloud.firestore {
                : (data.lastDeliveredAt is map &&
                   data.lastDeliveredAt.size() == 1 &&
                   data.lastDeliveredAt.keys().hasOnly([uid]) &&
-                  data.lastDeliveredAt[uid] is int &&
-                  data.lastDeliveredAt[uid] >= 0));
+                  isValidBoundedEpochMs(data.lastDeliveredAt[uid])));
     }
 
     function isValidConversationUnreadDiff(data, prev, uid, peerUid) {
@@ -1194,6 +1205,16 @@ service cloud.firestore {
              data.updatedAt is timestamp;
     }
 
+    function isValidSelfMediaChunkCreate(userId, mediaId, chunkId, data) {
+      let mediaPath = /databases/$(database)/documents/users/$(userId)/self_media/$(mediaId);
+      return isValidMsgId(mediaId) &&
+             chunkId.matches('^[0-9]{1,2}$') &&
+             exists(mediaPath) &&
+             isValidSelfMediaChunk(data) &&
+             chunkId == string(data.index) &&
+             data.index < get(mediaPath).data.chunkCount;
+    }
+
     function isDmMediaUploader(convId, mediaId) {
       let mediaPath = /databases/$(database)/documents/conversations/$(convId)/media/$(mediaId);
       return isValidMsgId(mediaId) &&
@@ -1280,7 +1301,7 @@ service cloud.firestore {
              env.iv.size() == 16 &&
              env.ct is string &&
              env.ct.size() >= 16 &&
-             env.ct.size() <= 512 &&
+             env.ct.size() <= 1024 &&
              isValidUidStr(env.fromUid);
     }
 
@@ -1327,7 +1348,7 @@ service cloud.firestore {
              (data[field] is map &&
               data[field].size() <= 1 &&
               data[field].keys().hasOnly([uid]) &&
-              (!(uid in data[field]) || (data[field][uid] is int && data[field][uid] >= 0)));
+              (!(uid in data[field]) || isValidBoundedEpochMs(data[field][uid])));
     }
 
     function isValidGroupOptionalMapSelfUpdate(data, prev, field, uid) {
@@ -1341,8 +1362,7 @@ service cloud.firestore {
                   data[field].size() == 1 &&
                   data[field].keys().hasOnly([uid]) &&
                   uid in data[field] &&
-                  data[field][uid] is int &&
-                  data[field][uid] >= 0));
+                  isValidBoundedEpochMs(data[field][uid])));
     }
 
     function isValidGroup(data, groupId) {
@@ -1675,9 +1695,7 @@ service cloud.firestore {
       allow get, list: if isOwner(uid);
 
       allow create: if isOwner(uid) &&
-                      chunkId.matches('^[0-9]{1,2}$') &&
-                      isValidSelfMediaChunk(request.resource.data) &&
-                      chunkId == string(request.resource.data.index);
+                      isValidSelfMediaChunkCreate(uid, mediaId, chunkId, request.resource.data);
 
       allow update: if false;
       allow delete: if isOwner(uid);
@@ -1779,7 +1797,7 @@ service cloud.firestore {
                         request.resource.data.editedAt == null &&
                         isValidDmMessage(request.resource.data);
 
-        allow update: if isConvParticipant(convId) &&
+        allow update: if isConvOpenForMessages(convId) &&
                         msgId.size() >= 1 &&
                         msgId.size() <= 128 &&
                         areImmutableFieldsUnchanged(['v', 'alg', 'authorUid', 'createdAt']) &&
@@ -1823,7 +1841,7 @@ service cloud.firestore {
                         request.resource.data.uploaderUid == request.auth.uid &&
                         isValidDmMedia(request.resource.data);
 
-        allow update: if isConvParticipant(convId) &&
+        allow update: if isConvOpenForMessages(convId) &&
                         isValidMsgId(mediaId) &&
                         resource.data.uploaderUid == request.auth.uid &&
                         areImmutableFieldsUnchanged(['uploaderUid', 'chunkCount', 'byteSize', 'createdAt']) &&
@@ -1864,10 +1882,15 @@ service cloud.firestore {
                       isValidGroupId(groupId) &&
                       request.resource.data.creatorUid == request.auth.uid &&
                       request.auth.uid in request.resource.data.memberUids &&
-                      (request.resource.data.lastMessageSenderUid == null ||
-                       request.resource.data.lastMessageSenderUid in request.resource.data.memberUids) &&
                       isValidGroup(request.resource.data, groupId) &&
+                      isValidBoundedEpochMs(request.resource.data.lastMessageAt) &&
+                      request.resource.data.lastMessageId == null &&
+                      request.resource.data.lastMessageSenderUid == null &&
+                      request.resource.data.lastMessagePreview == null &&
                       isValidGroupOptionalMapCreate(request.resource.data, 'typing') &&
+                      (!('typing' in request.resource.data) ||
+                       !(request.auth.uid in request.resource.data.typing) ||
+                       request.resource.data.typing[request.auth.uid] == 0) &&
                       isValidGroupOptionalMapCreate(request.resource.data, 'lastReadAt') &&
                       isValidGroupOptionalMapCreate(request.resource.data, 'lastDeliveredAt');
 

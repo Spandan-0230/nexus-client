@@ -542,16 +542,6 @@ async function purgeAccountPermanently(
     userSnap.data()?.email || pendingSnap.data()?.email || fallbackEmail || ""
   );
 
-  if (usernameLower) {
-    const unameRef = db.collection("usernames").doc(usernameLower);
-    await db.runTransaction(async (tx) => {
-      const unameSnap = await tx.get(unameRef);
-      if (unameSnap.exists && unameSnap.data()?.uid === uid) {
-        tx.delete(unameRef);
-      }
-    });
-  }
-
   try {
     await db.recursiveDelete(userRef);
   } catch (err) {
@@ -560,12 +550,13 @@ async function purgeAccountPermanently(
   }
 
   // Keep a PII-free tombstone with identityPubKey so surviving peers can still decrypt 1:1 DM history.
+  // Use a USERNAME_RE-compliant placeholder ("Deleted_user") so older clients also preserve identityPubKey.
   const preservedPubKey = sanitizeIdentityPubKey(pubSnap.data()?.identityPubKey);
   const publicProfileTask = preservedPubKey
     ? publicProfileRef.set({
         uid,
         deleted: true,
-        username: "Deleted user",
+        username: "Deleted_user",
         usernameLower: "deleted_user",
         identityPubKey: preservedPubKey,
         allowNonFriendMessages: false,
@@ -598,29 +589,35 @@ async function purgeAccountPermanently(
       if (convSnap.empty) return;
       const FieldValue = admin.firestore.FieldValue;
       await Promise.all(
-        convSnap.docs.map((convDoc) => {
-          const data = convDoc.data() ?? {};
-          const patch: Record<string, unknown> = {
-            [`typing.${uid}`]: FieldValue.delete(),
-            [`unreadCounts.${uid}`]: FieldValue.delete(),
-            [`lastReadAt.${uid}`]: FieldValue.delete(),
-            [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
-            updatedAt: FieldValue.serverTimestamp(),
-          };
-          if (data.status === "pending") {
-            patch.status = "declined";
-          }
-          if (data.blockedBy === uid) {
-            patch.blockedBy = null;
-            patch.status = "declined";
-          }
-          return ignoreNotFound(convDoc.ref.update(patch));
-        })
+        convSnap.docs.map((convDoc) =>
+          ignoreNotFound(
+            db.runTransaction(async (tx) => {
+              const fresh = await tx.get(convDoc.ref);
+              if (!fresh.exists) return;
+              const data = fresh.data() ?? {};
+              const patch: Record<string, unknown> = {
+                [`typing.${uid}`]: FieldValue.delete(),
+                [`unreadCounts.${uid}`]: FieldValue.delete(),
+                [`lastReadAt.${uid}`]: FieldValue.delete(),
+                [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
+                updatedAt: FieldValue.serverTimestamp(),
+              };
+              if (data.status === "pending") {
+                patch.status = "declined";
+              } else if (data.blockedBy === uid) {
+                patch.blockedBy = null;
+                patch.status = "declined";
+              }
+              tx.update(convDoc.ref, patch);
+            })
+          )
+        )
       );
     });
   cleanupTasks.push(scrubConversations);
 
-  // Scrub deleted UID from group membership and per-member metadata maps.
+  // Scrub deleted UID from group membership and per-member metadata maps transactionally
+  // so concurrent purges of the last two members cannot leave an orphaned empty group.
   const scrubGroups = db
     .collection("groups")
     .where("memberUids", "array-contains", uid)
@@ -629,27 +626,38 @@ async function purgeAccountPermanently(
       if (grpSnap.empty) return;
       const FieldValue = admin.firestore.FieldValue;
       await Promise.all(
-        grpSnap.docs.map((grpDoc) => {
-          const data = grpDoc.data() ?? {};
-          const rawMembers = Array.isArray(data.memberUids)
-            ? data.memberUids.map(String)
-            : [];
-          const remaining = rawMembers.filter((m) => m !== uid);
-          if (remaining.length === 0) {
-            return db.recursiveDelete(grpDoc.ref);
+        grpSnap.docs.map(async (grpDoc) => {
+          const shouldDelete = await db.runTransaction(async (tx) => {
+            const fresh = await tx.get(grpDoc.ref);
+            if (!fresh.exists) return false;
+            const data = fresh.data() ?? {};
+            const rawMembers = Array.isArray(data.memberUids)
+              ? data.memberUids.map(String)
+              : [];
+            const remaining = rawMembers.filter((m) => m !== uid);
+            if (remaining.length === 0) {
+              return true;
+            }
+            if (!rawMembers.includes(uid)) {
+              return false;
+            }
+            const patch: Record<string, unknown> = {
+              memberUids: FieldValue.arrayRemove(uid),
+              [`memberKeys.${uid}`]: FieldValue.delete(),
+              [`typing.${uid}`]: FieldValue.delete(),
+              [`lastReadAt.${uid}`]: FieldValue.delete(),
+              [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
+              updatedAt: FieldValue.serverTimestamp(),
+            };
+            if (data.creatorUid === uid) {
+              patch.creatorUid = remaining[0];
+            }
+            tx.update(grpDoc.ref, patch);
+            return false;
+          });
+          if (shouldDelete) {
+            await ignoreNotFound(db.recursiveDelete(grpDoc.ref));
           }
-          const patch: Record<string, unknown> = {
-            memberUids: FieldValue.arrayRemove(uid),
-            [`memberKeys.${uid}`]: FieldValue.delete(),
-            [`typing.${uid}`]: FieldValue.delete(),
-            [`lastReadAt.${uid}`]: FieldValue.delete(),
-            [`lastDeliveredAt.${uid}`]: FieldValue.delete(),
-            updatedAt: FieldValue.serverTimestamp(),
-          };
-          if (data.creatorUid === uid) {
-            patch.creatorUid = remaining[0];
-          }
-          return ignoreNotFound(grpDoc.ref.update(patch));
         })
       );
     });
@@ -676,6 +684,17 @@ async function purgeAccountPermanently(
 
   await Promise.all(cleanupTasks);
 
+  // Free username only after profile/data cleanup completes so mid-purge failures don't release it early.
+  if (usernameLower) {
+    const unameRef = db.collection("usernames").doc(usernameLower);
+    await db.runTransaction(async (tx) => {
+      const unameSnap = await tx.get(unameRef);
+      if (unameSnap.exists && unameSnap.data()?.uid === uid) {
+        tx.delete(unameRef);
+      }
+    });
+  }
+
   try {
     await admin.auth().deleteUser(uid);
   } catch (err) {
@@ -694,6 +713,7 @@ async function getActivePendingDeletion(
 ): Promise<
   | { state: "none" }
   | { state: "purged" }
+  | { state: "purging" }
   | {
       state: "pending";
       data: {
@@ -723,24 +743,25 @@ async function getActivePendingDeletion(
       return { state: "purged" };
     }
     const leaseMs = 5 * 60_000;
-    const claimed = await db.runTransaction(async (tx) => {
+    const claimResult = await db.runTransaction(async (tx) => {
       const fresh = await tx.get(pendingRef);
-      if (!fresh.exists) return false;
+      if (!fresh.exists) return "gone" as const;
       const d = fresh.data() ?? {};
       const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
-      if (leaseUntil > Date.now()) return false;
+      if (leaseUntil > Date.now()) return "leased" as const;
       tx.update(pendingRef, { purgeLeaseUntil: Date.now() + leaseMs });
-      return true;
+      return "claimed" as const;
     });
-    if (claimed) {
+    if (claimResult === "claimed") {
       try {
         await purgeAccountPermanently(uid, usernameLower, email);
       } catch (err) {
         await pendingRef.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
         throw err;
       }
+      return { state: "purged" };
     }
-    return { state: "purged" };
+    return { state: claimResult === "gone" ? "purged" : "purging" };
   }
 
   return {
@@ -893,7 +914,7 @@ async function consumeScopedOtpCheck(opts: {
       };
     }
 
-    if (opts.expectedUid && storedUid && storedUid !== opts.expectedUid) {
+    if (opts.expectedUid && storedUid !== opts.expectedUid) {
       return {
         status: "error",
         http: 403,
@@ -1076,11 +1097,13 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
     try {
       const existingUser = await admin.auth().getUserByEmail(email);
       const pendingState = await getActivePendingDeletion(existingUser.uid);
-      if (pendingState.state === "pending") {
+      if (pendingState.state === "pending" || pendingState.state === "purging") {
         res.status(409).json({
           error:
-            "This email belongs to an account scheduled for deletion (7-day recovery window). Log in to recover it instead.",
-          code: "account-pending-deletion",
+            pendingState.state === "purging"
+              ? "This email's previous account is currently finishing deletion. Please try again shortly."
+              : "This email belongs to an account scheduled for deletion (7-day recovery window). Log in to recover it instead.",
+          code: pendingState.state === "purging" ? "account-purging" : "account-pending-deletion",
         });
         return;
       }
@@ -1106,10 +1129,12 @@ app.post("/api/auth/email-otp/send", async (req, res) => {
       if (ownerPending.state !== "purged") {
         res.status(409).json({
           error:
-            ownerPending.state === "pending"
-              ? `Username @${username} is temporarily reserved during a 7-day deletion window.`
-              : `Username @${username} is already taken.`,
-          code: "username-taken",
+            ownerPending.state === "purging"
+              ? `Username @${username} is currently being released. Please try again shortly.`
+              : ownerPending.state === "pending"
+                ? `Username @${username} is temporarily reserved during a 7-day deletion window.`
+                : `Username @${username} is already taken.`,
+          code: ownerPending.state === "purging" ? "account-purging" : "username-taken",
         });
         return;
       }
@@ -1219,6 +1244,15 @@ app.post("/api/auth/email-otp/verify", async (req, res) => {
       const existingUser = await admin.auth().getUserByEmail(email);
       const pendingState = await getActivePendingDeletion(existingUser.uid);
       if (pendingState.state !== "purged") {
+        if (pendingState.state === "purging") {
+          await lockRef.update({ verifyingUntil: 0 }).catch(() => undefined);
+          lockRef = null;
+          res.status(409).json({
+            error: "This email's previous account is currently finishing deletion. Please try again shortly.",
+            code: "account-purging",
+          });
+          return;
+        }
         await lockRef.delete().catch(() => undefined);
         lockRef = null;
         if (pendingState.state === "pending") {
@@ -1352,8 +1386,7 @@ app.get("/api/users/lookup", async (req, res) => {
     return;
   }
 
-  // Read-only lookup of non-PII public profile; cryptographically verify JWT without extra Auth RPC
-  const decoded = await verifyBearerIdToken(req, false);
+  const decoded = await verifyBearerIdToken(req, true);
   if (!decoded) {
     res.status(401).json({ error: "Authentication required." });
     return;
@@ -1375,6 +1408,14 @@ app.get("/api/users/lookup", async (req, res) => {
 
   const db = admin.firestore();
   try {
+    const callerPendingSnap = await db
+      .collection(PENDING_DELETIONS_COLLECTION)
+      .doc(decoded.uid)
+      .get();
+    if (callerPendingSnap.exists) {
+      res.status(403).json({ error: "Account is scheduled for deletion." });
+      return;
+    }
     const unameSnap = await db.collection("usernames").doc(normalized).get();
     if (!unameSnap.exists) {
       res.status(404).json({ error: "User not found." });
@@ -1419,6 +1460,7 @@ app.get("/api/users/lookup", async (req, res) => {
           usernameLower: String(pubData.usernameLower || normalized).toLowerCase(),
           identityPubKey: sanitizeIdentityPubKey(pubData.identityPubKey),
           avatarDataUrl,
+          allowNonFriendMessages: pubData.allowNonFriendMessages === true,
         },
       });
       return;
@@ -1862,17 +1904,34 @@ app.post("/api/push/notify", async (req, res) => {
       });
       successCount += response.successCount;
       failureCount += response.failureCount;
+      const nonTokenErrors = new Map<string, number>();
       response.responses.forEach((resp, idx) => {
         if (!resp.success) {
-          const code = resp.error?.code || "";
+          const code = resp.error?.code || "unknown";
           if (
             code === "messaging/registration-token-not-registered" ||
             code === "messaging/invalid-registration-token"
           ) {
-            pruneOps.push(batchRefs[idx].delete().catch(() => undefined));
+            const deadToken = batchTokens[idx];
+            const deadRef = batchRefs[idx];
+            pruneOps.push(
+              db
+                .runTransaction(async (tx) => {
+                  const fresh = await tx.get(deadRef);
+                  if (fresh.exists && String(fresh.data()?.token ?? "").trim() === deadToken) {
+                    tx.delete(deadRef);
+                  }
+                })
+                .catch(() => undefined)
+            );
+          } else {
+            nonTokenErrors.set(code, (nonTokenErrors.get(code) ?? 0) + 1);
           }
         }
       });
+      if (nonTokenErrors.size > 0) {
+        console.warn("[nexus-server] push/notify partial failures:", Object.fromEntries(nonTokenErrors));
+      }
     }
     if (pruneOps.length > 0) {
       await Promise.allSettled(pruneOps);
@@ -1982,35 +2041,46 @@ app.post("/api/push/notify-group", async (req, res) => {
         .trim()
         .slice(0, 48) || "Group";
 
-    const tokens: string[] = [];
-    const tokenDocRefs: admin.firestore.DocumentReference[] = [];
-    const seenTokens = new Set<string>();
+    const tokenToRefs = new Map<string, admin.firestore.DocumentReference[]>();
     const now = Date.now();
 
-    await Promise.all(
+    const perRecipientTokens = await Promise.all(
       recipients.map(async (uid) => {
         const [pendingDelSnap, prefSnap, devicesSnap] = await Promise.all([
           db.collection(PENDING_DELETIONS_COLLECTION).doc(uid).get(),
           db.collection("users").doc(uid).collection("group_prefs").doc(groupId).get(),
           db.collection("users").doc(uid).collection("devices").get(),
         ]);
-        if (pendingDelSnap.exists) return;
+        if (pendingDelSnap.exists) return [];
         const mutedUntilMs = Number(prefSnap.data()?.mutedUntilMs ?? 0);
         const isMutedNow =
           prefSnap.exists &&
           Boolean(prefSnap.data()?.muted) &&
           (!Number.isFinite(mutedUntilMs) || mutedUntilMs <= 0 || now < mutedUntilMs);
-        if (isMutedNow || devicesSnap.empty) return;
+        if (isMutedNow || devicesSnap.empty) return [];
+        const entries: Array<{ token: string; ref: admin.firestore.DocumentReference }> = [];
         for (const d of devicesSnap.docs) {
           const token = typeof d.data()?.token === "string" ? d.data().token.trim() : "";
-          if (token.length >= 20 && token.length <= 4096 && !seenTokens.has(token)) {
-            seenTokens.add(token);
-            tokens.push(token);
-            tokenDocRefs.push(d.ref);
+          if (token.length >= 20 && token.length <= 4096) {
+            entries.push({ token, ref: d.ref });
           }
         }
+        return entries;
       })
     );
+
+    // Deterministic order across recipients; retain all refs per token so dead tokens prune every stale doc.
+    for (const entries of perRecipientTokens) {
+      for (const { token, ref } of entries) {
+        const existing = tokenToRefs.get(token);
+        if (existing) {
+          existing.push(ref);
+        } else {
+          tokenToRefs.set(token, [ref]);
+        }
+      }
+    }
+    const tokens = Array.from(tokenToRefs.keys());
 
     if (tokens.length === 0) {
       res.json({ ok: true, sent: 0 });
@@ -2035,7 +2105,6 @@ app.post("/api/push/notify-group", async (req, res) => {
 
     for (let i = 0; i < tokens.length; i += 500) {
       const batchTokens = tokens.slice(i, i + 500);
-      const batchRefs = tokenDocRefs.slice(i, i + 500);
       const response = await admin.messaging().sendEachForMulticast({
         tokens: batchTokens,
         data: dataPayload,
@@ -2046,17 +2115,36 @@ app.post("/api/push/notify-group", async (req, res) => {
       });
       successCount += response.successCount;
       failureCount += response.failureCount;
+      const nonTokenErrors = new Map<string, number>();
       response.responses.forEach((resp, idx) => {
         if (!resp.success) {
-          const code = resp.error?.code || "";
+          const code = resp.error?.code || "unknown";
           if (
             code === "messaging/registration-token-not-registered" ||
             code === "messaging/invalid-registration-token"
           ) {
-            pruneOps.push(batchRefs[idx].delete().catch(() => undefined));
+            const deadToken = batchTokens[idx];
+            const deadRefs = tokenToRefs.get(deadToken) ?? [];
+            for (const deadRef of deadRefs) {
+              pruneOps.push(
+                db
+                  .runTransaction(async (tx) => {
+                    const fresh = await tx.get(deadRef);
+                    if (fresh.exists && String(fresh.data()?.token ?? "").trim() === deadToken) {
+                      tx.delete(deadRef);
+                    }
+                  })
+                  .catch(() => undefined)
+              );
+            }
+          } else {
+            nonTokenErrors.set(code, (nonTokenErrors.get(code) ?? 0) + 1);
           }
         }
       });
+      if (nonTokenErrors.size > 0) {
+        console.warn("[nexus-server] push/notify-group partial failures:", Object.fromEntries(nonTokenErrors));
+      }
     }
 
     if (pruneOps.length > 0) {
@@ -2091,6 +2179,15 @@ async function handleAccountStatus(req: express.Request, res: express.Response):
     const state = await getActivePendingDeletion(decoded.uid);
     if (state.state === "none") {
       res.json({ ok: true, status: "active" });
+      return;
+    }
+    if (state.state === "purging") {
+      res.status(409).json({
+        ok: false,
+        status: "purging",
+        code: "account-purging",
+        error: "Account deletion is currently completing.",
+      });
       return;
     }
     if (state.state === "purged") {
@@ -2160,6 +2257,19 @@ app.post("/api/auth/account/delete/send-otp", async (req, res) => {
     const pwCheck = await verifyFirebasePassword(email, password);
     if (!pwCheck.ok || pwCheck.uid !== decoded.uid) {
       res.status(401).json({ error: pwCheck.ok ? "Incorrect password." : pwCheck.error });
+      return;
+    }
+
+    const existingPendingSnap = await admin
+      .firestore()
+      .collection(PENDING_DELETIONS_COLLECTION)
+      .doc(decoded.uid)
+      .get();
+    if (existingPendingSnap.exists) {
+      res.status(409).json({
+        error: "This account is already scheduled for deletion.",
+        code: "account-pending-deletion",
+      });
       return;
     }
 
@@ -2264,7 +2374,11 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
     const recoveryTokenHash = hashSecret(recoverySalt, recoveryToken, `recover-link:${decoded.uid}`);
 
     const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(decoded.uid);
-    await db.runTransaction(async (tx) => {
+    const alreadyPending = await db.runTransaction(async (tx) => {
+      const existing = await tx.get(pendingRef);
+      if (existing.exists) {
+        return true;
+      }
       tx.set(pendingRef, {
         uid: decoded.uid,
         email,
@@ -2276,7 +2390,17 @@ app.post("/api/auth/account/delete/confirm", async (req, res) => {
         recoveryTokenHash,
       });
       tx.delete(lockRef!);
+      return false;
     });
+    if (alreadyPending) {
+      await lockRef.delete().catch(() => undefined);
+      lockRef = null;
+      res.status(409).json({
+        error: "This account is already scheduled for deletion.",
+        code: "account-pending-deletion",
+      });
+      return;
+    }
     lockRef = null;
 
     await admin.auth().revokeRefreshTokens(decoded.uid).catch(() => undefined);
@@ -2357,6 +2481,13 @@ app.post("/api/auth/account/recover/send-otp", async (req, res) => {
     }
 
     const pendingState = await getActivePendingDeletion(pwCheck.uid);
+    if (pendingState.state === "purging") {
+      res.status(409).json({
+        error: "This account is currently completing permanent deletion. Please try again shortly.",
+        code: "account-purging",
+      });
+      return;
+    }
     if (pendingState.state === "purged") {
       res.status(410).json({
         error: "The 7-day recovery window has expired and this account was permanently deleted.",
@@ -2442,10 +2573,24 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
     }
 
     const pendingState = await getActivePendingDeletion(pwCheck.uid);
+    if (pendingState.state === "purging") {
+      res.status(409).json({
+        error: "This account is currently completing permanent deletion. Please try again shortly.",
+        code: "account-purging",
+      });
+      return;
+    }
     if (pendingState.state === "purged") {
       res.status(410).json({
         error: "The 7-day recovery window has expired and this account was permanently deleted.",
         code: "account-purged",
+      });
+      return;
+    }
+    if (pendingState.state === "none") {
+      res.status(404).json({
+        error: "No deletion is currently pending for this account.",
+        code: "account-active",
       });
       return;
     }
@@ -2464,16 +2609,35 @@ app.post("/api/auth/account/recover/confirm", async (req, res) => {
 
     const db = admin.firestore();
     const pendingRef = db.collection(PENDING_DELETIONS_COLLECTION).doc(pwCheck.uid);
-    await db.runTransaction(async (tx) => {
+    const recoverOutcome = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(pendingRef);
+      if (!fresh.exists) return "gone" as const;
+      const d = fresh.data() ?? {};
+      const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
+      const purgeAt = Number(d.purgeAt ?? 0);
+      if (leaseUntil > Date.now() || !purgeAt || Date.now() >= purgeAt) {
+        return "expired" as const;
+      }
       tx.delete(pendingRef);
       tx.delete(lockRef!);
+      tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("delete", email)));
+      return "recovered" as const;
     });
+    if (recoverOutcome !== "recovered") {
+      await lockRef.delete().catch(() => undefined);
+      lockRef = null;
+      res.status(recoverOutcome === "gone" ? 404 : 410).json({
+        error:
+          recoverOutcome === "gone"
+            ? "No deletion is currently pending for this account."
+            : "The 7-day recovery window has expired or deletion is completing.",
+        code: recoverOutcome === "gone" ? "account-active" : "account-purged",
+      });
+      return;
+    }
     lockRef = null;
 
-    const username =
-      pendingState.state === "pending"
-        ? pendingState.data.username
-        : email.split("@")[0];
+    const username = pendingState.data.username;
 
     try {
       await sendNexusMail({
@@ -2535,27 +2699,87 @@ app.post("/api/auth/account/recover-link", async (req, res) => {
     const recoverySalt = String(raw.recoverySalt ?? "");
     const storedHash = String(raw.recoveryTokenHash ?? "");
 
-    if (!purgeAt || Date.now() >= purgeAt) {
-      await purgeAccountPermanently(uid, usernameLower, email);
-      res.status(410).json({
-        error: "The 7-day recovery window has expired and this account has been permanently deleted.",
-      });
-      return;
-    }
-
+    // Verify recovery token hash BEFORE revealing expiry state or triggering purge.
     const candidateHash = hashSecret(recoverySalt, token, `recover-link:${uid}`);
     if (!safeEqualHex(storedHash, candidateHash)) {
       res.status(403).json({ error: "Invalid or expired recovery token." });
       return;
     }
 
-    await db.runTransaction(async (tx) => {
-      tx.delete(pendingRef);
-      if (email) {
-        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("recover", email)));
-        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("delete", email)));
+    if (!purgeAt || Date.now() >= purgeAt) {
+      const leaseMs = 5 * 60_000;
+      const claimResult = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(pendingRef);
+        if (!fresh.exists) return "gone" as const;
+        const d = fresh.data() ?? {};
+        const leaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
+        if (leaseUntil > Date.now()) return "leased" as const;
+        tx.update(pendingRef, { purgeLeaseUntil: Date.now() + leaseMs });
+        return "claimed" as const;
+      });
+      if (claimResult === "claimed") {
+        try {
+          await purgeAccountPermanently(uid, usernameLower, email);
+        } catch (purgeErr) {
+          await pendingRef.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
+          throw purgeErr;
+        }
       }
+      const alreadyGone = claimResult === "claimed" || claimResult === "gone";
+      res.status(alreadyGone ? 410 : 409).json({
+        error: alreadyGone
+          ? "The 7-day recovery window has expired and this account has been permanently deleted."
+          : "This account is currently completing permanent deletion.",
+      });
+      return;
+    }
+
+    const linkOutcome = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(pendingRef);
+      if (!fresh.exists) return "gone" as const;
+      const d = fresh.data() ?? {};
+      const freshLeaseUntil = typeof d.purgeLeaseUntil === "number" ? d.purgeLeaseUntil : 0;
+      const freshPurgeAt = Number(d.purgeAt ?? 0);
+      const freshSalt = String(d.recoverySalt ?? "");
+      const freshHash = String(d.recoveryTokenHash ?? "");
+      const freshEmail = normalizeEmail(d.email);
+      if (freshLeaseUntil > Date.now()) {
+        return "leased" as const;
+      }
+      if (!freshPurgeAt || Date.now() >= freshPurgeAt) {
+        return "expired" as const;
+      }
+      if (!safeEqualHex(freshHash, hashSecret(freshSalt, token, `recover-link:${uid}`))) {
+        return "bad-token" as const;
+      }
+      tx.delete(pendingRef);
+      if (freshEmail) {
+        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("recover", freshEmail)));
+        tx.delete(db.collection(OTP_COLLECTION).doc(hashEmailKey("delete", freshEmail)));
+      }
+      return "recovered" as const;
     });
+    if (linkOutcome !== "recovered") {
+      const status =
+        linkOutcome === "gone"
+          ? 404
+          : linkOutcome === "bad-token"
+            ? 403
+            : linkOutcome === "leased"
+              ? 409
+              : 410;
+      res.status(status).json({
+        error:
+          linkOutcome === "gone"
+            ? "This recovery link has already been used or no deletion is currently pending."
+            : linkOutcome === "bad-token"
+              ? "Invalid or expired recovery token."
+              : linkOutcome === "leased"
+                ? "This account is currently completing permanent deletion."
+                : "The 7-day recovery window has expired or deletion is completing.",
+      });
+      return;
+    }
 
     try {
       if (email) {
@@ -2732,7 +2956,7 @@ app.post("/api/auth/password-reset", async (req, res) => {
   try {
     const userRecord = await admin.auth().getUserByEmail(email);
     const pendingState = await getActivePendingDeletion(userRecord.uid);
-    if (pendingState.state === "purged") {
+    if (pendingState.state === "purged" || pendingState.state === "purging") {
       res.json({ ok: true, message: genericMsg });
       return;
     }
@@ -3009,7 +3233,8 @@ app.post("/api/auth/qr/claim", async (req, res) => {
       const tokensValidAfterMs = userRecord.tokensValidAfterTime
         ? new Date(userRecord.tokensValidAfterTime).getTime()
         : 0;
-      if (userRecord.disabled || (tokensValidAfterMs > 0 && result.approvedAtMs > 0 && tokensValidAfterMs > result.approvedAtMs)) {
+      const approvedSec = result.approvedAtMs > 0 ? Math.floor(result.approvedAtMs / 1000) * 1000 : 0;
+      if (userRecord.disabled || (tokensValidAfterMs > 0 && approvedSec > 0 && tokensValidAfterMs >= approvedSec)) {
         res.status(403).json({ error: "Account session is no longer valid. Please sign in normally." });
         return;
       }
@@ -3047,8 +3272,8 @@ app.post("/api/auth/devices/heartbeat", async (req, res) => {
   }
 
   const deviceId = typeof req.body?.deviceId === "string" ? req.body.deviceId.trim() : "";
-  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-  const name = rawName.slice(0, 64) || "Nexus Device";
+  const rawName = typeof req.body?.name === "string" ? req.body.name : "";
+  const name = rawName.replace(/[\r\n\u0000-\u001f\u007f]/g, " ").trim().slice(0, 64) || "Nexus Device";
   const rawPlat = typeof req.body?.platform === "string" ? req.body.platform.trim() : "";
   const platform = rawPlat === "android" || rawPlat === "desktop" ? rawPlat : "web";
   if (!DEVICE_ID_RE.test(deviceId)) {
@@ -3063,26 +3288,33 @@ app.post("/api/auth/devices/heartbeat", async (req, res) => {
       .doc(decoded.uid)
       .collection(USER_SESSIONS_SUBCOLLECTION)
       .doc(deviceId);
-    const snap = await ref.get();
-    if (snap.exists && snap.data()?.revoked === true) {
+    const revoked = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists && snap.data()?.revoked === true) {
+        return true;
+      }
+      const now = Date.now();
+      tx.set(
+        ref,
+        {
+          deviceId,
+          name,
+          platform,
+          revoked: false,
+          createdAtMs:
+            snap.exists && typeof snap.data()?.createdAtMs === "number"
+              ? (snap.data()?.createdAtMs as number)
+              : now,
+          lastActiveAtMs: now,
+        },
+        { merge: true }
+      );
+      return false;
+    });
+    if (revoked) {
       res.json({ ok: false, revoked: true });
       return;
     }
-    const now = Date.now();
-    await ref.set(
-      {
-        deviceId,
-        name,
-        platform,
-        revoked: false,
-        createdAtMs:
-          snap.exists && typeof snap.data()?.createdAtMs === "number"
-            ? (snap.data()?.createdAtMs as number)
-            : now,
-        lastActiveAtMs: now,
-      },
-      { merge: true }
-    );
     res.json({ ok: true, revoked: false });
   } catch (err) {
     logServerError("device-heartbeat", err);
@@ -3162,7 +3394,10 @@ app.patch("/api/auth/devices/:deviceId", async (req, res) => {
     return;
   }
 
-  const rawName = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 48) : "";
+  const rawName =
+    typeof req.body?.name === "string"
+      ? req.body.name.replace(/[\r\n\u0000-\u001f\u007f]/g, " ").trim().slice(0, 48)
+      : "";
 
   try {
     const db = admin.firestore();
@@ -3171,23 +3406,30 @@ app.patch("/api/auth/devices/:deviceId", async (req, res) => {
       .doc(decoded.uid)
       .collection(USER_SESSIONS_SUBCOLLECTION)
       .doc(targetId);
-    const snap = await ref.get();
-    if (!snap.exists || snap.data()?.revoked === true) {
+    const updatedName = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data()?.revoked === true) {
+        return null;
+      }
+      const defaultName =
+        typeof snap.data()?.name === "string" && snap.data()?.name.trim()
+          ? (snap.data()?.name as string).trim()
+          : "Nexus Device";
+      tx.set(
+        ref,
+        {
+          customName: rawName ? rawName : admin.firestore.FieldValue.delete(),
+          updatedAtMs: Date.now(),
+        },
+        { merge: true }
+      );
+      return rawName || defaultName;
+    });
+    if (updatedName === null) {
       res.status(404).json({ error: "Device session not found." });
       return;
     }
-    const defaultName =
-      typeof snap.data()?.name === "string" && snap.data()?.name.trim()
-        ? (snap.data()?.name as string).trim()
-        : "Nexus Device";
-    await ref.set(
-      {
-        customName: rawName ? rawName : admin.firestore.FieldValue.delete(),
-        updatedAtMs: Date.now(),
-      },
-      { merge: true }
-    );
-    res.json({ ok: true, name: rawName || defaultName });
+    res.json({ ok: true, name: updatedName });
   } catch (err) {
     logServerError("device-rename", err);
     res.status(500).json({ error: "Could not rename device." });
@@ -3402,7 +3644,7 @@ app.post("/api/auth/email-change/send-otp", async (req, res) => {
     try {
       const existing = await admin.auth().getUserByEmail(newEmail);
       const pendingState = await getActivePendingDeletion(existing.uid);
-      if (pendingState.state === "pending") {
+      if (pendingState.state === "pending" || pendingState.state === "purging") {
         res.status(409).json({
           error: "That email address cannot be linked right now. Please try another email address.",
         });
@@ -3566,6 +3808,14 @@ app.post("/api/auth/email-change/confirm", async (req, res) => {
     }
     await lockRef.delete().catch(() => undefined);
     lockRef = null;
+    if (oldEmail && oldEmail !== newEmail) {
+      await admin
+        .firestore()
+        .collection(OTP_COLLECTION)
+        .doc(hashEmailKey("email_change", oldEmail))
+        .delete()
+        .catch(() => undefined);
+    }
 
     if (oldEmail && oldEmail !== newEmail) {
       try {

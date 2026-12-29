@@ -269,6 +269,12 @@ if (typeof window !== "undefined") {
   } catch {
     // ignore if auth is unavailable in non-app environments
   }
+  window.addEventListener("storage", (e) => {
+    if (!activeUid) return;
+    if (e.key === null || e.key === scopedKey(activeUid)) {
+      syncActiveUid(activeUid, true);
+    }
+  });
 }
 
 function savePrefs(next: PrivacyPrefs): void {

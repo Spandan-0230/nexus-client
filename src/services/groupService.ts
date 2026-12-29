@@ -152,7 +152,7 @@ const MAX_GROUP_PROFILE_CACHE = 200;
 const HEAL_DENIED_BACKOFF_MS = 60 * 1000;
 const GROUP_TYPING_THROTTLE_MS = 1800;
 const GROUP_TYPING_IDLE_CLEAR_MS = 4500;
-const MAX_GROUP_CLOCK_SKEW_MS = 5 * 60 * 1000;
+const MAX_GROUP_CLOCK_SKEW_MS = 60 * 1000;
 const MAX_DELETE_BATCH_SIZE = 400;
 const QUOTA_EXCEEDED_MSG =
   "Service is temporarily busy due to daily usage limits. Please try again later.";
@@ -365,21 +365,24 @@ async function encodeGroupKeyEnvelope(
   wrapKey: CryptoKey,
   payload: GroupKeyPayload
 ): Promise<EncryptedEnvelope> {
+  if (!payload.groupId || !payload.targetUid || !payload.fromUid) {
+    throw new Error("Group key envelope is missing required binding metadata.");
+  }
   const prev = Array.isArray(payload.prev) ? payload.prev.slice(-MAX_PREV_GROUP_KEYS) : [];
   for (let keep = prev.length; keep >= 0; keep -= 1) {
     const trimmedPrev = keep > 0 ? prev.slice(-keep) : [];
     const candidate: GroupKeyPayload = {
       k: payload.k,
       ...(trimmedPrev.length > 0 ? { prev: trimmedPrev } : {}),
-      ...(payload.groupId ? { groupId: payload.groupId } : {}),
-      ...(payload.targetUid ? { targetUid: payload.targetUid } : {}),
-      ...(payload.fromUid ? { fromUid: payload.fromUid } : {}),
+      groupId: payload.groupId,
+      targetUid: payload.targetUid,
+      fromUid: payload.fromUid,
       ...(payload.epoch ? { epoch: payload.epoch } : {}),
     };
     const env = await encryptJsonPayload(wrapKey, candidate);
-    if (env.ct.length <= 512) return env;
+    if (env.ct.length <= 1024) return env;
   }
-  return encryptJsonPayload(wrapKey, { k: payload.k });
+  throw new Error("Group key envelope exceeded maximum allowed encrypted size.");
 }
 
 async function decryptJsonWithGroupKeys<T>(keys: ResolvedGroupKeys, env: EncryptedEnvelope): Promise<T> {
@@ -2112,34 +2115,34 @@ export async function removeGroupMember(
     memberPubs: Record<string, IdentityPublicKeyJwk>;
   } | null = null;
   if (vaultKey) {
-    try {
-      const remainingCandidate = group.memberUids.filter((u) => u !== targetUid);
-      const [{ pair, publicJwk }, ...profiles] = await Promise.all([
-        ensureVaultIdentityKeyPair(myUid, vaultKey),
-        ...remainingCandidate
-          .filter((u) => u !== myUid)
-          .map((u) => getCachedGroupProfile(u).catch(() => null)),
-      ]);
-      const memberPubs: Record<string, IdentityPublicKeyJwk> = {};
-      remainingCandidate
-        .filter((u) => u !== myUid)
-        .forEach((u, idx) => {
-          const p = profiles[idx];
-          if (p?.identityPubKey) memberPubs[u] = p.identityPubKey;
-        });
-      const rawBytes = new Uint8Array(32);
-      crypto.getRandomValues(rawBytes);
-      const newRawB64 = bytesToBase64(rawBytes);
-      rawBytes.fill(0);
-      rotatedMaterial = {
-        myPair: pair,
-        myKeySig: `${publicJwk.x}:${publicJwk.y}`,
-        newRawB64,
-        memberPubs,
-      };
-    } catch {
-      rotatedMaterial = null;
-    }
+    const remainingCandidate = group.memberUids.filter((u) => u !== targetUid);
+    const prevFromUid = group.myWrappedKey?.fromUid;
+    const extraFromUid =
+      prevFromUid && prevFromUid !== myUid && !remainingCandidate.includes(prevFromUid)
+        ? [prevFromUid]
+        : [];
+    const fetchUids = Array.from(
+      new Set([...remainingCandidate.filter((u) => u !== myUid), ...extraFromUid])
+    );
+    const [{ pair, publicJwk }, ...profiles] = await Promise.all([
+      ensureVaultIdentityKeyPair(myUid, vaultKey),
+      ...fetchUids.map((u) => getCachedGroupProfile(u).catch(() => null)),
+    ]);
+    const memberPubs: Record<string, IdentityPublicKeyJwk> = {};
+    fetchUids.forEach((u, idx) => {
+      const p = profiles[idx];
+      if (p?.identityPubKey) memberPubs[u] = p.identityPubKey;
+    });
+    const rawBytes = new Uint8Array(32);
+    crypto.getRandomValues(rawBytes);
+    const newRawB64 = bytesToBase64(rawBytes);
+    rawBytes.fill(0);
+    rotatedMaterial = {
+      myPair: pair,
+      myKeySig: `${publicJwk.x}:${publicJwk.y}`,
+      newRawB64,
+      memberPubs,
+    };
   }
 
   const runRemoveTx = async (includePrune: boolean): Promise<void> => {
@@ -2167,6 +2170,12 @@ export async function removeGroupMember(
         vaultKey &&
         prevKeys[myUid] &&
         nextUids.every((u) => u === myUid || Boolean(rotatedMaterial!.memberPubs[u]));
+
+      if (!allRemainingHaveKeys || !rotatedMaterial || !vaultKey) {
+        throw new Error(
+          "Could not rotate the group encryption key for all remaining members. Try again once everyone has encrypted chat enabled."
+        );
+      }
 
       if (allRemainingHaveKeys && rotatedMaterial && vaultKey) {
         const myPrev = prevKeys[myUid];
@@ -2235,6 +2244,8 @@ export async function removeGroupMember(
             }
           }
           nextKeys = rotatedMap;
+        } else {
+          throw new Error("Could not unwrap the current group encryption key to rotate it.");
         }
       }
 

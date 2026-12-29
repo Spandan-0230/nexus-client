@@ -83,6 +83,33 @@ class NexusMessagingService : FirebaseMessagingService() {
 
     const val ACTION_OPEN_CONVERSATION = "com.spandan.nexus.OPEN_CONVERSATION"
     const val EXTRA_CONVERSATION_ID = "conversationId"
+    const val EXTRA_LAUNCH_NONCE = "launchNonce"
+    private const val PREFS_LAUNCH_NONCE = "nexus_launch_nonce"
+    private const val KEY_LAUNCH_NONCE = "nonce"
+    private val DELIVERED_LOCK = Any()
+    private val NONCE_LOCK = Any()
+    @Volatile private var cachedLaunchNonce: String? = null
+
+    fun getOrCreateLaunchNonce(context: Context): String {
+      val mem = cachedLaunchNonce
+      if (!mem.isNullOrEmpty() && mem.length >= 32) return mem
+      synchronized(NONCE_LOCK) {
+        val recheck = cachedLaunchNonce
+        if (!recheck.isNullOrEmpty() && recheck.length >= 32) return recheck
+        val prefs = context.getSharedPreferences(PREFS_LAUNCH_NONCE, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_LAUNCH_NONCE, null)
+        if (!existing.isNullOrEmpty() && existing.length >= 32) {
+          cachedLaunchNonce = existing
+          return existing
+        }
+        val bytes = ByteArray(24)
+        java.security.SecureRandom().nextBytes(bytes)
+        val created = bytes.joinToString("") { "%02x".format(it) }
+        prefs.edit().putString(KEY_LAUNCH_NONCE, created).commit()
+        cachedLaunchNonce = created
+        return created
+      }
+    }
 
     private const val NOTIFICATION_ACCENT_COLOR = 0xFF17171B.toInt()
     const val DEFAULT_NOTIFICATION_ID = 2000
@@ -424,7 +451,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       val safeKey = target.ifEmpty {
         displaySender.lowercase().replace(Regex("[^a-z0-9_:-]"), "_").ifEmpty { "general" }
       }
-      val shortcutId = "nexus_conv_${safeKey}".take(64)
+      val shortcutId = "nexus_conv_${sha256Short(safeKey)}"
       val senderKey = if (isGroup) {
         "${shortcutId}_${sha256Short(displaySender.lowercase())}"
       } else {
@@ -493,8 +520,10 @@ class NexusMessagingService : FirebaseMessagingService() {
 
     fun saveConversationKey(context: Context, convId: String, rawKeyBase64: String) {
       if (!TARGET_PATTERN.matches(convId)) return
+      val trimmedB64 = rawKeyBase64.trim()
+      if (trimmedB64.isEmpty() || trimmedB64.length > 128) return
       val rawKey = try {
-        Base64.decode(rawKeyBase64.trim(), Base64.DEFAULT)
+        Base64.decode(trimmedB64, Base64.DEFAULT)
       } catch (_: Exception) {
         return
       }
@@ -521,9 +550,17 @@ class NexusMessagingService : FirebaseMessagingService() {
     fun clearAllNotificationState(context: Context) {
       context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().apply()
-      context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().apply()
+      synchronized(DELIVERED_LOCK) {
+        context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE).edit().clear().commit()
+      }
       context.getSharedPreferences(PREFS_NOTIF, Context.MODE_PRIVATE).edit().clear().apply()
       context.getSharedPreferences("nexus_updater", Context.MODE_PRIVATE).edit().clear().apply()
+      context.getSharedPreferences("nexus_camera", Context.MODE_PRIVATE).edit().clear().apply()
+      try {
+        File(context.cacheDir, "camera").deleteRecursively()
+      } catch (_: Exception) {
+        // Non-fatal
+      }
       try {
         File(context.filesDir, "notif_avatars").deleteRecursively()
       } catch (_: Exception) {
@@ -615,44 +652,48 @@ class NexusMessagingService : FirebaseMessagingService() {
           "$cleanConv:$messageId"
         }
       }
-      try {
-        val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
-        val arr = try {
-          JSONArray(prefs.getString(KEY_DELIVERED_LIST, "[]"))
+      synchronized(DELIVERED_LOCK) {
+        try {
+          val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
+          val arr = try {
+            JSONArray(prefs.getString(KEY_DELIVERED_LIST, "[]"))
+          } catch (_: Exception) {
+            JSONArray()
+          }
+          val next = JSONArray()
+          for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("k") == entryKey) continue
+            next.put(obj)
+          }
+          next.put(
+            JSONObject()
+              .put("k", entryKey)
+              .put("c", cleanConv)
+              .put("cat", category)
+              .put("t", sentAtMs)
+          )
+          val trimmed = JSONArray()
+          val start = (next.length() - MAX_DELIVERED_IDS).coerceAtLeast(0)
+          for (i in start until next.length()) {
+            trimmed.put(next.get(i))
+          }
+          prefs.edit().putString(KEY_DELIVERED_LIST, trimmed.toString()).commit()
         } catch (_: Exception) {
-          JSONArray()
+          // Non-fatal
         }
-        val next = JSONArray()
-        for (i in 0 until arr.length()) {
-          val obj = arr.optJSONObject(i) ?: continue
-          if (obj.optString("k") == entryKey) continue
-          next.put(obj)
-        }
-        next.put(
-          JSONObject()
-            .put("k", entryKey)
-            .put("c", cleanConv)
-            .put("cat", category)
-            .put("t", sentAtMs)
-        )
-        val trimmed = JSONArray()
-        val start = (next.length() - MAX_DELIVERED_IDS).coerceAtLeast(0)
-        for (i in start until next.length()) {
-          trimmed.put(next.get(i))
-        }
-        prefs.edit().putString(KEY_DELIVERED_LIST, trimmed.toString()).apply()
-      } catch (_: Exception) {
-        // Non-fatal
       }
     }
 
     fun consumeDeliveredNotifIds(context: Context): String {
-      val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
-      val raw = prefs.getString(KEY_DELIVERED_LIST, "[]") ?: "[]"
-      if (raw != "[]") {
-        prefs.edit().putString(KEY_DELIVERED_LIST, "[]").apply()
+      synchronized(DELIVERED_LOCK) {
+        val prefs = context.getSharedPreferences(PREFS_DELIVERED, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_DELIVERED_LIST, "[]") ?: "[]"
+        if (raw != "[]") {
+          prefs.edit().putString(KEY_DELIVERED_LIST, "[]").commit()
+        }
+        return raw
       }
-      return raw
     }
 
     private fun postDeliveryAck(
@@ -705,15 +746,19 @@ class NexusMessagingService : FirebaseMessagingService() {
       category: String,
       target: String,
       sentAtMs: Long,
-      messageId: String = ""
+      messageId: String = "",
+      conversationId: String = ""
     ): Int {
-      // Friend-request lifecycle notifications map to a single stable ID per (category, target)
-      // so a reopen/retry replaces the existing shade card instead of stacking duplicates.
+      // Friend-request lifecycle notifications map to a stable ID per (category, conversationId|target)
+      // so retries replace their own card without different senders overwriting each other.
       val seed = when (category) {
         "friend_request_received",
         "friend_request_accepted",
         "friend_request_declined",
-        "friend_request_sent" -> "$category:$target"
+        "friend_request_sent" -> {
+          val scope = conversationId.trim().ifEmpty { target }
+          "$category:$scope"
+        }
         else -> {
           val key = messageId.trim().ifEmpty { sentAtMs.toString() }
           "$category:$target:$key"
@@ -741,6 +786,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         if (safeTarget.isNotEmpty()) {
           putExtra(EXTRA_CONVERSATION_ID, safeTarget)
         }
+        putExtra(EXTRA_LAUNCH_NONCE, getOrCreateLaunchNonce(context))
       }
       val summaryPendingIntent = PendingIntent.getActivity(
         context,
@@ -1065,7 +1111,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
       val smallIcon = R.drawable.ic_stat_nexus
 
-      val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId)
+      val notificationId = computeNotificationId(category, safeTarget, sentAtMs, messageId, conversationId)
       val groupKey = if (
         category == "friend_request_received" ||
         category == "friend_request_accepted" ||
@@ -1083,6 +1129,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         if (safeTarget.isNotEmpty()) {
           putExtra(EXTRA_CONVERSATION_ID, safeTarget)
         }
+        putExtra(EXTRA_LAUNCH_NONCE, getOrCreateLaunchNonce(applicationContext))
       }
 
       val pendingIntent = PendingIntent.getActivity(

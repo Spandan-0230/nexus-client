@@ -612,15 +612,33 @@ export async function unwrapMasterBytesWithPassphrase(
   return rawKeyBytes;
 }
 
+export function getVaultAuthEpoch(): number {
+  return vaultAuthEpoch;
+}
+
+const lastVaultWriteEpoch = new Map<string, number>();
+
 export async function saveCachedVaultKey(
   uid: string,
   key: CryptoKey,
   rawBytesForFallback?: Uint8Array<ArrayBufferLike>
 ): Promise<"idb" | "localStorage" | "memory"> {
+  const myEpoch = vaultAuthEpoch;
   const storeKey = `vault_v1:${uid}`;
+  lastVaultWriteEpoch.set(uid, myEpoch);
   memoryKeyFallback.set(storeKey, key);
 
   const stored = await idbSet(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey, key);
+  if (myEpoch !== vaultAuthEpoch) {
+    // Only clear in-memory slot if it still holds THIS stale key; only delete IDB if no newer login wrote a key for this uid.
+    if (memoryKeyFallback.get(storeKey) === key) {
+      memoryKeyFallback.delete(storeKey);
+    }
+    if (lastVaultWriteEpoch.get(uid) === myEpoch) {
+      void idbDelete(KEYSTORE_DB_NAME, KEYSTORE_DB_VERSION, KEYSTORE_STORE, storeKey);
+    }
+    return "memory";
+  }
   if (stored) {
     // Clean up any legacy/fallback localStorage raw key once non-extractable IDB succeeds.
     safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);

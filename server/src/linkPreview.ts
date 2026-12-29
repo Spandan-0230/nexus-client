@@ -496,7 +496,8 @@ function performPinnedGet(
       if (statusCode >= 300 && statusCode < 400) {
         const locHeader = res.headers.location;
         const location = Array.isArray(locHeader) ? locHeader[0] : locHeader;
-        res.resume();
+        res.destroy();
+        req?.destroy();
         if (!location) {
           fail(new LinkPreviewError("Redirect missing location."));
           return;
@@ -512,7 +513,8 @@ function performPinnedGet(
         const contentLenHeader = res.headers["content-length"];
         const declaredLen = Number(Array.isArray(contentLenHeader) ? contentLenHeader[0] : contentLenHeader);
         if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-          res.resume();
+          res.destroy();
+          req?.destroy();
           fail(new LinkPreviewError("Image exceeds maximum allowed size."));
           return;
         }
@@ -532,6 +534,7 @@ function performPinnedGet(
           }
           if (total >= maxBytes) {
             res.destroy();
+            req?.destroy();
             done({ kind: "response", statusCode, contentType, body: Buffer.concat(chunks) });
           }
           return;
@@ -539,6 +542,7 @@ function performPinnedGet(
         total += buf.length;
         if (total > maxBytes) {
           res.destroy();
+          req?.destroy();
           fail(new LinkPreviewError("Image exceeds maximum allowed size."));
           return;
         }

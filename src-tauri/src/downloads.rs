@@ -126,9 +126,21 @@ fn record_downloaded_path(path: &Path) {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_dir_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(name)
+}
+
+#[cfg(target_os = "windows")]
 fn is_unc_or_device_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    if trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\/")
+    {
         return true;
     }
     // Reject colons anywhere except Windows drive letter position (e.g. `C:\...`),
@@ -155,8 +167,16 @@ fn validate_local_abs_path(raw: &str) -> Result<PathBuf, String> {
         return Err("Destination path must be absolute.".to_string());
     }
     for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err("Parent traversal segments are not allowed.".to_string());
+        match comp {
+            Component::ParentDir => {
+                return Err("Parent traversal segments are not allowed.".to_string());
+            }
+            Component::Prefix(p) => {
+                if !matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                    return Err("Network and device paths are not allowed.".to_string());
+                }
+            }
+            _ => {}
         }
     }
     Ok(path)
@@ -166,12 +186,16 @@ fn validate_local_abs_path(raw: &str) -> Result<PathBuf, String> {
 fn has_reparse_point_in_chain(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            {
-                return true;
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return true;
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
         }
         cur = p.parent();
     }
@@ -212,6 +236,11 @@ fn is_blocked_open_extension(path: &Path) -> bool {
         })
     {
         return true;
+    }
+    if let Some(fname) = path.file_name() {
+        if fname.to_str().is_none() {
+            return true;
+        }
     }
     let ext = match normalized_extension(path) {
         Some(e) => e,
@@ -285,9 +314,30 @@ fn is_blocked_open_extension(path: &Path) -> bool {
             | "sldm"
             | "html"
             | "htm"
+            | "xhtml"
+            | "xht"
             | "svg"
+            | "svgz"
+            | "xsl"
+            | "xslt"
             | "mht"
             | "mhtml"
+            | "rdp"
+            | "pyz"
+            | "pyzw"
+            | "xll"
+            | "msh"
+            | "msh1"
+            | "msh2"
+            | "theme"
+            | "themepack"
+            | "diagpkg"
+            | "ocx"
+            | "hlp"
+            | "mdb"
+            | "accde"
+            | "ade"
+            | "adp"
     )
 }
 
@@ -705,25 +755,39 @@ pub fn save_bytes_to_path(path: &str, data_base64: &str) -> Result<String, Strin
     if !permitted {
         return Err("Please choose a save location using the Save dialog.".to_string());
     }
+    let restore_permit = || {
+        if let Ok(mut state) = allowlists().lock() {
+            state.pending_save_paths.insert(key.clone());
+        }
+    };
     if let Ok(exe) = std::env::current_exe() {
         if normalize_key(&exe) == key {
             return Err("Cannot overwrite the running Nexus executable.".to_string());
         }
     }
-    let bytes = decode_base64(data_base64)?;
+    let bytes = match decode_base64(data_base64) {
+        Ok(b) => b,
+        Err(e) => {
+            restore_permit();
+            return Err(e);
+        }
+    };
     if bytes.is_empty() || bytes.len() > MAX_SAVE_BYTES {
+        restore_permit();
         return Err("File size is outside allowed download limits.".to_string());
     }
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+        if let Err(e) = fs::create_dir_all(parent) {
+            restore_permit();
             eprintln!("[NexusDownloads] create_dir_all failed: {e}");
-            "Could not create destination folder.".to_string()
-        })?;
+            return Err("Could not create destination folder.".to_string());
+        }
     }
-    fs::write(&dest, &bytes).map_err(|e| {
+    if let Err(e) = fs::write(&dest, &bytes) {
+        restore_permit();
         eprintln!("[NexusDownloads] write failed: {e}");
-        "Could not save file. Check permissions and free space.".to_string()
-    })?;
+        return Err("Could not save file. Check permissions and free space.".to_string());
+    }
     write_mark_of_the_web(&dest);
     record_downloaded_path(&dest);
     Ok(dest.to_string_lossy().to_string())
@@ -819,10 +883,11 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
     if has_reparse_point_in_chain(&dest) {
         return Err("Opening links or junctions is not allowed.".to_string());
     }
+    let explorer = windows_dir_exe("explorer.exe");
     let dest_str = dest.to_string_lossy();
     // Explorer's `/select,<path>` mishandles commas; fall back to opening the parent directory.
     if dest.exists() && !dest_str.contains(',') {
-        Command::new("explorer.exe")
+        Command::new(&explorer)
             .arg(format!("/select,{dest_str}"))
             .spawn()
             .map_err(|e| {
@@ -833,7 +898,7 @@ pub fn reveal_in_folder(path: &str) -> Result<(), String> {
     }
     if let Some(parent) = dest.parent() {
         if parent.exists() {
-            Command::new("explorer.exe")
+            Command::new(&explorer)
                 .arg(parent)
                 .spawn()
                 .map_err(|e| {

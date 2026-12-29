@@ -180,7 +180,7 @@ export async function revokeConnectedDevice(deviceId: string): Promise<void> {
   }
 }
 
-export function startDeviceSessionHeartbeat(onRevoked: () => void): () => void {
+export function startDeviceSessionHeartbeat(onRevoked: () => Promise<void> | void): () => void {
   let disposed = false;
   let inFlight = false;
   let lastCheckAt = 0;
@@ -193,13 +193,17 @@ export function startDeviceSessionHeartbeat(onRevoked: () => void): () => void {
     void sendDeviceHeartbeat()
       .then((res) => {
         if (!disposed && res.revoked) {
-          // Rotate local device ID on revoke so signing back in on this device never loops.
-          try {
-            localStorage.removeItem(DEVICE_ID_KEY);
-          } catch {
-            // ignore storage errors
-          }
-          onRevoked();
+          // Wait for logout hooks (including pushService token cleanup) before rotating DEVICE_ID_KEY.
+          void Promise.resolve()
+            .then(() => onRevoked())
+            .catch(() => undefined)
+            .finally(() => {
+              try {
+                localStorage.removeItem(DEVICE_ID_KEY);
+              } catch {
+                // ignore storage errors
+              }
+            });
         }
       })
       .finally(() => {

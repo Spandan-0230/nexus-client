@@ -41,13 +41,24 @@ const isPrerelease = version.includes("-");
 const repo = "Spandan-0230/nexus-client";
 
 const args = process.argv.slice(2);
-const notesIdx = args.indexOf("--notes");
-const notes =
-  notesIdx >= 0 && args[notesIdx + 1]
-    ? args[notesIdx + 1]
-    : `Nexus ${tag} release with performance improvements and fixes.`;
-const publish = args.includes("--publish");
-const allowPartial = args.includes("--allow-partial");
+let notes = `Nexus ${tag} release with performance improvements and fixes.`;
+let publish = false;
+let allowPartial = false;
+for (let i = 0; i < args.length; i += 1) {
+  const arg = args[i];
+  if (arg === "--publish") {
+    publish = true;
+  } else if (arg === "--allow-partial") {
+    allowPartial = true;
+  } else if (arg === "--notes") {
+    if (i + 1 < args.length) {
+      notes = args[i + 1];
+      i += 1;
+    }
+  } else if (arg.startsWith("--notes=")) {
+    notes = arg.slice("--notes=".length);
+  }
+}
 
 function sha256File(path) {
   const hash = createHash("sha256");

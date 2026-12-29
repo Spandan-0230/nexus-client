@@ -291,6 +291,7 @@ function GroupSidebarRow({
     : group.lastMessagePreviewText || `${group.memberUids.length} members`;
   const isOutgoingLatest = Boolean(effectiveSender === myUid && effectiveAt > 0);
   const grpPeerRead =
+    readReceiptsEnabled &&
     isOutgoingLatest &&
     group.memberUids.some((u) => u !== myUid && (group.lastReadAt?.[u] ?? 0) >= effectiveAt);
   const grpPeerDelivered =
@@ -851,7 +852,7 @@ export function Dashboard({
     if (!authVerified || !profile.uid) return;
     return startDeviceSessionHeartbeat(() => {
       emitUiHint("Session revoked", "This device was disconnected from another device.", "warning");
-      void onLogout();
+      return onLogout();
     });
   }, [authVerified, profile.uid, onLogout]);
 

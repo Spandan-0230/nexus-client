@@ -50,7 +50,7 @@ class PackageReplacedReceiver : BroadcastReceiver() {
       }
 
     if (!canPost || !NotificationManagerCompat.from(context).areNotificationsEnabled()) {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
         try {
           context.startActivity(launchIntent)
         } catch (e: Exception) {

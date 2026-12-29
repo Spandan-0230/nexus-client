@@ -130,6 +130,7 @@ export interface PublicProfile {
   identityPubKey: IdentityPublicKeyJwk | null;
   avatarDataUrl?: string | null;
   allowNonFriendMessages?: boolean;
+  deleted?: boolean;
   updatedAt?: number;
 }
 
@@ -384,12 +385,20 @@ export function clearDmRuntimeCaches(uid?: string): void {
     window.clearTimeout(timer);
   }
   pendingDeliveredTimers.clear();
+  clearDmReceiptKeys(uid);
+}
+function clearDmReceiptKeys(uid?: string): void {
   try {
     for (let i = localStorage.length - 1; i >= 0; i -= 1) {
       const k = localStorage.key(i);
       if (!k) continue;
       if (uid) {
-        if (k === `nexus_receipts_v1:${uid}` || k === `nexus_receipts_v2:${uid}`) {
+        if (
+          k === `nexus_receipts_v1:${uid}` ||
+          k === `nexus_receipts_v2:${uid}` ||
+          k.startsWith(`nexus_receipts_v1:${uid}:`) ||
+          k.startsWith(`nexus_receipts_v2:${uid}:`)
+        ) {
           localStorage.removeItem(k);
         }
       } else if (k.startsWith("nexus_receipts_v1:") || k.startsWith("nexus_receipts_v2:")) {
@@ -415,7 +424,7 @@ function cancelPendingDeliveryAck(myUid: string, conversationId: string): void {
 }
 
 const TOFU_PINS_KEY_PREFIX = "nexus_tofu_pins_v1:";
-const MAX_DELIVERY_CLOCK_SKEW_MS = 5 * 60_000;
+const MAX_DELIVERY_CLOCK_SKEW_MS = 60_000;
 
 interface TofuPinEntry {
   fp: string;
@@ -481,12 +490,19 @@ export async function checkOrPinPeerKey(
 export async function trustPeerNewKey(
   myUid: string,
   peerUid: string,
-  peerPubKey: IdentityPublicKeyJwk
+  peerPubKey: IdentityPublicKeyJwk,
+  vaultKey?: CryptoKey
 ): Promise<string> {
   const fingerprint = await fingerprintPeerPublicKey(peerPubKey);
   const pins = readTofuPins(myUid);
   pins[peerUid] = { fp: fingerprint, x: peerPubKey.x, y: peerPubKey.y, pinnedAt: Date.now() };
   writeTofuPins(myUid, pins);
+  if (vaultKey) {
+    const convId = getConversationId(myUid, peerUid);
+    void resolveConversationCrypto(myUid, vaultKey, convId, peerUid, peerPubKey, false).catch(
+      () => undefined
+    );
+  }
   return fingerprint;
 }
 
@@ -572,6 +588,18 @@ function parseAvatarDataUrl(value: unknown): string | null {
 
 function parsePublicProfile(uid: string, raw: Record<string, unknown> | undefined): PublicProfile | null {
   if (!raw) return null;
+  if (raw.deleted === true) {
+    return {
+      uid: typeof raw.uid === "string" && raw.uid ? raw.uid : uid,
+      username: "Deleted user",
+      usernameLower: "deleted_user",
+      identityPubKey: isValidIdentityPublicKeyJwk(raw.identityPubKey) ? raw.identityPubKey : null,
+      avatarDataUrl: null,
+      allowNonFriendMessages: false,
+      deleted: true,
+      updatedAt: toEpochMs(raw.updatedAt) ?? undefined,
+    };
+  }
   const username = typeof raw.username === "string" ? raw.username : "";
   const usernameLower =
     typeof raw.usernameLower === "string" ? raw.usernameLower : username.toLowerCase();
@@ -979,7 +1007,8 @@ async function resolveConversationCrypto(
   vaultKey: CryptoKey,
   conversationId: string,
   peerUid: string,
-  peerPubKeyOverride?: IdentityPublicKeyJwk | null
+  peerPubKeyOverride?: IdentityPublicKeyJwk | null,
+  skipAndroidKeySync = false
 ): Promise<{
   sharedKey: CryptoKey | null;
   myPublicJwk: IdentityPublicKeyJwk;
@@ -1033,7 +1062,13 @@ async function resolveConversationCrypto(
     safetyFpCache.set(fpCacheKey, safetyFingerprint);
   }
 
-  maybeSyncConversationKeyToAndroid(conversationId, pair.privateKey, peerPublicJwk, myKeySig);
+  if (!skipAndroidKeySync) {
+    // Enforce TOFU check inside resolveConversationCrypto so NO caller can push an unverified changed key to Android.
+    const tofu = await checkOrPinPeerKey(myUid, peerUid, peerPublicJwk);
+    if (tofu.status !== "changed") {
+      maybeSyncConversationKeyToAndroid(conversationId, pair.privateKey, peerPublicJwk, myKeySig);
+    }
+  }
 
   return { sharedKey, myPublicJwk, peerPublicJwk, safetyFingerprint };
 }
@@ -1053,6 +1088,7 @@ export async function getSafetyFingerprintForPeer(
 interface PresenceState {
   lastSentOnline: boolean | null;
   lastSentAt: number;
+  writeSeq: number;
   offlineTimer: number | null;
 }
 
@@ -1066,7 +1102,7 @@ export function startPresenceHeartbeat(uid: string): () => void {
 
   let state = presenceStates.get(uid);
   if (!state) {
-    state = { lastSentOnline: null, lastSentAt: 0, offlineTimer: null };
+    state = { lastSentOnline: null, lastSentAt: 0, writeSeq: 0, offlineTimer: null };
     presenceStates.set(uid, state);
   }
   if (state.offlineTimer !== null) {
@@ -1076,13 +1112,19 @@ export function startPresenceHeartbeat(uid: string): () => void {
 
   const writePresence = (online: boolean) => {
     if (stopped && online) return;
-    if (online && !getPrivacyPrefs().shareLastSeen) {
+    const shareLastSeen = getPrivacyPrefs().shareLastSeen;
+    if (online && !shareLastSeen) {
       online = false;
     }
     const now = Date.now();
+    // When Last Seen sharing is disabled, write offline once without periodically advancing lastSeenAt.
+    if (!shareLastSeen && state!.lastSentOnline === false) {
+      return;
+    }
     if (state!.lastSentOnline === online && now - state!.lastSentAt < PRESENCE_HEARTBEAT_MS) {
       return;
     }
+    const seq = (state!.writeSeq += 1);
     state!.lastSentOnline = online;
     state!.lastSentAt = now;
     void setDoc(ref, {
@@ -1090,7 +1132,7 @@ export function startPresenceHeartbeat(uid: string): () => void {
       online,
       lastSeenAt: serverTimestamp(),
     }).catch(() => {
-      if (state!.lastSentAt === now) {
+      if (state!.writeSeq === seq) {
         state!.lastSentOnline = null;
         state!.lastSentAt = 0;
       }
@@ -1355,7 +1397,7 @@ export async function sendFriendRequest(
     } else if (peerUsernameOrUid.uid) {
       peer = await getPublicProfile(peerUsernameOrUid.uid);
     }
-    if (!peer) {
+    if (!peer || peer.deleted === true) {
       throw new Error("No Nexus user found with that exact username.");
     }
     if (peer.uid === myUid) {
@@ -2089,12 +2131,14 @@ export function subscribeConversations(
 
           if (needCrypto) {
             try {
+              const tofu = await checkOrPinPeerKey(myUid, peerUid, peerPubKey);
               const cryptoRes = await resolveConversationCrypto(
                 myUid,
                 vaultKey,
                 entry.id,
                 peerUid,
-                peerPubKey
+                peerPubKey,
+                tofu.status === "changed"
               );
               resolvedSharedKey = cryptoRes.sharedKey;
               if (cryptoRes.safetyFingerprint) {
@@ -2169,7 +2213,10 @@ export function subscribeConversations(
             myLastReadAt,
             peerLastDeliveredAt,
             myLastDeliveredAt,
-            peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
+            peerTyping:
+              peerTypingTs > 0 &&
+              peerTypingTs <= Date.now() + 300_000 &&
+              Date.now() - peerTypingTs < TYPING_STALE_MS,
             muted: isEffectivelyMuted(prefs.muted, prefs.mutedUntilMs),
             mutedUntilMs: prefs.mutedUntilMs ?? null,
             pinned: prefs.pinned,
@@ -2393,12 +2440,14 @@ export function subscribeConversations(
           let sharedKeyForCatchup = item.resolvedSharedKey;
           if (!sharedKeyForCatchup && item.peerPubKey) {
             try {
+              const tofu = await checkOrPinPeerKey(myUid, item.peerUid, item.peerPubKey);
               const res = await resolveConversationCrypto(
                 myUid,
                 vaultKey,
                 item.convId,
                 item.peerUid,
-                item.peerPubKey
+                item.peerPubKey,
+                tofu.status === "changed"
               );
               sharedKeyForCatchup = res.sharedKey;
             } catch {
@@ -2622,7 +2671,10 @@ export function subscribeConversationMessages(
   const buildMeta = (peerHasKey: boolean, fp: string | null, failures: number) => ({
     peerHasKey,
     safetyFingerprint: fp,
-    peerTyping: peerTypingTs > 0 && Date.now() - peerTypingTs < TYPING_STALE_MS,
+    peerTyping:
+      peerTypingTs > 0 &&
+      peerTypingTs <= Date.now() + 300_000 &&
+      Date.now() - peerTypingTs < TYPING_STALE_MS,
     peerLastReadAt,
     peerLastDeliveredAt,
     decryptFailures: failures,
@@ -2686,10 +2738,15 @@ export function subscribeConversationMessages(
     let myKeySig = "";
 
     try {
-      const [resolved, tofu] = await Promise.all([
-        resolveConversationCrypto(myUid, vaultKey, conversationId, peerUid, currentPeerKey),
-        checkOrPinPeerKey(myUid, peerUid, currentPeerKey),
-      ]);
+      const tofu = await checkOrPinPeerKey(myUid, peerUid, currentPeerKey);
+      const resolved = await resolveConversationCrypto(
+        myUid,
+        vaultKey,
+        conversationId,
+        peerUid,
+        currentPeerKey,
+        tofu.status === "changed"
+      );
       sharedKey = resolved.sharedKey;
       resolvedFp = resolved.safetyFingerprint;
       myKeySig = `${resolved.myPublicJwk.x}:${resolved.myPublicJwk.y}`;
@@ -2965,6 +3022,8 @@ export async function sendDmMessage(
     attachments?: AttachmentMeta[];
     clientMessageId?: string;
     isRetry?: boolean;
+    createdAtMs?: number;
+    timestamp?: string;
     peerPubKey?: IdentityPublicKeyJwk | null;
     conversationKnownOpen?: boolean;
     onOptimistic?: (msg: DmMessage) => void;
@@ -2984,6 +3043,11 @@ export async function sendDmMessage(
   }
 
   const now = Math.floor(Date.now());
+  const msgCreatedAtMs =
+    opts?.createdAtMs && Number.isFinite(opts.createdAtMs) && opts.createdAtMs > 0
+      ? Math.floor(opts.createdAtMs)
+      : now;
+  const msgTimestamp = opts?.timestamp || formatShortTime(msgCreatedAtMs);
   const convId = getConversationId(myUid, peerUid);
   const msgId = opts?.clientMessageId || `${now}-${crypto.randomUUID().slice(0, 8)}`;
   const replyTo = sanitizeReplyTo(opts?.replyTo);
@@ -2993,8 +3057,8 @@ export async function sendDmMessage(
     conversationId: convId,
     authorUid: myUid,
     text: trimmed,
-    timestamp: formatShortTime(now),
-    createdAtMs: now,
+    timestamp: msgTimestamp,
+    createdAtMs: msgCreatedAtMs,
     ...(replyTo ? { replyTo } : {}),
     ...(attachments ? { attachments } : {}),
     deliveryStatus: "sending",
@@ -3165,9 +3229,11 @@ export async function sendDmMessage(
     if (import.meta.env.DEV) {
       console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code} ${diag}`, err);
     }
-    throw new Error(
+    const wrappedErr = new Error(
       formatFirestoreError(err, "Could not send this message right now. Please try again.")
-    );
+    ) as Error & { code?: string };
+    if (code) wrappedErr.code = code;
+    throw wrappedErr;
   }
 }
 

@@ -60,6 +60,7 @@ import { isAndroidClient } from "../services/deviceSessionService";
 import { startBatchDownload } from "../services/downloadManager";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
+  bumpOutboxRetry,
   enqueueOutboxMessage,
   listOutboxMessages,
   removeOutboxMessage,
@@ -242,6 +243,8 @@ export function GroupDmView({
   const [openReceiptId, setOpenReceiptId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const privacyPrefs = usePrivacyPrefs();
+  const prefsRef = useRef<GroupPrefs | null>(prefs);
+  prefsRef.current = prefs;
 
   const optimisticRef = useRef<GroupMessage[]>([]);
   optimisticRef.current = optimisticMsgs;
@@ -414,6 +417,8 @@ export function GroupDmView({
     setHighlightedId(null);
     setRenaming(false);
     setVisibleLimit(INITIAL_VISIBLE_MSGS);
+    setPrefs({ muted: false, mutedUntilMs: null });
+    prefsRef.current = { muted: false, mutedUntilMs: null };
     lastReadRef.current = 0;
     latestMsgMsRef.current = 0;
     prevTailIdRef.current = null;
@@ -439,7 +444,7 @@ export function GroupDmView({
       const g = groupRef.current;
       const myServerRead = privacyPrefs.readReceiptsEnabled
         ? (g.lastReadAt?.[myUid] ?? 0)
-        : (g.lastDeliveredAt?.[myUid] ?? 0);
+        : (prefsRef.current?.lastSeenAt ?? 0);
       const readWatermark = Math.max(lastReadRef.current, myServerRead);
       if (latestMsgMsRef.current > readWatermark) {
         lastReadRef.current = latestMsgMsRef.current;
@@ -468,6 +473,7 @@ export function GroupDmView({
   // Hydrate encrypted offline outbox for this group & auto-retry on reconnect.
   useEffect(() => {
     let alive = true;
+    let backoffTimer: number | null = null;
     const retryGroupOutbox = async () => {
       const saved = await listOutboxMessages(myUid, vaultKey, {
         kind: "group",
@@ -491,8 +497,14 @@ export function GroupDmView({
         return added.length > 0 ? [...prev, ...added] : prev;
       });
       if (navigator.onLine) {
+        const now = Date.now();
+        let nextDueMs = Infinity;
         for (const item of saved) {
           if (inFlightGroupRetryRef.current.has(item.id)) continue;
+          if (item.nextRetryAtMs && now < item.nextRetryAtMs) {
+            nextDueMs = Math.min(nextDueMs, item.nextRetryAtMs);
+            continue;
+          }
           inFlightGroupRetryRef.current.add(item.id);
           try {
             await sendGroupMessage(
@@ -517,7 +529,26 @@ export function GroupDmView({
             );
             await removeOutboxMessage(myUid, item.id).catch(() => undefined);
             setOptimisticMsgs((prev) => prev.filter((x) => x.id !== item.id));
-          } catch {
+          } catch (err) {
+            const errCode =
+              typeof err === "object" && err !== null && "code" in err
+                ? String((err as { code?: unknown }).code || "")
+                : "";
+            const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+            const isPermanent =
+              errCode === "permission-denied" ||
+              errMsg.includes("permission-denied") ||
+              errMsg.includes("not a member") ||
+              errMsg.includes("no longer available");
+            if (isPermanent) {
+              await removeOutboxMessage(myUid, item.id).catch(() => undefined);
+            } else {
+              const keep = await bumpOutboxRetry(myUid, vaultKey, item).catch(() => false);
+              if (keep) {
+                const retryDelay = Math.min(5 * 60_000, 1_500 * Math.pow(2, item.retryCount ?? 0));
+                nextDueMs = Math.min(nextDueMs, Date.now() + retryDelay);
+              }
+            }
             setOptimisticMsgs((prev) =>
               prev.map((x) => (x.id === item.id ? { ...x, deliveryStatus: "error" } : x))
             );
@@ -525,24 +556,23 @@ export function GroupDmView({
             inFlightGroupRetryRef.current.delete(item.id);
           }
         }
+        if (alive && Number.isFinite(nextDueMs)) {
+          if (backoffTimer !== null) window.clearTimeout(backoffTimer);
+          backoffTimer = window.setTimeout(() => {
+            backoffTimer = null;
+            if (alive) void retryGroupOutbox();
+          }, Math.max(250, nextDueMs - Date.now()));
+        }
       }
     };
     void retryGroupOutbox();
     const onOnline = () => {
       void retryGroupOutbox();
-      const failed = optimisticRef.current.filter(
-        (m) =>
-          m.deliveryStatus === "error" &&
-          (!m.attachments || m.attachments.length === 0) &&
-          m.text.trim()
-      );
-      for (const m of failed) {
-        void commitSend([], m.text, m);
-      }
     };
     window.addEventListener("online", onOnline);
     return () => {
       alive = false;
+      if (backoffTimer !== null) window.clearTimeout(backoffTimer);
       window.removeEventListener("online", onOnline);
     };
   }, [myUid, vaultKey, group.id]);
@@ -678,7 +708,7 @@ export function GroupDmView({
           isVisible && (isAndroidClient() || typeof document.hasFocus !== "function" || document.hasFocus());
         const myServerRead = readReceiptsEnabledRef.current
           ? (curGroup.lastReadAt?.[myUid] ?? 0)
-          : (curGroup.lastDeliveredAt?.[myUid] ?? 0);
+          : (prefsRef.current?.lastSeenAt ?? 0);
         const readWatermark = Math.max(lastReadRef.current, myServerRead);
         if (newestIncomingMs > readWatermark && isFocused) {
           lastReadRef.current = newestIncomingMs;
@@ -793,6 +823,7 @@ export function GroupDmView({
           memberSet.has(uid) &&
           typeof ts === "number" &&
           ts > 0 &&
+          ts <= nowMs + 300_000 &&
           nowMs - ts < TYPING_STALE_MS
       )
       .map(([uid]) => memberName(uid));

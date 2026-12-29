@@ -581,7 +581,11 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
     const ds = fs.readFileSync(path.join(root, "src/services/deviceSessionService.ts"), "utf8");
     const ab = fs.readFileSync(path.join(root, "src/services/authBridge.ts"), "utf8");
     assert.ok(srv.includes("getActivePendingDeletion(targetUid, false)"), "users/lookup must not trigger synchronous purge on GET");
-    assert.ok((srv.match(/const seenTokens = new Set<string>\(\);/g) || []).length >= 2, "notify and notify-group must deduplicate FCM tokens");
+    assert.ok(
+      srv.includes("const seenTokens = new Set<string>();") &&
+        srv.includes("const tokenToRefs = new Map"),
+      "notify and notify-group must deduplicate FCM tokens"
+    );
     assert.ok(srv.includes("senderPendingSnap.exists"), "push endpoints must reject soft-deleted senders");
     assert.ok(lp.includes("HTTPS redirect downgrade blocked."), "linkPreview must block HTTPS->HTTP downgrade redirects");
     assert.ok(ds.includes("localStorage.removeItem(DEVICE_ID_KEY)"), "deviceSessionService must clear revoked deviceId to prevent login loops");
@@ -613,5 +617,58 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
       ep.includes("isAndroidClient()") && !ep.includes("NexusAndroidAuth"),
       "EmojiPicker must reuse isAndroidClient()"
     );
+  });
+
+  it("enforces v2 audit fixes across server, client, rules, Android, Desktop, and CI", () => {
+    const srv = fs.readFileSync(path.join(root, "server/src/index.ts"), "utf8");
+    const dm = fs.readFileSync(path.join(root, "src/services/dmService.ts"), "utf8");
+    const gs = fs.readFileSync(path.join(root, "src/services/groupService.ts"), "utf8");
+    const dash = fs.readFileSync(path.join(root, "src/components/Dashboard.tsx"), "utf8");
+    const gdv = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    const rules = fs.readFileSync(path.join(root, "firestore.rules"), "utf8");
+    const kt = fs.readFileSync(path.join(root, "android/config/MainActivity.kt"), "utf8");
+    const msgKt = fs.readFileSync(path.join(root, "android/config/NexusMessagingService.kt"), "utf8");
+    const jobKt = fs.readFileSync(path.join(root, "android/config/NexusUpdateJobService.kt"), "utf8");
+    const updRs = fs.readFileSync(path.join(root, "src-tauri/src/updater.rs"), "utf8");
+    const dlRs = fs.readFileSync(path.join(root, "src-tauri/src/downloads.rs"), "utf8");
+    const libRs = fs.readFileSync(path.join(root, "src-tauri/src/lib.rs"), "utf8");
+    const rel = fs.readFileSync(path.join(root, "scripts/release.mjs"), "utf8");
+
+    assert.ok(srv.includes('username: "Deleted_user"'), "server tombstone must match USERNAME_RE");
+    assert.ok(dm.includes("if (raw.deleted === true)"), "parsePublicProfile must preserve deleted tombstones");
+    assert.ok(srv.includes('{ state: "purging" }'), "getActivePendingDeletion must distinguish purging from purged");
+    assert.ok(srv.includes("if (opts.expectedUid && storedUid !== opts.expectedUid)"), "OTP expectedUid check must fail closed on empty storedUid");
+    assert.ok(srv.includes("allowNonFriendMessages: pubData.allowNonFriendMessages === true"), "users/lookup must return allowNonFriendMessages");
+    assert.ok(srv.includes("const tokenToRefs = new Map"), "group push must map tokens deterministically to all doc refs");
+    assert.ok(gs.includes("if (env.ct.length <= 1024) return env;"), "group key envelopes must fit up to 1024 chars");
+    assert.ok(rules.includes("env.ct.size() <= 1024"), "firestore.rules must allow 1024-char group key envelopes");
+    assert.ok(rules.includes("isValidBoundedEpochMs"), "firestore.rules must upper-bound typing/read/delivered timestamps");
+    assert.ok(dm.includes("k.startsWith(`nexus_receipts_v2:${uid}:`)"), "logout cleanup must remove per-conversation receipt keys");
+    assert.ok(dm.includes("if (!shareLastSeen && state!.lastSentOnline === false)"), "shareLastSeen=false must not bump lastSeenAt periodically");
+    assert.ok(dash.includes("readReceiptsEnabled &&\n    isOutgoingLatest &&") || dash.includes("readReceiptsEnabled &&\r\n    isOutgoingLatest &&"), "GroupSidebarItem must respect mutual readReceiptsEnabled");
+    assert.ok(gdv.includes("bumpOutboxRetry"), "GroupDmView must use bumpOutboxRetry backoff");
+    assert.ok(kt.includes("EXTRA_LAUNCH_NONCE"), "MainActivity must verify launch nonce on ACTION_OPEN_CONVERSATION");
+    assert.ok(msgKt.includes("DELIVERED_LOCK"), "NexusMessagingService must synchronize PREFS_DELIVERED");
+    assert.ok(jobKt.includes("stopped.set(true)"), "NexusUpdateJobService must coordinate onStopJob with jobFinished");
+    assert.ok(updRs.includes("drop(file);") && updRs.includes("system32_exe"), "updater.rs must drop File before remove and use System32 paths");
+    assert.ok(dlRs.includes('trimmed.starts_with("/\\\\")') && dlRs.includes("Prefix::Disk"), "downloads.rs must reject mixed-slash UNC and non-disk prefixes");
+    assert.ok(libRs.includes("Cache-Control: no-store") && !libRs.includes('Command::new("rundll32")'), "lib.rs must set no-store headers and avoid unqualified rundll32");
+    assert.ok(!rel.includes('args.includes("--allow-partial")'), "release.mjs must parse flags safely without --notes injection");
+    const ab = fs.readFileSync(path.join(root, "src/services/authBridge.ts"), "utf8");
+    const priv = fs.readFileSync(path.join(root, "src/services/privacyService.ts"), "utf8");
+    const dlMgr = fs.readFileSync(path.join(root, "src/services/downloadManager.ts"), "utf8");
+    assert.ok(ab.includes('err.code === "account-purging"'), "checkPendingDeletionStatus must fail closed on 409 account-purging");
+    assert.ok(kt.includes("val derivedConvId = when"), "MainActivity must pass derived conversationId to computeNotificationId");
+    assert.ok(kt.includes("val existingUrl = webView.url"), "MainActivity must seed lastKnownWebViewOrigin from existing webView.url");
+    assert.ok(msgKt.includes("NONCE_LOCK") && msgKt.includes("cachedLaunchNonce"), "NexusMessagingService must cache launch nonce off DELIVERED_LOCK");
+    assert.ok(jobKt.includes("private class JobRun"), "NexusUpdateJobService must isolate per-job state");
+    assert.ok(priv.includes('window.addEventListener("storage"'), "privacyService must sync privacy toggles across tabs");
+    assert.ok(dlMgr.includes("pendingBatchIds"), "downloadManager must not un-cancel queued batch items during eviction");
+    assert.ok(!jobKt.includes("if (cancelled)"), "NexusUpdateJobService must use run.cancelled everywhere");
+    assert.ok(dlRs.includes('windows_dir_exe("explorer.exe")'), "downloads.rs must launch explorer.exe from SystemRoot");
+    assert.ok(libRs.includes("stream.set_nonblocking(false)"), "lib.rs must restore blocking mode on accepted sockets");
+    assert.ok(updRs.includes('"/D", "/C"') && updRs.includes("/C:\\\",[^0-9]{pid}[^0-9],\\\""), "updater.rs must run cmd /D /C and use quote-safe findstr pattern");
+    assert.ok(dm.includes("if (!peer || peer.deleted === true)"), "sendFriendRequest must check peer.deleted instead of usernameLower");
+    assert.ok(dlMgr.includes("pendingBatchIds.clear()"), "downloadManager logout must clear pendingBatchIds");
   });
 });

@@ -101,19 +101,35 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
 fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     let trimmed = url.trim();
-    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if !trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         return Err("Update URL must use HTTPS.".to_string());
     }
     let rest = &trimmed[8..];
-    if rest.contains('@') || rest.chars().any(|c| c.is_whitespace()) {
+    if rest.contains('@') || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid characters in update URL.".to_string());
     }
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    let path_only = path_and_query.split_once('?').map(|(p, _)| p).unwrap_or(path_and_query);
+    let lower_path_only = path_only.to_ascii_lowercase();
+    if path_only.contains("..")
+        || path_only.contains('\\')
+        || lower_path_only.contains("%2e")
+        || lower_path_only.contains("%5c")
+    {
+        return Err("Invalid path in update URL.".to_string());
+    }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => {
             let parsed = p.parse::<u16>().map_err(|_| "Invalid port in update URL.".to_string())?;
@@ -129,9 +145,8 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
         return Err("Update source could not be verified.".to_string());
     }
     if host == "github.com" {
-        let lower_path = path_and_query.to_ascii_lowercase();
-        let ok_manifest = lower_path.starts_with("/spandan-0230/nexus-client/releases/latest/download/latest.json");
-        let ok_download = path_and_query.starts_with(EXPECTED_REPO_DOWNLOAD_PREFIX);
+        let ok_manifest = lower_path_only == "/spandan-0230/nexus-client/releases/latest/download/latest.json";
+        let ok_download = path_only.starts_with(EXPECTED_REPO_DOWNLOAD_PREFIX);
         if !ok_manifest && !ok_download {
             eprintln!("[NexusUpdater] Blocked unexpected GitHub path: {path_and_query}");
             return Err("Update source could not be verified.".to_string());
@@ -358,7 +373,7 @@ fn open_get_stream(
         let status = query_status_code(request.0)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let next_loc = query_location_header(request.0)?;
-            if next_loc.len() >= 8 && next_loc[..8].eq_ignore_ascii_case("https://") {
+            if next_loc.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
                 current_url = next_loc;
                 continue;
             }
@@ -425,14 +440,20 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateCheckResult, Stri
         "Update details could not be read. Please try again later.".to_string()
     })?;
     let entry = manifest.platforms.get("windows-x86_64");
-    let update_available = is_newer_version(&manifest.version, current_version) && entry.is_some();
+    let valid_entry = entry.filter(|e| {
+        is_valid_sha256_hex(e.sha256.trim())
+            && e.url.starts_with("https://github.com/Spandan-0230/nexus-client/releases/download/")
+            && parse_https_url(&e.url).is_ok()
+    });
+    let update_available =
+        is_newer_version(&manifest.version, current_version) && valid_entry.is_some();
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
         latest_version: manifest.version,
         update_available,
-        download_url: entry.map(|e| e.url.clone()),
-        sha256: entry.map(|e| e.sha256.to_ascii_lowercase()),
-        size: entry.map(|e| e.size).unwrap_or(0),
+        download_url: valid_entry.map(|e| e.url.clone()),
+        sha256: valid_entry.map(|e| e.sha256.to_ascii_lowercase()),
+        size: valid_entry.map(|e| e.size).unwrap_or(0),
         notes: manifest.notes.unwrap_or_default(),
         published_at: manifest.published_at.unwrap_or_default(),
     })
@@ -470,6 +491,10 @@ fn escape_cmd_path(path: &str) -> Result<String, String> {
         || path.contains('&')
         || path.contains('|')
         || path.contains('^')
+        || path.contains('(')
+        || path.contains(')')
+        || path.contains('<')
+        || path.contains('>')
     {
         return Err(
             "Nexus cannot update automatically from this folder. Please download the latest version manually."
@@ -567,34 +592,40 @@ pub fn download_and_install(
 
     loop {
         let mut read: u32 = 0;
-        unsafe {
+        let read_res = unsafe {
             WinHttpReadData(
                 request.0,
                 buf.as_mut_ptr() as *mut c_void,
                 buf.len() as u32,
                 &mut read,
             )
-            .map_err(|e| {
-                let _ = fs::remove_file(&staged_exe);
-                eprintln!("[NexusUpdater] Download interrupted: {e}");
-                "Update download was interrupted. Please try again.".to_string()
-            })?;
+        };
+        if let Err(e) = read_res {
+            drop(file);
+            let _ = fs::remove_file(&staged_exe);
+            eprintln!("[NexusUpdater] Download interrupted: {e}");
+            return Err("Update download was interrupted. Please try again.".to_string());
         }
         if read == 0 {
             break;
         }
         downloaded += read as u64;
         if downloaded > MAX_UPDATE_BYTES {
+            drop(file);
             let _ = fs::remove_file(&staged_exe);
             return Err("Downloaded update exceeded allowed size limit.".to_string());
         }
         let slice = &buf[..read as usize];
         hasher.update(slice);
-        file.write_all(slice).map_err(|e| {
+        if let Err(e) = file.write_all(slice) {
+            drop(file);
             let _ = fs::remove_file(&staged_exe);
             eprintln!("[NexusUpdater] Failed writing update file: {e}");
-            "Could not save the update file. Check available disk space and try again.".to_string()
-        })?;
+            return Err(
+                "Could not save the update file. Check available disk space and try again."
+                    .to_string(),
+            );
+        }
 
         let pct = if total_bytes > 0 {
             ((downloaded.saturating_mul(100)) / total_bytes).min(100) as u8
@@ -614,11 +645,12 @@ pub fn download_and_install(
             );
         }
     }
-    file.flush().map_err(|e| {
+    if let Err(e) = file.flush() {
+        drop(file);
         let _ = fs::remove_file(&staged_exe);
         eprintln!("[NexusUpdater] Failed flushing update file: {e}");
-        "Could not finish saving the update file. Please try again.".to_string()
-    })?;
+        return Err("Could not finish saving the update file. Please try again.".to_string());
+    }
     drop(file);
 
     let _ = app.emit(
@@ -631,7 +663,7 @@ pub fn download_and_install(
         },
     );
 
-    if downloaded < MIN_EXE_BYTES {
+    if downloaded < MIN_EXE_BYTES || (expected_size > 0 && downloaded != expected_size) {
         let _ = fs::remove_file(&staged_exe);
         return Err("Downloaded update is incomplete. Please try again.".to_string());
     }
@@ -671,11 +703,22 @@ pub fn download_and_install(
     );
 
     let pid = std::process::id();
-    let src_escaped = escape_cmd_path(&staged_exe.to_string_lossy())?;
-    let dst_escaped = escape_cmd_path(&current_exe.to_string_lossy())?;
-    let fail_flag_escaped = escape_cmd_path(&dir.join("update-failed.flag").to_string_lossy())?;
+    let esc_or_clean = |p: &str| -> Result<String, String> {
+        escape_cmd_path(p).map_err(|e| {
+            let _ = fs::remove_file(&staged_exe);
+            e
+        })
+    };
+    let src_escaped = esc_or_clean(&staged_exe.to_string_lossy())?;
+    let dst_escaped = esc_or_clean(&current_exe.to_string_lossy())?;
+    let fail_flag_escaped = esc_or_clean(&dir.join("update-failed.flag").to_string_lossy())?;
     let script_path = dir.join(format!("apply-update-{nonce}.cmd"));
-    let script_arg = escape_cmd_path(&script_path.to_string_lossy())?;
+    let script_arg = esc_or_clean(&script_path.to_string_lossy())?;
+
+    let tasklist_cmd = esc_or_clean(&system32_exe("tasklist.exe").to_string_lossy())?;
+    let findstr_cmd = esc_or_clean(&system32_exe("findstr.exe").to_string_lossy())?;
+    let ping_cmd = esc_or_clean(&system32_exe("ping.exe").to_string_lossy())?;
+    let cmd_exe = system32_exe("cmd.exe");
 
     let script = format!(
         "@echo off\r\n\
@@ -685,11 +728,11 @@ pub fn download_and_install(
          set \"FAIL={fail}\"\r\n\
          set /a TRIES=0\r\n\
          :waitpid\r\n\
-         tasklist /FI \"PID eq {pid}\" /FO CSV /NH 2>NUL | findstr /R /C:\"^\\\"[^\\\"]*\\\",\\\"{pid}\\\"\" >NUL\r\n\
+         \"{tasklist}\" /FI \"PID eq {pid}\" /FO CSV /NH 2>NUL | \"{findstr}\" /R /C:\",[^0-9]{pid}[^0-9],\" >NUL\r\n\
          if \"%ERRORLEVEL%\"==\"0\" (\r\n\
            set /a TRIES+=1\r\n\
            if %TRIES% GEQ 20 goto copyfile\r\n\
-           ping 127.0.0.1 -n 2 >NUL\r\n\
+           \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
            goto waitpid\r\n\
          )\r\n\
          :copyfile\r\n\
@@ -699,7 +742,7 @@ pub fn download_and_install(
          if errorlevel 1 (\r\n\
            set /a CTRIES+=1\r\n\
            if %CTRIES% GEQ 12 goto copyfailed\r\n\
-           ping 127.0.0.1 -n 2 >NUL\r\n\
+           \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
            goto copyloop\r\n\
          )\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
@@ -715,6 +758,9 @@ pub fn download_and_install(
         src = src_escaped,
         dst = dst_escaped,
         fail = fail_flag_escaped,
+        tasklist = tasklist_cmd,
+        findstr = findstr_cmd,
+        ping = ping_cmd,
         pid = pid,
     );
 
@@ -724,8 +770,8 @@ pub fn download_and_install(
         "Could not start the updater. Please try again.".to_string()
     })?;
 
-    Command::new("cmd.exe")
-        .args(["/C", &script_arg])
+    Command::new(&cmd_exe)
+        .args(["/D", "/C", &script_arg])
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map_err(|e| {

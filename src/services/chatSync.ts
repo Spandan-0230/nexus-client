@@ -15,7 +15,7 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db, isFirestoreAssertionError } from "../lib/firebase";
-import { registerLogoutHook } from "./authBridge";
+import { registerLogoutHook, toUserErrorMessage } from "./authBridge";
 import { clearOutboxForUser } from "./offlineOutbox";
 import {
   base64ToBytes,
@@ -36,6 +36,7 @@ import {
   generateEncryptedIdentityBundle,
   generateMasterKeyBytes,
   generateRecoveryKey,
+  getVaultAuthEpoch,
   importMasterKeyNonExtractable,
   isEncryptedEnvelope,
   isValidIdentityPublicKeyJwk,
@@ -615,8 +616,12 @@ export async function inspectSyncVault(uid: string): Promise<
             markIdentityVerifiedForKey(uid, cachedKey);
           } else {
             try {
+              const epochAtStart = getVaultAuthEpoch();
               const envelope = extractVaultIdentityEnvelope(idSnap.data());
               const decrypted = await decryptIdentityBundle(cachedKey, envelope);
+              if (epochAtStart !== getVaultAuthEpoch()) {
+                return { status: "needs_unlock", meta, keyWrap, recovery };
+              }
               clearSharedKeyCache(uid);
               await cacheIdentityKeyPair(uid, decrypted.pair, decrypted.publicJwk);
               markIdentityVerifiedForKey(uid, cachedKey);
@@ -869,7 +874,12 @@ export async function sendRecoveryKeyByEmail(
   };
 
   if (!resp.ok) {
-    throw new Error("Could not email Recovery Key right now.");
+    if (resp.status === 429) {
+      throw new Error(data.error || "Too many email requests. Please wait 15 minutes and try again.");
+    }
+    throw new Error(
+      data.error ? toUserErrorMessage(new Error(data.error), "Could not email Recovery Key right now.") : "Could not email Recovery Key right now."
+    );
   }
   return {
     email: data.email || user.email || "",

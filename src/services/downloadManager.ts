@@ -45,6 +45,7 @@ const LEGACY_HISTORY_STORAGE_KEY = "nexus_dl_history_v1";
 const HISTORY_STORAGE_KEY_PREFIX = "nexus_dl_history_v2:";
 const MAX_HISTORY = 24;
 const cancelledIds = new Set<string>();
+const pendingBatchIds = new Set<string>();
 const downloadControllers = new Map<string, AbortController>();
 const retryMeta = new Map<string, { attachment: AttachmentMeta; ctx: DownloadContext }>();
 const listeners = new Set<() => void>();
@@ -138,6 +139,7 @@ try {
 registerLogoutHook((uid) => {
   dlAuthEpoch += 1;
   cancelledIds.clear();
+  pendingBatchIds.clear();
   retryMeta.clear();
   for (const ctrl of downloadControllers.values()) {
     ctrl.abort();
@@ -210,7 +212,13 @@ function addItem(item: DownloadItem): void {
     // Drop oldest finished items first so active downloads remain visible.
     for (let i = itemsState.length - 1; i >= 0 && itemsState.length > MAX_HISTORY; i -= 1) {
       if (itemsState[i].status !== "downloading") {
-        itemsState.splice(i, 1);
+        const [evicted] = itemsState.splice(i, 1);
+        if (evicted) {
+          retryMeta.delete(evicted.id);
+          if (!pendingBatchIds.has(evicted.id)) {
+            cancelledIds.delete(evicted.id);
+          }
+        }
       }
     }
   }
@@ -459,12 +467,20 @@ async function runSingleDownloadTask(
     let suppressToast = false;
     if (target.mode === "path" && hasTauriDesktopCommands()) {
       const b64 = await blobToBase64(blob);
+      if (isCancelled()) {
+        cancelledIds.delete(itemId);
+        return "cancelled";
+      }
       savedPath = await invoke<string>("save_bytes_to_path", {
         path: target.path,
         dataBase64: b64,
       });
     } else if (target.mode === "folder" && hasTauriDesktopCommands()) {
       const b64 = await blobToBase64(blob);
+      if (isCancelled()) {
+        cancelledIds.delete(itemId);
+        return "cancelled";
+      }
       savedPath = await invoke<string>("save_bytes_in_folder", {
         folder: target.folder,
         fileName: attachment.name,
@@ -476,6 +492,10 @@ async function runSingleDownloadTask(
         throw new Error("Android storage bridge is unavailable.");
       }
       const b64 = await blobToBase64(blob);
+      if (isCancelled()) {
+        cancelledIds.delete(itemId);
+        return "cancelled";
+      }
       if (bridge.saveFileBase64WithUri) {
         const rawRes = bridge.saveFileBase64WithUri(attachment.name, savedMime, b64);
         if (!rawRes) {
@@ -673,6 +693,7 @@ export async function startBatchDownload(
   const queued = attachments.map((att, idx) => {
     const id = `dl-${Date.now()}-${idx}-${Math.random().toString(16).slice(2)}`;
     retryMeta.set(id, { attachment: att, ctx });
+    pendingBatchIds.add(id);
     addItem({
       id,
       name: att.name,
@@ -692,6 +713,10 @@ export async function startBatchDownload(
   let failed = 0;
   let cancelled = 0;
   for (const entry of queued) {
+    pendingBatchIds.delete(entry.id);
+    if (startEpoch !== dlAuthEpoch) {
+      break;
+    }
     if (signal?.aborted || cancelledIds.has(entry.id)) {
       cancelledIds.delete(entry.id);
       if (signal?.aborted) {

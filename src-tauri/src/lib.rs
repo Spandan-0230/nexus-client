@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-#[cfg(not(target_os = "android"))]
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -350,13 +348,39 @@ fn open_system_browser(app: &AppHandle, url: &str, use_custom_tab: bool) -> Resu
 
 #[cfg(target_os = "windows")]
 fn open_system_browser(_app: &AppHandle, url: &str, _use_custom_tab: bool) -> Result<(), String> {
-    Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn()
-        .map_err(|e| {
-            eprintln!("[Nexus] open_system_browser error: {e}");
-            "Could not open your browser. Please try again.".to_string()
-        })?;
+    if !url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Refused to open invalid URL.".to_string());
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let to_wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let op = to_wide("open");
+    let target = to_wide(url);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc <= 32 {
+        eprintln!("[Nexus] ShellExecuteW failed rc={rc}");
+        return Err("Could not open your browser. Please try again.".to_string());
+    }
     Ok(())
 }
 
@@ -443,7 +467,8 @@ fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "bcrypt")]
-        extern "system" {
+        #[link(name = "shell32")]
+    extern "system" {
             fn BCryptGenRandom(
                 h_algorithm: *mut core::ffi::c_void,
                 pb_buffer: *mut u8,
@@ -536,12 +561,20 @@ fn parse_callback_query(path: &str) -> (GoogleBrowserTokens, Option<String>) {
     )
 }
 
-fn read_request_line(stream: &mut TcpStream) -> Option<(String, String)> {
+fn read_request_line(
+    stream: &mut TcpStream,
+    session_seq: &AtomicU64,
+    my_seq: u64,
+) -> Option<(String, String)> {
     let mut buffer = [0u8; 8192];
     let mut total = Vec::new();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
     loop {
+        if Instant::now() >= deadline || session_seq.load(Ordering::SeqCst) != my_seq {
+            return None;
+        }
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
@@ -549,6 +582,12 @@ fn read_request_line(stream: &mut TcpStream) -> Option<(String, String)> {
                 if total.windows(4).any(|w| w == b"\r\n\r\n") || total.len() > 32768 {
                     break;
                 }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                continue;
             }
             Err(_) => break,
         }
@@ -564,7 +603,7 @@ fn read_request_line(stream: &mut TcpStream) -> Option<(String, String)> {
 
 fn send_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -638,7 +677,9 @@ async fn start_oauth_browser_auth(
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    if let Some((method, path)) = read_request_line(&mut stream) {
+                    // Accepted sockets inherit non-blocking mode on Winsock; restore blocking so SO_RCVTIMEO applies.
+                    let _ = stream.set_nonblocking(false);
+                    if let Some((method, path)) = read_request_line(&mut stream, &session_seq, my_seq) {
                         let route_path = path.split_once('?').map(|(p, _)| p).unwrap_or(&path);
                         if method == "GET" && route_path == "/callback" {
                             let (tokens, returned_state) = parse_callback_query(&path);
@@ -845,11 +886,9 @@ fn configure_desktop_webview(app: &tauri::App) {
                         let mut uri_ptr = windows::core::PWSTR::null();
                         if args.Uri(&mut uri_ptr).is_ok() {
                             let uri = take_pwstr(uri_ptr);
-                            if !is_allowed_webview_origin(&uri)
-                                && !uri.starts_with("about:blank")
-                            {
+                            if !is_allowed_webview_origin(&uri) && uri != "about:blank" {
                                 let _ = args.SetCancel(true);
-                                if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://") {
+                                if uri.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
                                     let _ = open_system_browser(&app_for_nav, &uri, false);
                                 }
                             }
@@ -869,7 +908,7 @@ fn configure_desktop_webview(app: &tauri::App) {
                         let mut uri_ptr = windows::core::PWSTR::null();
                         if args.Uri(&mut uri_ptr).is_ok() {
                             let uri = take_pwstr(uri_ptr);
-                            if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case("https://") {
+                            if uri.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
                                 let _ = open_system_browser(&app_for_win, &uri, false);
                             }
                         }

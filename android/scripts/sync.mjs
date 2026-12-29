@@ -150,11 +150,12 @@ function syncGradleDependencies() {
       console.error(`[NexusAndroid] keystore.properties is missing a non-empty storeFile entry: ${keystoreProps}`);
       return false;
     }
-    const buildTypesIdx = content.indexOf("buildTypes {");
-    if (buildTypesIdx === -1) {
+    const buildTypesMatch = content.match(/buildTypes\s*\{/);
+    if (!buildTypesMatch || buildTypesMatch.index === undefined) {
       console.error(`Could not find 'buildTypes {' in ${gradlePath}`);
       return false;
     }
+    const buildTypesIdx = buildTypesMatch.index;
     const lineStart = content.lastIndexOf("\n", buildTypesIdx);
     const insertAt = lineStart === -1 ? buildTypesIdx : lineStart;
     content = `${content.slice(0, insertAt)}\n${GRADLE_RELEASE_SIGNING_BLOCK}${content.slice(insertAt)}`;
@@ -181,18 +182,24 @@ function syncGradleDependencies() {
     }
   }
 
-  // Skip release lintVital download/analysis (keeps local release builds fast & offline-safe)
-  if (!content.includes("checkReleaseBuilds = false")) {
-    content = content.replace(
-      /(buildFeatures\s*\{)/,
-      `lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n    $1`
-    );
+  // Only skip release lintVital when explicitly requested for offline local testing;
+  // remove any previously injected block when unset so builds don't silently stay lint-disabled.
+  const lintSkipRe = /\n?\s*lint\s*\{\s*checkReleaseBuilds\s*=\s*false\s*abortOnError\s*=\s*false\s*\}\s*/g;
+  if (process.env.NEXUS_SKIP_RELEASE_LINT === "1") {
+    if (!content.includes("checkReleaseBuilds = false")) {
+      content = content.replace(
+        /(buildFeatures\s*\{)/,
+        `lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n    $1`
+      );
+    }
+  } else if (content.includes("checkReleaseBuilds = false")) {
+    content = content.replace(lintSkipRe, "\n    ");
   }
 
   const startIdx = content.indexOf(GRADLE_MARKER_START);
   const endIdx = content.indexOf(GRADLE_MARKER_END);
 
-  if (startIdx !== -1 && endIdx !== -1) {
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
     const lineStart = content.lastIndexOf("\n", startIdx) + 1;
     const afterEnd = endIdx + GRADLE_MARKER_END.length;
     content = `${content.slice(0, lineStart)}${GRADLE_NATIVE_AUTH_BLOCK}${content.slice(afterEnd)}`;

@@ -301,7 +301,16 @@ fn prune_badge_dir(dir: &Path) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("png") {
+            let ext = p.extension().and_then(|x| x.to_str());
+            if ext == Some("tmp") {
+                if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
+                    if modified.elapsed().is_ok_and(|d| d.as_secs() > 300) {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                return None;
+            }
+            if ext != Some("png") {
                 return None;
             }
             let modified = e.metadata().ok()?.modified().ok()?;
@@ -388,12 +397,29 @@ fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
 
     let root = notif_root_dir().ok()?;
     let badges_dir = root.join("badges");
-    let content_tag = fnv1a_short_hex(&String::from_utf8_lossy(&bytes));
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let content_tag = format!("{:08x}", h as u32);
     let path = badges_dir.join(format!("{safe_key}_{content_tag}.png"));
     if path.exists() {
         return Some(path);
     }
-    fs::write(&path, &bytes).ok()?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = badges_dir.join(format!("{safe_key}_{content_tag}.{}.{}.tmp", std::process::id(), seq));
+    if fs::write(&tmp_path, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        if !path.exists() {
+            return None;
+        }
+    }
     prune_badge_dir(&badges_dir);
     Some(path)
 }
@@ -420,8 +446,11 @@ fn path_to_file_uri(path: &Path) -> String {
 fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        // Strip disallowed XML 1.0 control characters
-        if (ch as u32) < 0x20 && ch != '\n' && ch != '\r' && ch != '\t' {
+        // Strip disallowed XML 1.0 control characters and non-characters
+        if ((ch as u32) < 0x20 && ch != '\n' && ch != '\r' && ch != '\t')
+            || ch == '\u{FFFE}'
+            || ch == '\u{FFFF}'
+        {
             continue;
         }
         match ch {
@@ -610,7 +639,7 @@ pub fn show_windows_toast(
     let target = payload
         .target
         .as_deref()
-        .map(|s| truncate_chars(s, 256))
+        .map(|s| truncate_chars(s, 128))
         .unwrap_or_default();
 
     let now_ms = SystemTime::now()

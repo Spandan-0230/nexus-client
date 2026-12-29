@@ -173,6 +173,7 @@ function findApk(isReleaseMode) {
       if (st.isDirectory()) {
         walk(full);
       } else if (entry.endsWith(".apk") && full.split(sep).includes(modeDir)) {
+        if (isReleaseMode && /-unsigned\.apk$/i.test(entry)) continue;
         found.push({ path: full, mtimeMs: st.mtimeMs });
       }
     }
