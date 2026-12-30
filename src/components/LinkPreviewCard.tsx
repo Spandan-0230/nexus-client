@@ -89,10 +89,24 @@ registerLogoutHook(() => {
 
 export function extractFirstHttpUrl(text: string): string | null {
   if (!text) return null;
-  const match = text.match(/https?:\/\/[^\s<>"'`)]+/i);
+  const match = text.match(/https?:\/\/[^\s<>"'`]+/i);
   if (!match) return null;
+  const urlMatch = match[0].match(/^(.*?)([.,;:!?)]*)$/);
+  let cleanUrl = urlMatch ? urlMatch[1] : match[0];
+  let trailing = urlMatch ? urlMatch[2] : "";
+  // Keep balanced closing parentheses in URLs such as Wikipedia links.
+  while (trailing.startsWith(")")) {
+    const openCount = (cleanUrl.match(/\(/g) || []).length;
+    const closeCount = (cleanUrl.match(/\)/g) || []).length;
+    if (closeCount < openCount) {
+      cleanUrl += ")";
+      trailing = trailing.slice(1);
+    } else {
+      break;
+    }
+  }
   try {
-    const u = new URL(match[0].replace(/[.,;:!?]+$/, ""));
+    const u = new URL(cleanUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     if (u.hostname === "localhost" || u.hostname.startsWith("127.")) return null;
     return u.toString();

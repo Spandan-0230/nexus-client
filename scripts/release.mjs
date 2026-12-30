@@ -221,6 +221,31 @@ if (publish) {
     console.log(`Running: gh ${uploadArgs.join(" ")}`);
     const res = spawnSync("gh", uploadArgs, { cwd: repoRoot, stdio: "inherit" });
     if (res.status !== 0) process.exit(res.status || 1);
+    const draftCheck = spawnSync(
+      "gh",
+      ["release", "view", tag, "--repo", repo, "--json", "isDraft"],
+      { encoding: "utf8" }
+    );
+    if (draftCheck.status === 0 && draftCheck.stdout) {
+      try {
+        if (JSON.parse(draftCheck.stdout)?.isDraft === true) {
+          const editArgs = [
+            "release",
+            "edit",
+            tag,
+            "--repo",
+            repo,
+            "--draft=false",
+            ...(shouldMarkLatest ? ["--latest"] : []),
+          ];
+          console.log(`Running: gh ${editArgs.join(" ")}`);
+          const pubRes = spawnSync("gh", editArgs, { cwd: repoRoot, stdio: "inherit" });
+          if (pubRes.status !== 0) process.exit(pubRes.status || 1);
+        }
+      } catch {
+        // leave release state as-is if JSON parse fails
+      }
+    }
   } else {
     // Create as draft first, then publish once all assets & latest.json are completely uploaded.
     const createArgs = [

@@ -747,8 +747,8 @@ export async function verifyCachedKeyMatchesVault(key: CryptoKey, meta: VaultMet
 export async function clearCachedVaultKey(uid: string): Promise<void> {
   vaultAuthEpoch += 1;
   const storeKey = `vault_v1:${uid}`;
-  lastVaultWriteEpoch.delete(uid);
-  lastVaultWriteSeq.delete(uid);
+  // Preserve lastVaultWriteEpoch/lastVaultWriteSeq so an older in-flight vault write
+  // cannot overwrite a newer key after a local cache clear.
   memoryKeyFallback.delete(storeKey);
   clearSharedKeyCache(uid);
   safeLsRemove(`${TRUSTED_VAULT_LS_PREFIX}${uid}`);

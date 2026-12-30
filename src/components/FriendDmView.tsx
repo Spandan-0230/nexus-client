@@ -90,8 +90,10 @@ import { startBatchDownload } from "../services/downloadManager";
 import { isAndroidClient } from "../services/deviceSessionService";
 import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
+  bumpOutboxRetry,
   clearOutboxThread,
   enqueueOutboxMessage,
+  isOutboxKeyChangedError,
   isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
@@ -419,6 +421,15 @@ export function FriendDmView({
   const blockedByMe = isBlocked && conversation.blockedBy === myUid;
   const isDeclined = conversation.status === "declined";
 
+  useEffect(() => {
+    if (isBlocked || isDeclined) {
+      setMenuState(null);
+      setEditingId(null);
+      setReactPopId(null);
+      setEmojiOpen(false);
+    }
+  }, [isBlocked, isDeclined]);
+
   const canSend = !isBlocked && !isDeclined && peerHasKey && !peerKeyChanged;
   const requiresAcceptToDeliver =
     conversation.status === "pending" && !conversation.peerProfile?.allowNonFriendMessages;
@@ -495,14 +506,20 @@ export function FriendDmView({
         if (added.length > 0) return [...updated, ...added];
         return changed ? updated : prev;
       });
-      // Only flush queued/offline messages sequentially once accepted (or peer allows non-friend msgs).
+      // Only flush queued/offline messages sequentially once accepted (or peer allows non-friend msgs),
+      // honoring each item's exponential backoff nextRetryAtMs.
       if (navigator.onLine && !requiresAcceptToDeliver) {
+        const now = Date.now();
         for (const s of saved) {
           if (!alive) break;
-          await dispatchSend(s.text, s.replyTo, s.id, undefined, undefined, {
+          if (s.nextRetryAtMs && s.nextRetryAtMs > now) continue;
+          const ok = await dispatchSend(s.text, s.replyTo, s.id, undefined, undefined, {
             createdAtMs: s.createdAtMs,
             timestamp: s.timestamp,
           });
+          if (!ok && alive) {
+            await bumpOutboxRetry(myUid, vaultKey, s).catch(() => undefined);
+          }
         }
       }
     };
@@ -510,23 +527,6 @@ export function FriendDmView({
     const onOnline = () => {
       if (!canSend) return;
       void replayDmOutbox();
-      if (!requiresAcceptToDeliver) {
-        const failed = optimisticMsgsRef.current.filter(
-          (m) =>
-            (m.deliveryStatus === "error" || m.deliveryStatus === "queued") &&
-            (!m.attachments || m.attachments.length === 0) &&
-            m.text.trim()
-        );
-        void (async () => {
-          for (const m of failed) {
-            if (!alive) break;
-            await dispatchSend(m.text, m.replyTo, m.id, undefined, undefined, {
-              createdAtMs: m.createdAtMs,
-              timestamp: m.timestamp,
-            });
-          }
-        })();
-      }
     };
     window.addEventListener("online", onOnline);
     return () => {
@@ -1303,13 +1303,16 @@ export function FriendDmView({
         setDraft((prev) => (prev ? prev : restoreOnPreOptimisticError.text));
         setReplyTarget((prev) => prev ?? restoreOnPreOptimisticError.replyTarget);
       } else {
-        setOptimisticMsgs((prev) =>
-          prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
-        );
-        if ((!attachments || attachments.length === 0) && trimmed) {
-          if (isPermanentOutboxError(err)) {
+        if (isPermanentOutboxError(err)) {
+          setOptimisticMsgs((prev) => prev.filter((m) => m.id !== clientMessageId));
+          if ((!attachments || attachments.length === 0) && trimmed) {
             await removeOutboxMessage(myUid, clientMessageId).catch(() => undefined);
-          } else {
+          }
+        } else {
+          setOptimisticMsgs((prev) =>
+            prev.map((m) => (m.id === clientMessageId ? { ...m, deliveryStatus: "error" } : m))
+          );
+          if ((!attachments || attachments.length === 0) && trimmed && !isOutboxKeyChangedError(err)) {
             const origMs =
               retryMeta?.createdAtMs && retryMeta.createdAtMs > 0
                 ? retryMeta.createdAtMs
@@ -1661,20 +1664,22 @@ export function FriendDmView({
           </>
         )}
 
-        <button
-          type="button"
-          role="menuitem"
-          className={itemCls}
-          onClick={() => {
-            handleReplyAction(msg);
-            setMenuState(null);
-          }}
-        >
-          <Reply size={isSheet ? 16 : 13.5} strokeWidth={2} />
-          <span>Reply</span>
-        </button>
+        {!isBlocked && !isDeclined && (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemCls}
+            onClick={() => {
+              handleReplyAction(msg);
+              setMenuState(null);
+            }}
+          >
+            <Reply size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            <span>Reply</span>
+          </button>
+        )}
 
-        {isMine && (
+        {isMine && !isBlocked && !isDeclined && (
           <button
             type="button"
             role="menuitem"
@@ -1709,29 +1714,31 @@ export function FriendDmView({
           <span>{msg.note ? "Edit private note" : "Add private note"}</span>
         </button>
 
-        <button
-          type="button"
-          role="menuitem"
-          className={itemCls}
-          onClick={() => {
-            if (!isSyncedDmMessage(msg)) {
-              emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+        {!isBlocked && !isDeclined && (
+          <button
+            type="button"
+            role="menuitem"
+            className={itemCls}
+            onClick={() => {
+              if (!isSyncedDmMessage(msg)) {
+                emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+                setMenuState(null);
+                return;
+              }
+              void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
+                emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
+              });
               setMenuState(null);
-              return;
-            }
-            void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
-              emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
-            });
-            setMenuState(null);
-          }}
-        >
-          {msg.pinned ? (
-            <PinOff size={isSheet ? 16 : 13.5} strokeWidth={2} />
-          ) : (
-            <Pin size={isSheet ? 16 : 13.5} strokeWidth={2} />
-          )}
-          <span>{msg.pinned ? "Unpin" : "Pin"}</span>
-        </button>
+            }}
+          >
+            {msg.pinned ? (
+              <PinOff size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            ) : (
+              <Pin size={isSheet ? 16 : 13.5} strokeWidth={2} />
+            )}
+            <span>{msg.pinned ? "Unpin" : "Pin"}</span>
+          </button>
+        )}
 
         {msg.attachments && msg.attachments.length > 0 && (
           <button
@@ -2693,17 +2700,19 @@ export function FriendDmView({
                           </div>
                         )}
                         <div className="dash-kb-island">
-                          <button
-                            type="button"
-                            className="dash-kb-btn dash-kb-btn--reply"
-                            aria-label="Reply"
-                            title="Reply"
-                            onClick={() => handleReplyAction(msg)}
-                          >
-                            <Reply size={13} strokeWidth={2} />
-                            <span>Reply</span>
-                          </button>
-                          {isMine && (
+                          {!isBlocked && !isDeclined && (
+                            <button
+                              type="button"
+                              className="dash-kb-btn dash-kb-btn--reply"
+                              aria-label="Reply"
+                              title="Reply"
+                              onClick={() => handleReplyAction(msg)}
+                            >
+                              <Reply size={13} strokeWidth={2} />
+                              <span>Reply</span>
+                            </button>
+                          )}
+                          {isMine && !isBlocked && !isDeclined && (
                             <button
                               type="button"
                               className={`dash-kb-btn ${!editable ? "is-disabled" : ""}`}
@@ -2750,23 +2759,25 @@ export function FriendDmView({
                           >
                             <StickyNote size={13} strokeWidth={1.9} />
                           </button>
-                          <button
-                            type="button"
-                            className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
-                            title={msg.pinned ? "Unpin" : "Pin"}
-                            aria-label="Pin message"
-                            onClick={() => {
-                              if (!isSynced) {
-                                emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
-                                return;
-                              }
-                              void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
-                                emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
-                              });
-                            }}
-                          >
-                            {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
-                          </button>
+                          {!isBlocked && !isDeclined && (
+                            <button
+                              type="button"
+                              className={`dash-kb-btn ${msg.pinned ? "is-active" : ""}`}
+                              title={msg.pinned ? "Unpin" : "Pin"}
+                              aria-label="Pin message"
+                              onClick={() => {
+                                if (!isSynced) {
+                                  emitUiHint("Syncing", "Wait for this message to finish sending before pinning.", "warning");
+                                  return;
+                                }
+                                void togglePinDmMessage(myUid, conversation.id, msg.id, !msg.pinned).catch((err) => {
+                                  emitUiHint("Pin failed", toUserErrorMessage(err, "Could not update pin."), "warning");
+                                });
+                              }}
+                            >
+                              {msg.pinned ? <PinOff size={13} strokeWidth={1.9} /> : <Pin size={13} strokeWidth={1.9} />}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="dash-kb-btn"
@@ -3073,7 +3084,7 @@ export function FriendDmView({
                   aria-label="Insert emoji"
                   aria-expanded={emojiOpen}
                   title="Emoji"
-                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => setEmojiOpen((prev) => !prev)}
                 >
                   <Smile size={16.5} strokeWidth={1.85} />
@@ -3588,14 +3599,16 @@ export function FriendDmInfoPanel({
                         <strong>{msg.authorUid === myUid ? "You" : peerLabel}</strong>
                         <span>· {msg.timestamp}</span>
                       </span>
-                      <button
-                        type="button"
-                        className="dash-ci-quote-x"
-                        aria-label="Unpin message"
-                        onClick={() => onTogglePin(msg)}
-                      >
-                        <X size={12} strokeWidth={2} />
-                      </button>
+                      {conversation.status !== "blocked" && conversation.status !== "declined" && (
+                        <button
+                          type="button"
+                          className="dash-ci-quote-x"
+                          aria-label="Unpin message"
+                          onClick={() => onTogglePin(msg)}
+                        >
+                          <X size={12} strokeWidth={2} />
+                        </button>
+                      )}
                     </div>
                     <button
                       type="button"

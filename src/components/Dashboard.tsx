@@ -135,6 +135,7 @@ import { pickDefaultDownloadFolder } from "../services/downloadManager";
 import {
   bumpOutboxRetry,
   enqueueOutboxMessage,
+  isOutboxKeyChangedError,
   isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
@@ -1065,6 +1066,95 @@ export function Dashboard({
 
   useEffect(() => {
     const onAndroidBack = (e: Event) => {
+      if (loggingOut) {
+        e.preventDefault();
+        return;
+      }
+      if (chatMenu) {
+        setChatMenu(null);
+        e.preventDefault();
+        return;
+      }
+      if (qrScannerOpen) {
+        setQrScannerOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (devicesModalOpen) {
+        setDevicesModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (avatarModalOpen) {
+        setAvatarModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (accountSettingsTab) {
+        setAccountSettingsTab(null);
+        e.preventDefault();
+        return;
+      }
+      if (deleteModalOpen) {
+        setDeleteModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (recoveryModalOpen) {
+        setRecoveryModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (newGroupModalOpen) {
+        setNewGroupModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (blockedModalOpen) {
+        setBlockedModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (quickSwitchOpen) {
+        setQuickSwitchOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (forwardText !== null) {
+        setForwardText(null);
+        e.preventDefault();
+        return;
+      }
+      if (updateModalOpen) {
+        setUpdateModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (helpModalOpen) {
+        setHelpModalOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (notifPrefsOpen) {
+        setNotifPrefsOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (bgPrefsOpen) {
+        setBgPrefsOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (privacyPrefsOpen) {
+        setPrivacyPrefsOpen(false);
+        e.preventDefault();
+        return;
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        e.preventDefault();
+        return;
+      }
       if (mobileSidebarOpen) {
         setMobileSidebarOpen(false);
         e.preventDefault();
@@ -1092,7 +1182,33 @@ export function Dashboard({
     return () => {
       window.removeEventListener("nexus-android-back", onAndroidBack);
     };
-  }, [activeView, dmInfoOpen, friendsTab, groupInfoOpen, historyIndex, mobileSidebarOpen, navigate]);
+  }, [
+    accountSettingsTab,
+    activeView,
+    avatarModalOpen,
+    bgPrefsOpen,
+    blockedModalOpen,
+    chatMenu,
+    deleteModalOpen,
+    devicesModalOpen,
+    dmInfoOpen,
+    forwardText,
+    friendsTab,
+    groupInfoOpen,
+    helpModalOpen,
+    historyIndex,
+    loggingOut,
+    mobileSidebarOpen,
+    navigate,
+    newGroupModalOpen,
+    notifPrefsOpen,
+    privacyPrefsOpen,
+    qrScannerOpen,
+    quickSwitchOpen,
+    recoveryModalOpen,
+    settingsOpen,
+    updateModalOpen,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1702,7 +1818,7 @@ export function Dashboard({
                 setOptimisticSelfMsgs((prev) => prev.filter((m) => m.id !== s.id));
               }
             } else {
-              await bumpOutboxRetry(profile.uid, vaultKey, s.id).catch(() => undefined);
+              await bumpOutboxRetry(profile.uid, vaultKey, s).catch(() => undefined);
             }
           }
         }
@@ -1759,8 +1875,8 @@ export function Dashboard({
         } catch (err) {
           if (isPermanentOutboxError(err)) {
             await removeOutboxMessage(profile.uid, item.id).catch(() => undefined);
-          } else {
-            await bumpOutboxRetry(profile.uid, vaultKey, item.id).catch(() => undefined);
+          } else if (!isOutboxKeyChangedError(err)) {
+            await bumpOutboxRetry(profile.uid, vaultKey, item).catch(() => undefined);
           }
         } finally {
           bgFlushingRef.current.delete(item.id);
@@ -1777,6 +1893,62 @@ export function Dashboard({
       window.removeEventListener("online", onOnline);
     };
   }, [authVerified, vaultStatus, vaultKey, profile.uid, conversations, activeView, activeConversationId]);
+
+  // Global background outbox drainer for Group DMs so queued offline group messages
+  // flush automatically even when the user switches to another chat or Friends tab.
+  useEffect(() => {
+    if (!authVerified || vaultStatus !== "unlocked" || !vaultKey || !groupsLoaded) return;
+    let alive = true;
+    const flushGroups = async () => {
+      if (!navigator.onLine) return;
+      const nowMs = Date.now();
+      const groupItems = await listOutboxMessages(profile.uid, vaultKey, { kind: "group" });
+      if (!alive || groupItems.length === 0) return;
+      for (const item of groupItems) {
+        if (bgFlushingRef.current.has(item.id)) continue;
+        if (item.nextRetryAtMs && item.nextRetryAtMs > nowMs) continue;
+        if (activeView === "group" && activeGroupId === item.threadId) continue;
+        const grp = groups.find((g) => g.id === item.threadId);
+        if (!grp || !grp.myWrappedKey) continue;
+        bgFlushingRef.current.add(item.id);
+        try {
+          await sendGroupMessage(
+            profile.uid,
+            vaultKey,
+            grp,
+            item.text,
+            item.replyTo,
+            undefined,
+            undefined,
+            {
+              clientMessageId: item.id,
+              isRetry: true,
+              createdAtMs: item.createdAtMs,
+              timestamp: item.timestamp,
+            }
+          );
+          await removeOutboxMessage(profile.uid, item.id);
+        } catch (err) {
+          if (isPermanentOutboxError(err)) {
+            await removeOutboxMessage(profile.uid, item.id).catch(() => undefined);
+          } else if (!isOutboxKeyChangedError(err)) {
+            await bumpOutboxRetry(profile.uid, vaultKey, item).catch(() => undefined);
+          }
+        } finally {
+          bgFlushingRef.current.delete(item.id);
+        }
+      }
+    };
+    void flushGroups();
+    const onOnline = () => {
+      void flushGroups();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      alive = false;
+      window.removeEventListener("online", onOnline);
+    };
+  }, [authVerified, vaultStatus, vaultKey, profile.uid, groups, groupsLoaded, activeView, activeGroupId]);
 
   const handleEditSelfMessage = useCallback(
     async (id: string, text: string) => {
@@ -4162,7 +4334,10 @@ export function Dashboard({
                 `@${conv.peerProfile?.username || "User"} unblocked. Send a new friend request to reconnect.`
               );
             } catch {
-              const msg = `Could not unblock @${conv.peerProfile?.username || "User"}. Please try again.`;
+              const msg = toUserErrorMessage(
+                null,
+                `Could not unblock @${conv.peerProfile?.username || "User"}. Please try again.`
+              );
               emitUiHint("Action failed", msg, "warning");
               throw new Error(msg);
             }
@@ -4292,7 +4467,6 @@ export function Dashboard({
               emitUiHint("Forwarded", `Sent to ${target.label}.`);
             } catch (err) {
               const msg = toUserErrorMessage(err, `Could not forward to ${target.label}.`);
-              emitUiHint("Forward failed", msg, "warning");
               throw new Error(msg);
             }
           }}

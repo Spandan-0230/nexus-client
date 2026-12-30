@@ -1330,26 +1330,29 @@ service cloud.firestore {
              isValidUidStr(env.fromUid);
     }
 
-    // Validates a creator-attributed group key envelope using a pre-allocated field list
-    // to keep legacy >5-member shrink rotations well under Firestore's 1,000-expression limit.
-    // Note: equality with string literal 'AES-GCM-256' and request.auth.uid enforces string type in CEL.
-    function isValidCreatorGroupKeyEnvelopeWithFields(env, uid, envFields) {
-      return env is map &&
-             env.size() == 5 &&
-             env.keys().hasOnly(envFields) &&
-             env.v is int &&
-             env.v == 1 &&
-             env.alg == 'AES-GCM-256' &&
-             env.iv is string &&
-             env.iv.size() == 16 &&
-             env.ct is string &&
-             env.ct.size() >= 16 &&
-             env.ct.size() <= 1024 &&
-             env.fromUid == uid;
+    // Validates a creator-attributed group key envelope compactly so legacy 20->19 shrink
+    // rotations (rotating all 19 memberKeys simultaneously, even while pruning all 3 state maps
+    // with 1024-char ciphertexts) stay safely under Firestore's 1,000-expression runtime limit.
+    // Security equivalence:
+    //   - `e.diff(base).affectedKeys() == ivCt` (where base = {v: 1, alg: 'AES-GCM-256', fromUid: uid},
+    //     ivCt = {'iv', 'ct'}) enforces: e is a map (fail-closed otherwise), exact 5 keys (no missing/extra),
+    //     exact values and string types on alg/fromUid, and v == 1.
+    //   - `e.v is int` explicitly rejects float 1.0 (because MapDiff treats 1.0 == 1 in CEL).
+    //   - `.matches(...)` fails closed on non-strings (bytes/list/map/null) and enforces exact
+    //     16-char iv and 16..1024-char ct (split into {16,1000}{0,24} to stay within RE2's {1000} cap).
+    function isValidCreatorGroupKeyEnvelopeWithFields(e, base, ivCt) {
+      return e.diff(base).affectedKeys() == ivCt &&
+             e.v is int &&
+             e.iv.matches('^[\\s\\S]{16}$') &&
+             e.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$');
     }
 
     function isValidCreatorGroupKeyEnvelope(env, uid) {
-      return isValidCreatorGroupKeyEnvelopeWithFields(env, uid, ['v', 'alg', 'iv', 'ct', 'fromUid']);
+      return isValidCreatorGroupKeyEnvelopeWithFields(
+        env,
+        {'v': 1, 'alg': 'AES-GCM-256', 'fromUid': uid},
+        ['iv', 'ct'].toSet()
+      );
     }
 
     // On group create, every memberKey entry (2..5 items matching memberUids) must be valid
@@ -1363,42 +1366,112 @@ service cloud.firestore {
              (n < 5 || isValidCreatorGroupKeyEnvelope(memberKeys[memberUids[4]], uid));
     }
 
-    function isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, idx, uid, envFields) {
-      let m = memberUids[idx];
-      return !(m in changedOrAdded) ||
-             isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m], uid, envFields);
+    // Batched inline validators avoid 19 nested helper call frames on full legacy 20->19 shrink rotations.
+    function hasValidCreatorEnv5(e0, e1, e2, e3, e4, base, ivCt) {
+      return (e0.diff(base).affectedKeys() == ivCt && e0.v is int && e0.iv.matches('^[\\s\\S]{16}$') && e0.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e1.diff(base).affectedKeys() == ivCt && e1.v is int && e1.iv.matches('^[\\s\\S]{16}$') && e1.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e2.diff(base).affectedKeys() == ivCt && e2.v is int && e2.iv.matches('^[\\s\\S]{16}$') && e2.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e3.diff(base).affectedKeys() == ivCt && e3.v is int && e3.iv.matches('^[\\s\\S]{16}$') && e3.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e4.diff(base).affectedKeys() == ivCt && e4.v is int && e4.iv.matches('^[\\s\\S]{16}$') && e4.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$'));
     }
 
-    function hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, start, uid, envFields) {
-      return isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start, uid, envFields) &&
-             (n <= start + 1 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 1, uid, envFields)) &&
-             (n <= start + 2 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 2, uid, envFields)) &&
-             (n <= start + 3 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 3, uid, envFields)) &&
-             (n <= start + 4 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, start + 4, uid, envFields));
+    function hasValidCreatorEnv4(e0, e1, e2, e3, base, ivCt) {
+      return (e0.diff(base).affectedKeys() == ivCt && e0.v is int && e0.iv.matches('^[\\s\\S]{16}$') && e0.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e1.diff(base).affectedKeys() == ivCt && e1.v is int && e1.iv.matches('^[\\s\\S]{16}$') && e1.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e2.diff(base).affectedKeys() == ivCt && e2.v is int && e2.iv.matches('^[\\s\\S]{16}$') && e2.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$')) &&
+             (e3.diff(base).affectedKeys() == ivCt && e3.v is int && e3.iv.matches('^[\\s\\S]{16}$') && e3.ct.matches('^[\\s\\S]{16,1000}[\\s\\S]{0,24}$'));
+    }
+
+    // Fast path for legacy 20->19 full rotation (avoids ternary guards on the 19-member hot path).
+    function hasValidAll19MemberKeys(newKeys, uid) {
+      let vs = newKeys.values();
+      let base = {'v': 1, 'alg': 'AES-GCM-256', 'fromUid': uid};
+      let ivCt = ['iv', 'ct'].toSet();
+      return hasValidCreatorEnv5(vs[0], vs[1], vs[2], vs[3], vs[4], base, ivCt) &&
+             hasValidCreatorEnv5(vs[5], vs[6], vs[7], vs[8], vs[9], base, ivCt) &&
+             hasValidCreatorEnv5(vs[10], vs[11], vs[12], vs[13], vs[14], base, ivCt) &&
+             hasValidCreatorEnv4(vs[15], vs[16], vs[17], vs[18], base, ivCt);
+    }
+
+    // Validates all n (2..18) memberKeys entries unconditionally when unchanged is empty
+    // (caller already enforced data.memberKeys.keys().toSet() == newUidSet).
+    function hasValidAllUpTo18MemberKeys(newKeys, n, uid) {
+      let vs = newKeys.values();
+      let base = {'v': 1, 'alg': 'AES-GCM-256', 'fromUid': uid};
+      let ivCt = ['iv', 'ct'].toSet();
+      return (n >= 5
+               ? hasValidCreatorEnv5(vs[0], vs[1], vs[2], vs[3], vs[4], base, ivCt)
+               : (isValidCreatorGroupKeyEnvelopeWithFields(vs[0], base, ivCt) &&
+                  isValidCreatorGroupKeyEnvelopeWithFields(vs[1], base, ivCt) &&
+                  (n <= 2 || isValidCreatorGroupKeyEnvelopeWithFields(vs[2], base, ivCt)) &&
+                  (n <= 3 || isValidCreatorGroupKeyEnvelopeWithFields(vs[3], base, ivCt)))) &&
+             (n <= 5 || (n >= 10
+               ? hasValidCreatorEnv5(vs[5], vs[6], vs[7], vs[8], vs[9], base, ivCt)
+               : (isValidCreatorGroupKeyEnvelopeWithFields(vs[5], base, ivCt) &&
+                  (n <= 6 || isValidCreatorGroupKeyEnvelopeWithFields(vs[6], base, ivCt)) &&
+                  (n <= 7 || isValidCreatorGroupKeyEnvelopeWithFields(vs[7], base, ivCt)) &&
+                  (n <= 8 || isValidCreatorGroupKeyEnvelopeWithFields(vs[8], base, ivCt))))) &&
+             (n <= 10 || (n >= 15
+               ? hasValidCreatorEnv5(vs[10], vs[11], vs[12], vs[13], vs[14], base, ivCt)
+               : (isValidCreatorGroupKeyEnvelopeWithFields(vs[10], base, ivCt) &&
+                  (n <= 11 || isValidCreatorGroupKeyEnvelopeWithFields(vs[11], base, ivCt)) &&
+                  (n <= 12 || isValidCreatorGroupKeyEnvelopeWithFields(vs[12], base, ivCt)) &&
+                  (n <= 13 || isValidCreatorGroupKeyEnvelopeWithFields(vs[13], base, ivCt))))) &&
+             (n <= 15 || (
+               isValidCreatorGroupKeyEnvelopeWithFields(vs[15], base, ivCt) &&
+               (n <= 16 || isValidCreatorGroupKeyEnvelopeWithFields(vs[16], base, ivCt)) &&
+               (n <= 17 || isValidCreatorGroupKeyEnvelopeWithFields(vs[17], base, ivCt))));
+    }
+
+    function hasValidUpdatedKeyBatch(newKeys, unchanged, memberUids, n, start, base, ivCt) {
+      let m0 = memberUids[start];
+      let m1 = n > start + 1 ? memberUids[start + 1] : '';
+      let m2 = n > start + 2 ? memberUids[start + 2] : '';
+      let m3 = n > start + 3 ? memberUids[start + 3] : '';
+      let m4 = n > start + 4 ? memberUids[start + 4] : '';
+      return (m0 in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m0], base, ivCt)) &&
+             (n <= start + 1 || m1 in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m1], base, ivCt)) &&
+             (n <= start + 2 || m2 in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m2], base, ivCt)) &&
+             (n <= start + 3 || m3 in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m3], base, ivCt)) &&
+             (n <= start + 4 || m4 in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[m4], base, ivCt));
+    }
+
+    function hasValidPartialMemberKeys(newKeys, unchanged, memberUids, n, uid, maxMembers) {
+      let base = {'v': 1, 'alg': 'AES-GCM-256', 'fromUid': uid};
+      let ivCt = ['iv', 'ct'].toSet();
+      return n <= maxMembers &&
+             n <= 19 &&
+             (!(uid in unchanged) || isValidGroupKeyEnvelope(newKeys[uid])) &&
+             hasValidUpdatedKeyBatch(newKeys, unchanged, memberUids, n, 0, base, ivCt) &&
+             (n <= 5 || hasValidUpdatedKeyBatch(newKeys, unchanged, memberUids, n, 5, base, ivCt)) &&
+             (n <= 10 || hasValidUpdatedKeyBatch(newKeys, unchanged, memberUids, n, 10, base, ivCt)) &&
+             (n <= 15 || (
+               (memberUids[15] in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[memberUids[15]], base, ivCt)) &&
+               (n <= 16 || memberUids[16] in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[memberUids[16]], base, ivCt)) &&
+               (n <= 17 || memberUids[17] in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[memberUids[17]], base, ivCt)) &&
+               (n <= 18 || memberUids[18] in unchanged || isValidCreatorGroupKeyEnvelopeWithFields(newKeys[memberUids[18]], base, ivCt))
+             ));
     }
 
     // On creator membership update, newly added or modified memberKey entries must be valid
     // with fromUid == uid; unchanged pre-existing entries (including legacy groups) stay valid.
+    // Also validates newKeys[uid] via isValidGroupKeyEnvelope whenever uid's key is unchanged
+    // (avoiding redundant double-validation on full rotations where uid is already validated).
     // Supports up to 19 entries strictly when shrinking legacy >5-member groups (previous cap was 20),
     // while group creation and member additions remain strictly capped at 5 via maxMembers.
     function hasValidUpdatedMemberKeys(newKeys, prevKeys, memberUids, uid, maxMembers) {
       let mkDiff = newKeys.diff(prevKeys);
-      let changedOrAdded = mkDiff.addedKeys().union(mkDiff.changedKeys());
+      let unchanged = mkDiff.unchangedKeys();
       let n = memberUids.size();
-      let envFields = ['v', 'alg', 'iv', 'ct', 'fromUid'];
-      return changedOrAdded.size() == 0 || (
-               n <= maxMembers &&
-               n <= 19 &&
-               hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 0, uid, envFields) &&
-               (n <= 5 || hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 5, uid, envFields)) &&
-               (n <= 10 || hasValidUpdatedKeyBatch(newKeys, changedOrAdded, memberUids, n, 10, uid, envFields)) &&
-               (n <= 15 || (
-                 isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 15, uid, envFields) &&
-                 (n <= 16 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 16, uid, envFields)) &&
-                 (n <= 17 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 17, uid, envFields)) &&
-                 (n <= 18 || isValidCreatorGroupKeyAt(newKeys, changedOrAdded, memberUids, 18, uid, envFields))
-               ))
-             );
+      return unchanged.size() == 0
+               ? (n <= maxMembers &&
+                  n <= 19 &&
+                  (n == 19
+                    ? hasValidAll19MemberKeys(newKeys, uid)
+                    : hasValidAllUpTo18MemberKeys(newKeys, n, uid)))
+               : (mkDiff.addedKeys().size() == 0 && mkDiff.changedKeys().size() == 0
+                   ? isValidGroupKeyEnvelope(newKeys[uid])
+                   : hasValidPartialMemberKeys(newKeys, unchanged, memberUids, n, uid, maxMembers));
     }
 
     function isValidOptionalGroupStateMap(data, field) {
@@ -1526,37 +1599,54 @@ service cloud.firestore {
              isValidGroupMissingLastMessageUpdate(groupId, data, prev);
     }
 
-    function isValidGroupMapPruneKeys(newMap, oldMap, isSelf, uid, keepUids) {
+    function isValidGroupMapPruneInner(newMap, oldMap, isSelf, uid, keepUids) {
       let md = newMap.diff(oldMap);
-      return md.addedKeys().size() == 0 &&
-             md.changedKeys().size() == 0 &&
+      return newMap.size() <= 20 &&
+             md.affectedKeys() == md.removedKeys() &&
              (isSelf
                ? md.removedKeys().hasOnly([uid])
                : !md.removedKeys().hasAny(keepUids));
     }
 
-    function isValidGroupMapPrune(data, prev, field, affected, isSelf, uid) {
-      return !(field in affected) || (
-               (field in prev) &&
-               (field in data) &&
-               prev[field] is map &&
-               data[field] is map &&
-               data[field].size() <= 20 &&
-               isValidGroupMapPruneKeys(data[field], prev[field], isSelf, uid, data.memberUids)
-             );
+    function isValidGroupStateMapsPruned(data, prev, affected, isSelf, uid) {
+      let keep = data.memberUids;
+      return (!('typing' in affected) || isValidGroupMapPruneInner(data.typing, prev.typing, isSelf, uid, keep)) &&
+             (!('lastReadAt' in affected) || isValidGroupMapPruneInner(data.lastReadAt, prev.lastReadAt, isSelf, uid, keep)) &&
+             (!('lastDeliveredAt' in affected) || isValidGroupMapPruneInner(data.lastDeliveredAt, prev.lastDeliveredAt, isSelf, uid, keep));
     }
 
-    function isValidGroupStateMapsPruned(data, prev, affected, isSelf, uid) {
-      return isValidGroupMapPrune(data, prev, 'typing', affected, isSelf, uid) &&
-             isValidGroupMapPrune(data, prev, 'lastReadAt', affected, isSelf, uid) &&
-             isValidGroupMapPrune(data, prev, 'lastDeliveredAt', affected, isSelf, uid);
+    function isValidGroupCreatorMembershipUpdate(data, prev, uid, affected) {
+      let newUids = data.memberUids;
+      let prevUids = prev.memberUids;
+      let newN = newUids.size();
+      let prevN = prevUids.size();
+      let newUidSet = newUids.toSet();
+      let isShrink = newN < prevN;
+      return newUids is list &&
+             uid in newUidSet &&
+             (!affected.hasAny(['memberUids', 'memberKeys']) ||
+              (((isShrink &&
+                 prevUids.hasAll(newUids) &&
+                 newN >= 2 &&
+                 newUidSet.size() == newN) ||
+                isValidGroupMemberUids(newUids)) &&
+               prev.memberKeys is map &&
+               data.memberKeys is map &&
+               data.memberKeys.keys().toSet() == newUidSet &&
+               hasValidUpdatedMemberKeys(
+                 data.memberKeys,
+                 prev.memberKeys,
+                 newUids,
+                 uid,
+                 (isShrink && prevN > 5) ? prevN - 1 : 5
+               ))) &&
+             isValidGroupStateMapsPruned(data, prev, affected, false, uid);
     }
 
     function isValidGroupUpdate(groupId, data, prev, uid, affected) {
       return isValidGroupId(groupId) &&
              prev.memberUids is list &&
              uid in prev.memberUids &&
-             !affected.hasAny(['id', 'creatorUid', 'createdAt']) &&
              data.updatedAt is timestamp &&
              (
                // Case E (highest frequency): Self-only typing / read / delivered receipt update
@@ -1564,6 +1654,11 @@ service cloud.firestore {
                 (!('typing' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'typing', uid)) &&
                 (!('lastReadAt' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'lastReadAt', uid)) &&
                 (!('lastDeliveredAt' in affected) || isValidGroupOptionalMapSelfUpdate(data, prev, 'lastDeliveredAt', uid))) ||
+               // Case C: Creator adds/removes members & memberKeys (creator remains a member)
+               // and may prune departing/already-departed UIDs from state maps (no adds/edits)
+               (prev.creatorUid == uid &&
+                affected.hasOnly(['memberUids', 'memberKeys', 'typing', 'lastReadAt', 'lastDeliveredAt', 'updatedAt']) &&
+                isValidGroupCreatorMembershipUpdate(data, prev, uid, affected)) ||
                // Case A: Message metadata update (attributed to self) or rollback/clear when prev.lastMessageId is missing
                (affected.hasOnly([
                   'lastMessageAt',
@@ -1597,34 +1692,7 @@ service cloud.firestore {
                 data.memberKeys.size() == prev.memberKeys.size() - 1 &&
                 !(uid in data.memberKeys) &&
                 prev.memberKeys.diff(data.memberKeys).affectedKeys().hasOnly([uid]) &&
-                isValidGroupStateMapsPruned(data, prev, affected, true, uid)) ||
-               // Case C: Creator adds/removes members & memberKeys (creator remains a member)
-               // and may prune departing/already-departed UIDs from state maps (no adds/edits)
-               (prev.creatorUid == uid &&
-                affected.hasOnly(['memberUids', 'memberKeys', 'typing', 'lastReadAt', 'lastDeliveredAt', 'updatedAt']) &&
-                data.memberUids is list &&
-                prev.creatorUid in data.memberUids &&
-                (!affected.hasAny(['memberUids', 'memberKeys']) ||
-                 (((data.memberUids.size() < prev.memberUids.size() &&
-                    prev.memberUids.hasAll(data.memberUids) &&
-                    data.memberUids.size() >= 2 &&
-                    data.memberUids.toSet().size() == data.memberUids.size()) ||
-                   isValidGroupMemberUids(data.memberUids)) &&
-                  prev.memberKeys is map &&
-                  data.memberKeys is map &&
-                  data.memberKeys.size() == data.memberUids.size() &&
-                  data.memberKeys.keys().hasAll(data.memberUids) &&
-                  isValidGroupKeyEnvelope(data.memberKeys[uid]) &&
-                  hasValidUpdatedMemberKeys(
-                    data.memberKeys,
-                    prev.memberKeys,
-                    data.memberUids,
-                    uid,
-                    (data.memberUids.size() < prev.memberUids.size() && prev.memberUids.size() > 5)
-                      ? prev.memberUids.size() - 1
-                      : 5
-                  ))) &&
-                isValidGroupStateMapsPruned(data, prev, affected, false, uid))
+                isValidGroupStateMapsPruned(data, prev, affected, true, uid))
              );
     }
 

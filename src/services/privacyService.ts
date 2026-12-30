@@ -253,6 +253,13 @@ let currentPrefs: PrivacyPrefs = loadPrefsForUid(activeUid);
 let privacyRemoteUnsub: Unsubscribe | null = null;
 let privacyRemoteUid: string | null = null;
 let privacyWriteSeq = 0;
+let ackedWriteSeq = 0;
+let remoteLoaded = false;
+let logoutUid: string | null = null;
+
+export function isPrivacyLoggingOut(): boolean {
+  return logoutUid !== null;
+}
 
 function stopRemotePrivacySync(): void {
   if (privacyRemoteUnsub) {
@@ -264,21 +271,23 @@ function stopRemotePrivacySync(): void {
     privacyRemoteUnsub = null;
   }
   privacyRemoteUid = null;
+  remoteLoaded = false;
 }
 
 function startRemotePrivacySync(uid: string): void {
+  if (logoutUid !== null && uid === logoutUid) return;
   if (privacyRemoteUid === uid && privacyRemoteUnsub) return;
   stopRemotePrivacySync();
   privacyRemoteUid = uid;
   const ref = doc(db, "users", uid, "settings", "privacy");
-  const startSeq = privacyWriteSeq;
   try {
     privacyRemoteUnsub = onSnapshot(
       ref,
       (snap) => {
-        if (activeUid !== uid) return;
-        // Ignore stale snapshots that arrived while a newer local write is in flight.
-        if (privacyWriteSeq !== startSeq && snap.metadata.hasPendingWrites) return;
+        if (activeUid !== uid || (logoutUid !== null && uid === logoutUid)) return;
+        // Ignore stale snapshots that arrived while a newer local write is still unacknowledged.
+        if (privacyWriteSeq > ackedWriteSeq && snap.metadata.hasPendingWrites) return;
+        remoteLoaded = true;
         if (!snap.exists()) return;
         const data = snap.data();
         const remotePatch: Partial<PrivacyPrefs> = {};
@@ -298,36 +307,70 @@ function startRemotePrivacySync(uid: string): void {
           receiptConfig: cloneReceiptConfig(currentPrefs.receiptConfig),
         };
         if (!prefsEqual(currentPrefs, merged)) {
-          savePrefsLocalOnly(merged);
+          savePrefsLocalOnly(merged, uid);
         }
       },
       () => {
-        // Non-fatal: keep local prefs working offline or before rules update propagates.
+        // Clear dead listener refs so a subsequent sync call can retry automatically.
+        if (privacyRemoteUid === uid) {
+          stopRemotePrivacySync();
+        }
       }
     );
   } catch {
     privacyRemoteUnsub = null;
     privacyRemoteUid = null;
+    remoteLoaded = false;
   }
 }
 
-function pushRemotePrivacySync(uid: string, prefs: PrivacyPrefs): void {
+function pushRemotePrivacySync(
+  uid: string,
+  prefs: PrivacyPrefs,
+  prevMutual: Pick<PrivacyPrefs, "readReceiptsEnabled" | "typingIndicatorsEnabled" | "shareLastSeen">
+): void {
   const seq = (privacyWriteSeq += 1);
   const ref = doc(db, "users", uid, "settings", "privacy");
-  void setDoc(ref, {
-    readReceiptsEnabled: prefs.readReceiptsEnabled,
-    typingIndicatorsEnabled: prefs.typingIndicatorsEnabled,
-    shareLastSeen: prefs.shareLastSeen,
-    updatedAt: serverTimestamp(),
-  }).catch(() => {
-    if (privacyWriteSeq === seq && import.meta.env.DEV) {
-      console.warn("[NexusPrivacy] Could not sync privacy settings to Firestore.");
-    }
-  });
+  void setDoc(
+    ref,
+    {
+      readReceiptsEnabled: prefs.readReceiptsEnabled,
+      typingIndicatorsEnabled: prefs.typingIndicatorsEnabled,
+      shareLastSeen: prefs.shareLastSeen,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  )
+    .then(() => {
+      if (seq > ackedWriteSeq) ackedWriteSeq = seq;
+    })
+    .catch(() => {
+      if (privacyWriteSeq === seq && activeUid === uid && logoutUid === null) {
+        if (remoteLoaded) {
+          savePrefsLocalOnly(
+            {
+              ...currentPrefs,
+              ...prevMutual,
+              receiptConfig: cloneReceiptConfig(currentPrefs.receiptConfig),
+            },
+            uid
+          );
+        }
+        if (import.meta.env.DEV) {
+          console.warn("[NexusPrivacy] Could not sync privacy settings to Firestore.");
+        }
+      }
+    });
 }
 
 function syncActiveUid(uid: string | null, forceReload = false): void {
   const normalized = uid && uid.trim() ? uid.trim() : null;
+  if (logoutUid !== null && (normalized === null || normalized !== logoutUid)) {
+    logoutUid = null;
+  }
+  if (logoutUid !== null && normalized === logoutUid) {
+    return;
+  }
   if (!forceReload && normalized === activeUid) {
     if (normalized) startRemotePrivacySync(normalized);
     return;
@@ -361,15 +404,21 @@ if (typeof window !== "undefined") {
   });
 }
 
-function savePrefsLocalOnly(next: PrivacyPrefs): void {
-  const liveUid = auth.currentUser?.uid ?? activeUid;
-  if (liveUid && liveUid !== activeUid) {
-    activeUid = liveUid;
+function savePrefsLocalOnly(next: PrivacyPrefs, expectedUid?: string): void {
+  const targetUid = expectedUid ?? auth.currentUser?.uid ?? activeUid;
+  if (expectedUid && auth.currentUser?.uid && auth.currentUser.uid !== expectedUid) {
+    return;
+  }
+  if (expectedUid && activeUid !== expectedUid) {
+    return;
+  }
+  if (!expectedUid && targetUid && targetUid !== activeUid) {
+    activeUid = targetUid;
   }
   currentPrefs = next;
-  if (activeUid) {
+  if (targetUid) {
     try {
-      localStorage.setItem(scopedKey(activeUid), JSON.stringify(next));
+      localStorage.setItem(scopedKey(targetUid), JSON.stringify(next));
       localStorage.removeItem(LEGACY_STORAGE_KEY);
     } catch {
       // ignore storage errors
@@ -378,17 +427,29 @@ function savePrefsLocalOnly(next: PrivacyPrefs): void {
   notifyListeners();
 }
 
-function savePrefs(next: PrivacyPrefs, syncMutualFlags = false): void {
-  savePrefsLocalOnly(next);
+function savePrefs(
+  next: PrivacyPrefs,
+  syncMutualFlags = false,
+  prevMutual?: Pick<PrivacyPrefs, "readReceiptsEnabled" | "typingIndicatorsEnabled" | "shareLastSeen">
+): void {
   const liveUid = auth.currentUser?.uid ?? activeUid;
-  if (syncMutualFlags && liveUid) {
-    pushRemotePrivacySync(liveUid, next);
+  savePrefsLocalOnly(next, liveUid ?? undefined);
+  if (syncMutualFlags && liveUid && !(logoutUid !== null && liveUid === logoutUid)) {
+    pushRemotePrivacySync(
+      liveUid,
+      next,
+      prevMutual ?? {
+        readReceiptsEnabled: next.readReceiptsEnabled,
+        typingIndicatorsEnabled: next.typingIndicatorsEnabled,
+        shareLastSeen: next.shareLastSeen,
+      }
+    );
   }
 }
 
 export function getPrivacyPrefs(): PrivacyPrefs {
   const liveUid = auth.currentUser?.uid ?? null;
-  if (liveUid && liveUid !== activeUid) {
+  if (liveUid && liveUid !== activeUid && !(logoutUid !== null && liveUid === logoutUid)) {
     syncActiveUid(liveUid);
   }
   return currentPrefs;
@@ -417,7 +478,11 @@ export function updatePrivacyPrefs(patch: Partial<PrivacyPrefs>): PrivacyPrefs {
     "readReceiptsEnabled" in patch ||
     "typingIndicatorsEnabled" in patch ||
     "shareLastSeen" in patch;
-  savePrefs(next, touchesMutualFlags);
+  savePrefs(next, touchesMutualFlags, {
+    readReceiptsEnabled: base.readReceiptsEnabled,
+    typingIndicatorsEnabled: base.typingIndicatorsEnabled,
+    shareLastSeen: base.shareLastSeen,
+  });
   return next;
 }
 
@@ -445,8 +510,10 @@ export function usePrivacyPrefs(): PrivacyPrefs {
 // local prefs intact so returning to the same account preserves preferences and
 // different accounts on the same device stay strictly isolated.
 registerLogoutHook(() => {
+  logoutUid = auth.currentUser?.uid ?? activeUid;
   stopRemotePrivacySync();
   privacyWriteSeq += 1;
+  ackedWriteSeq = privacyWriteSeq;
   try {
     localStorage.removeItem(LEGACY_STORAGE_KEY);
   } catch {

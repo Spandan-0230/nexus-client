@@ -121,6 +121,16 @@ const itemsState: DownloadItem[] = [];
 function syncDownloadUid(uid: string | null): void {
   const nextUid = uid && uid.trim() ? uid.trim() : null;
   if (nextUid === activeDlUid) return;
+  if (activeDlUid !== null) {
+    dlAuthEpoch += 1;
+    cancelledIds.clear();
+    pendingBatchIds.clear();
+    retryMeta.clear();
+    for (const ctrl of downloadControllers.values()) {
+      ctrl.abort();
+    }
+    downloadControllers.clear();
+  }
   activeDlUid = nextUid;
   itemsState.length = 0;
   itemsState.push(...loadPersistedHistory(nextUid));
@@ -520,11 +530,8 @@ async function runSingleDownloadTask(
             (savedIsImage ? `Pictures/Nexus/${savedName}` : `Downloads/Nexus/${savedName}`);
           savedMime = parsed.mimeType || savedMime;
           savedIsImage = Boolean(parsed.isImage ?? savedIsImage);
-        } catch (parseErr) {
-          if (parseErr instanceof Error && parseErr.message === "Could not save file on device.") {
-            throw parseErr;
-          }
-          savedPath = savedIsImage ? `Pictures/Nexus/${attachment.name}` : `Downloads/Nexus/${attachment.name}`;
+        } catch {
+          throw new Error("Could not save file on device.");
         }
       } else {
         const ok = bridge.saveFileBase64!(attachment.name, savedMime, b64);

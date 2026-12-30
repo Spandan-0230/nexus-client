@@ -65,7 +65,11 @@ export function DeleteAccountModal({
     if (step !== "otp") return;
     if (resendEndsAt <= Date.now() && expiresEndsAt <= Date.now()) return;
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= resendEndsAt && now >= expiresEndsAt) {
+        window.clearInterval(timer);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [step, resendEndsAt, expiresEndsAt]);

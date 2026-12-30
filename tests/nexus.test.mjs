@@ -712,10 +712,15 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
     assert.ok(manifest.includes("android.permission.MODIFY_AUDIO_SETTINGS"));
     assert.ok(manifest.includes('android:name=".NexusUpdateJobService"') && manifest.includes('android:exported="false"'));
 
-    // Desktop Rust OneDrive reparse-tag check + updater UTF-8 atomic swap
+    // Desktop Rust OneDrive reparse-tag allowlist + updater UTF-8 atomic swap
     const dlRs = fs.readFileSync(path.join(root, "src-tauri/src/downloads.rs"), "utf8");
     const updRs = fs.readFileSync(path.join(root, "src-tauri/src/updater.rs"), "utf8");
-    assert.ok(dlRs.includes("IO_REPARSE_TAG_SYMLINK") && dlRs.includes("IO_REPARSE_TAG_MOUNT_POINT"));
+    assert.ok(
+      dlRs.includes("is_allowed_cloud_reparse_tag") &&
+        dlRs.includes("IO_REPARSE_TAG_STORAGE_SYNC") &&
+        dlRs.includes("IO_REPARSE_TAG_ONEDRIVE") &&
+        dlRs.includes("IO_REPARSE_TAG_CLOUD_MASK")
+    );
     assert.ok(updRs.includes("chcp 65001 >NUL") && updRs.includes("DisableDelayedExpansion") && !updRs.includes("DETACHED_PROCESS"));
     assert.ok(updRs.includes('releases/download/v{clean_ver}/nexus-client.exe'));
 
@@ -727,5 +732,109 @@ describe("Security hardening invariants (Rust, E2EE, Rules, UI)", () => {
       });
       assert.notEqual(r.status, 0, `release.mjs must reject args ${JSON.stringify(badArgs)}`);
     }
+  });
+
+  it("enforces post-866d036 security and regression fixes across all layers", async () => {
+    const { hasValidRasterImageMagic, hasSafeRasterImageDimensions } = await import(
+      "../server/dist/linkPreview.js"
+    );
+
+    // AVIF mif1 compatible-brand verification
+    const avifMif1 = Buffer.alloc(24);
+    avifMif1.writeUInt32BE(24, 0);
+    avifMif1.write("ftyp", 4, "ascii");
+    avifMif1.write("mif1", 8, "ascii");
+    avifMif1.write("avif", 20, "ascii");
+    assert.equal(hasValidRasterImageMagic(avifMif1, "image/avif"), true);
+    const heicMif1 = Buffer.from(avifMif1);
+    heicMif1.write("heic", 20, "ascii");
+    assert.equal(hasValidRasterImageMagic(heicMif1, "image/avif"), false);
+
+    // AVIF ispe box dimension enforcement (fail-closed if missing, reject bomb, allow safe)
+    assert.equal(hasSafeRasterImageDimensions(avifMif1, "image/avif"), false);
+    const makeAvifWithIspe = (w, h) => {
+      const ispe = Buffer.alloc(20);
+      ispe.writeUInt32BE(20, 0);
+      ispe.write("ispe", 4, "ascii");
+      ispe.writeUInt32BE(0, 8);
+      ispe.writeUInt32BE(w, 12);
+      ispe.writeUInt32BE(h, 16);
+      const ipco = Buffer.alloc(8 + ispe.length);
+      ipco.writeUInt32BE(ipco.length, 0);
+      ipco.write("ipco", 4, "ascii");
+      ispe.copy(ipco, 8);
+      const iprp = Buffer.alloc(8 + ipco.length);
+      iprp.writeUInt32BE(iprp.length, 0);
+      iprp.write("iprp", 4, "ascii");
+      ipco.copy(iprp, 8);
+      const meta = Buffer.alloc(12 + iprp.length);
+      meta.writeUInt32BE(meta.length, 0);
+      meta.write("meta", 4, "ascii");
+      meta.writeUInt32BE(0, 8);
+      iprp.copy(meta, 12);
+      return Buffer.concat([avifMif1, meta]);
+    };
+    assert.equal(hasSafeRasterImageDimensions(makeAvifWithIspe(64, 64), "image/avif"), true);
+    assert.equal(hasSafeRasterImageDimensions(makeAvifWithIspe(12000, 12000), "image/avif"), false);
+
+    // BMP 12-byte BITMAPCOREHEADER dimensions
+    const coreBmp = Buffer.alloc(22);
+    coreBmp.write("BM", 0, "ascii");
+    coreBmp.writeUInt32LE(12, 14);
+    coreBmp.writeUInt16LE(128, 18);
+    coreBmp.writeUInt16LE(64, 20);
+    assert.equal(hasSafeRasterImageDimensions(coreBmp, "image/bmp"), true);
+
+    // PNG-in-ICO IHDR bomb rejection
+    const pngPayload = Buffer.alloc(24);
+    pngPayload.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    pngPayload.write("IHDR", 12, "ascii");
+    pngPayload.writeUInt32BE(12000, 16);
+    pngPayload.writeUInt32BE(12000, 20);
+    const ico = Buffer.alloc(6 + 16 + pngPayload.length);
+    ico.writeUInt16LE(0, 0);
+    ico.writeUInt16LE(1, 2);
+    ico.writeUInt16LE(1, 4);
+    ico[6] = 32;
+    ico[7] = 32;
+    ico.writeUInt32LE(pngPayload.length, 6 + 8);
+    ico.writeUInt32LE(22, 6 + 12);
+    pngPayload.copy(ico, 22);
+    assert.equal(hasSafeRasterImageDimensions(ico, "image/x-icon"), false);
+
+    // Firebase Hosting CSP must allow Google OAuth API script
+    const fbJson = JSON.parse(fs.readFileSync(path.join(root, "firebase.json"), "utf8"));
+    const csp = fbJson.hosting.headers[0].headers.find((h) => h.key === "Content-Security-Policy").value;
+    assert.ok(csp.includes("https://apis.google.com"), "firebase.json script-src must include https://apis.google.com");
+
+    // Windows notifications must preserve U+200D ZWJ for multi-codepoint emojis
+    const winNotif = fs.readFileSync(path.join(root, "src-tauri/src/win_notifications.rs"), "utf8");
+    assert.ok(
+      winNotif.includes("(0x200B..=0x200C).contains(&cp)") &&
+        winNotif.includes("(0x200E..=0x200F).contains(&cp)") &&
+        !winNotif.includes("(0x200B..=0x200F).contains(&cp)")
+    );
+
+    // Device session, privacy sync, Android bridge, and UI invariants
+    const ds = fs.readFileSync(path.join(root, "src/services/deviceSessionService.ts"), "utf8");
+    const priv = fs.readFileSync(path.join(root, "src/services/privacyService.ts"), "utf8");
+    const kt = fs.readFileSync(path.join(root, "android/config/MainActivity.kt"), "utf8");
+    const msgKt = fs.readFileSync(path.join(root, "android/config/NexusMessagingService.kt"), "utf8");
+    const dash = fs.readFileSync(path.join(root, "src/components/Dashboard.tsx"), "utf8");
+    const gdv = fs.readFileSync(path.join(root, "src/components/GroupDmView.tsx"), "utf8");
+    const fdv = fs.readFileSync(path.join(root, "src/components/FriendDmView.tsx"), "utf8");
+    const sdv = fs.readFileSync(path.join(root, "src/components/SelfDmView.tsx"), "utf8");
+    const amb = fs.readFileSync(path.join(root, "src/components/AttachMenuButton.tsx"), "utf8");
+
+    assert.ok(ds.includes("volatileDeviceId = null;"));
+    assert.ok(priv.includes("isPrivacyLoggingOut") && priv.includes("ackedWriteSeq") && priv.includes("{ merge: true }"));
+    assert.ok(kt.includes("NexusUpdateJobService.isNewer") && kt.includes('startsWith("Download/Nexus/"'));
+    assert.ok(msgKt.includes("AVATAR_LOCK") && msgKt.includes("KEY_NOTIF_EPOCH") && msgKt.includes("if (getCachedToken(applicationContext).isEmpty()) return"));
+    assert.ok(dash.includes("flushGroups") && dash.includes("bumpOutboxRetry(profile.uid, vaultKey, s)"));
+    assert.ok(gdv.includes("groupMsgsLoaded") && !gdv.includes("if (!loading && !error)"));
+    assert.ok(amb.includes("onAddFilesRef") && amb.includes("onErrorRef"));
+    assert.ok(fdv.includes("onPointerDown={(e) => e.stopPropagation()}"));
+    assert.ok(gdv.includes("onPointerDown={(e) => e.stopPropagation()}"));
+    assert.ok(sdv.includes("onPointerDown={(e) => e.stopPropagation()}"));
   });
 });

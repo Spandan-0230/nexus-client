@@ -115,6 +115,23 @@ class NexusMessagingService : FirebaseMessagingService() {
     const val DEFAULT_NOTIFICATION_ID = 2000
     private val TARGET_PATTERN = Regex("^[a-zA-Z0-9_:-]{1,260}$")
     private val KEYSTORE_LOCK = Any()
+    private val AVATAR_LOCK = Any()
+    private const val PREFS_NOTIF_META = "nexus_notif_meta"
+    private const val KEY_NOTIF_EPOCH = "notif_epoch"
+
+    fun getNotifEpoch(context: Context): Long {
+      return context.getSharedPreferences(PREFS_NOTIF_META, Context.MODE_PRIVATE)
+        .getLong(KEY_NOTIF_EPOCH, 0L)
+    }
+
+    fun bumpNotifEpoch(context: Context): Long {
+      synchronized(KEYSTORE_LOCK) {
+        val prefs = context.getSharedPreferences(PREFS_NOTIF_META, Context.MODE_PRIVATE)
+        val next = prefs.getLong(KEY_NOTIF_EPOCH, 0L) + 1L
+        prefs.edit().putLong(KEY_NOTIF_EPOCH, next).commit()
+        return next
+      }
+    }
     private val GROUP_SENDER_PREFIX_RE = Regex("^@([A-Za-z0-9_.-]{1,32}):\\s*([\\s\\S]*)$")
 
     fun isDebugBuild(context: Context): Boolean {
@@ -246,35 +263,41 @@ class NexusMessagingService : FirebaseMessagingService() {
     fun saveConversationAvatar(context: Context, convId: String, avatarDataUrl: String) {
       if (!TARGET_PATTERN.matches(convId)) return
       val clean = avatarDataUrl.trim()
-      val file = avatarFileFor(context, convId)
-      if (clean.isEmpty()) {
-        try { file.delete() } catch (_: Exception) {}
-        context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
-        return
-      }
-      if (
-        clean.length in 32..80_000 &&
-        (clean.startsWith("data:image/webp;base64,", ignoreCase = true) ||
-          clean.startsWith("data:image/jpeg;base64,", ignoreCase = true) ||
-          clean.startsWith("data:image/png;base64,", ignoreCase = true))
-      ) {
-        try {
-          val commaIdx = clean.indexOf(',')
-          if (commaIdx > 0) {
-            val bytes = Base64.decode(clean.substring(commaIdx + 1), Base64.DEFAULT)
-            if (bytes.isNotEmpty() && bytes.size <= 64 * 1024) {
-              val tmp = File(file.parentFile, "${file.name}.tmp")
-              tmp.writeBytes(bytes)
-              if (!tmp.renameTo(file)) {
-                file.writeBytes(bytes)
-                tmp.delete()
+      synchronized(AVATAR_LOCK) {
+        val startEpoch = getNotifEpoch(context)
+        val file = avatarFileFor(context, convId)
+        if (clean.isEmpty()) {
+          try { file.delete() } catch (_: Exception) {}
+          context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
+          return
+        }
+        if (
+          clean.length in 32..80_000 &&
+          (clean.startsWith("data:image/webp;base64,", ignoreCase = true) ||
+            clean.startsWith("data:image/jpeg;base64,", ignoreCase = true) ||
+            clean.startsWith("data:image/png;base64,", ignoreCase = true))
+        ) {
+          var tmp: File? = null
+          try {
+            val commaIdx = clean.indexOf(',')
+            if (commaIdx > 0) {
+              val bytes = Base64.decode(clean.substring(commaIdx + 1), Base64.DEFAULT)
+              if (bytes.isNotEmpty() && bytes.size <= 64 * 1024) {
+                val parent = file.parentFile ?: return
+                parent.mkdirs()
+                tmp = File.createTempFile("av_", ".tmp", parent)
+                tmp.writeBytes(bytes)
+                if (getNotifEpoch(context) == startEpoch && tmp.renameTo(file)) {
+                  // Remove legacy SharedPreferences copy once migrated to file storage.
+                  context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
+                }
               }
-              // Remove legacy SharedPreferences copy once migrated to file storage.
-              context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().remove(convId).apply()
             }
+          } catch (_: Exception) {
+            // Ignore malformed avatar payloads
+          } finally {
+            try { tmp?.delete() } catch (_: Exception) {}
           }
-        } catch (_: Exception) {
-          // Ignore malformed avatar payloads
         }
       }
     }
@@ -542,17 +565,22 @@ class NexusMessagingService : FirebaseMessagingService() {
       }
       if (rawKey.size != 32) return
       try {
-        val master = getOrCreateKeystoreKey() ?: return
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, master)
-        cipher.updateAAD(convId.toByteArray(Charsets.UTF_8))
-        val wrapped = cipher.doFinal(rawKey)
-        val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-        val ctB64 = Base64.encodeToString(wrapped, Base64.NO_WRAP)
-        context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
-          .edit()
-          .putString(convId, "v2:$ivB64:$ctB64")
-          .apply()
+        val startEpoch = getNotifEpoch(context)
+        synchronized(KEYSTORE_LOCK) {
+          if (getNotifEpoch(context) != startEpoch) return
+          val master = getOrCreateKeystoreKey() ?: return
+          val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+          cipher.init(Cipher.ENCRYPT_MODE, master)
+          cipher.updateAAD(convId.toByteArray(Charsets.UTF_8))
+          val wrapped = cipher.doFinal(rawKey)
+          if (getNotifEpoch(context) != startEpoch) return
+          val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+          val ctB64 = Base64.encodeToString(wrapped, Base64.NO_WRAP)
+          context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(convId, "v2:$ivB64:$ctB64")
+            .commit()
+        }
       } catch (e: Exception) {
         Log.w(TAG, "Failed wrapping conv key: ${e.message}")
       } finally {
@@ -561,14 +589,23 @@ class NexusMessagingService : FirebaseMessagingService() {
     }
 
     fun clearAllNotificationState(context: Context) {
-      context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().commit()
-      context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().commit()
       synchronized(KEYSTORE_LOCK) {
+        val prefs = context.getSharedPreferences(PREFS_NOTIF_META, Context.MODE_PRIVATE)
+        prefs.edit().putLong(KEY_NOTIF_EPOCH, prefs.getLong(KEY_NOTIF_EPOCH, 0L) + 1L).commit()
+        context.getSharedPreferences(PREFS_NOTIF_KEYS, Context.MODE_PRIVATE).edit().clear().commit()
         try {
           val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
           if (ks.containsAlias(KEYSTORE_ALIAS)) {
             ks.deleteEntry(KEYSTORE_ALIAS)
           }
+        } catch (_: Exception) {
+          // Non-fatal
+        }
+      }
+      synchronized(AVATAR_LOCK) {
+        context.getSharedPreferences(PREFS_NOTIF_AVATARS, Context.MODE_PRIVATE).edit().clear().commit()
+        try {
+          File(context.filesDir, "notif_avatars").deleteRecursively()
         } catch (_: Exception) {
           // Non-fatal
         }
@@ -581,11 +618,6 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences("nexus_camera", Context.MODE_PRIVATE).edit().clear().commit()
       try {
         File(context.cacheDir, "camera").deleteRecursively()
-      } catch (_: Exception) {
-        // Non-fatal
-      }
-      try {
-        File(context.filesDir, "notif_avatars").deleteRecursively()
       } catch (_: Exception) {
         // Non-fatal
       }
@@ -951,7 +983,7 @@ class NexusMessagingService : FirebaseMessagingService() {
       context.getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_FCM_TOKEN, token)
-        .apply()
+        .commit()
     }
 
     fun clearToken(context: Context) {
@@ -1037,6 +1069,8 @@ class NexusMessagingService : FirebaseMessagingService() {
     super.onMessageReceived(remoteMessage)
     val data = remoteMessage.data
     if (data.isEmpty()) return
+    // Never create channels, persist delivered IDs, post notifications, or ack after logout.
+    if (getCachedToken(applicationContext).isEmpty()) return
 
     val category = (data["category"] ?: "message").trim().lowercase()
     val rawTarget = (data["target"] ?: data["conversationId"] ?: "").trim()
@@ -1177,7 +1211,7 @@ class NexusMessagingService : FirebaseMessagingService() {
         .setWhen(sentAtMs)
         .setShowWhen(true)
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-        .setOnlyAlertOnce(true)
+        .setOnlyAlertOnce(category == "message" || category == "group_message")
         .setAutoCancel(true)
         .setContentIntent(pendingIntent)
 

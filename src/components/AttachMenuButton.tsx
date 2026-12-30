@@ -245,6 +245,13 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
     };
   }, [menuOpen]);
 
+  const onAddFilesRef = useRef(onAddFiles);
+  const onErrorRef = useRef(onError);
+  useEffect(() => {
+    onAddFilesRef.current = onAddFiles;
+    onErrorRef.current = onError;
+  }, [onAddFiles, onError]);
+
   useEffect(() => {
     const onNativePhoto = (ev: Event) => {
       if (!awaitingNativeCamRef.current) return;
@@ -252,7 +259,7 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
       const detail = (ev as CustomEvent<NativeCameraPhotoDetail>).detail;
       if (!detail) return;
       if (detail.error) {
-        onError?.(detail.error);
+        onErrorRef.current?.(detail.error);
         return;
       }
       if (!detail.base64) return;
@@ -262,9 +269,9 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
           detail.name || `camera-${Date.now()}.jpg`,
           detail.mimeType || "image/jpeg"
         );
-        onAddFiles([file]);
+        onAddFilesRef.current([file]);
       } catch {
-        onError?.("Could not read captured photo.");
+        onErrorRef.current?.("Could not read captured photo.");
       }
     };
     window.addEventListener("nexus-camera-photo", onNativePhoto);
@@ -277,7 +284,7 @@ export function AttachMenuButton({ disabled, onAddFiles, onError }: AttachMenuBu
       window.removeEventListener("nexus-camera-photo", onNativePhoto);
       window.removeEventListener("nexus-camera-cancelled", onNativeCancel);
     };
-  }, [onAddFiles, onError]);
+  }, []);
 
   const openPhotos = () => {
     setMenuOpen(false);

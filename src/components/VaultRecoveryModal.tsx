@@ -129,6 +129,7 @@ export function VaultRecoveryModal({
       setCopied(true);
       setSavedActionDone(true);
       setConfirmClose(false);
+      setFeedback(null);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         copyTimerRef.current = null;
@@ -345,7 +346,12 @@ export function VaultRecoveryModal({
                 </button>
               </div>
             ) : (
-              <button type="button" className="dash-primary-pill dash-vault-submit" onClick={onClose}>
+              <button
+                type="button"
+                className="dash-primary-pill dash-vault-submit"
+                disabled={emailing}
+                onClick={onClose}
+              >
                 <ShieldCheck size={14} strokeWidth={2} />
                 <span>I&apos;ve saved my Recovery Key</span>
               </button>

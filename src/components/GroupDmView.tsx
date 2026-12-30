@@ -62,6 +62,7 @@ import { MAX_MEDIA_FILE_BYTES } from "../services/e2ee";
 import {
   bumpOutboxRetry,
   enqueueOutboxMessage,
+  isOutboxKeyChangedError,
   isPermanentOutboxError,
   listOutboxMessages,
   removeOutboxMessage,
@@ -449,7 +450,7 @@ export function GroupDmView({
       const readWatermark = Math.max(lastReadRef.current, myServerRead);
       if (latestMsgMsRef.current > readWatermark) {
         lastReadRef.current = latestMsgMsRef.current;
-        markGroupRead(myUid, group.id, latestMsgMsRef.current);
+        markGroupRead(myUid, group.id, latestMsgMsRef.current, g.lastDeliveredAt?.[myUid] ?? 0);
       }
     };
     const onVisibility = () => {
@@ -531,28 +532,23 @@ export function GroupDmView({
             await removeOutboxMessage(myUid, item.id).catch(() => undefined);
             setOptimisticMsgs((prev) => prev.filter((x) => x.id !== item.id));
           } catch (err) {
-            const errCode =
-              typeof err === "object" && err !== null && "code" in err
-                ? String((err as { code?: unknown }).code || "")
-                : "";
-            const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-            const isPermanent =
-              errCode === "permission-denied" ||
-              errMsg.includes("permission-denied") ||
-              errMsg.includes("not a member") ||
-              errMsg.includes("no longer available");
-            if (isPermanent) {
+            if (isPermanentOutboxError(err)) {
               await removeOutboxMessage(myUid, item.id).catch(() => undefined);
-            } else {
+              setOptimisticMsgs((prev) => prev.filter((x) => x.id !== item.id));
+            } else if (!isOutboxKeyChangedError(err)) {
               const keep = await bumpOutboxRetry(myUid, vaultKey, item).catch(() => false);
               if (keep) {
                 const retryDelay = Math.min(5 * 60_000, 1_500 * Math.pow(2, item.retryCount ?? 0));
                 nextDueMs = Math.min(nextDueMs, Date.now() + retryDelay);
               }
+              setOptimisticMsgs((prev) =>
+                prev.map((x) => (x.id === item.id ? { ...x, deliveryStatus: "error" } : x))
+              );
+            } else {
+              setOptimisticMsgs((prev) =>
+                prev.map((x) => (x.id === item.id ? { ...x, deliveryStatus: "error" } : x))
+              );
             }
-            setOptimisticMsgs((prev) =>
-              prev.map((x) => (x.id === item.id ? { ...x, deliveryStatus: "error" } : x))
-            );
           } finally {
             inFlightGroupRetryRef.current.delete(item.id);
           }
@@ -645,14 +641,19 @@ export function GroupDmView({
 
   // Subscribe to group messages (keyed on wrappedKeySig so late-arriving keys trigger subscription
   // without churning on unrelated typing/read/metadata snapshots).
+  const pendingJumpIdRef = useRef<string | null>(null);
+  const [groupMsgsLoaded, setGroupMsgsLoaded] = useState(false);
+
   useEffect(() => {
     setError(null);
+    setGroupMsgsLoaded(false);
     groupLoadErrorRef.current = false;
     const unsubMsgs = subscribeGroupMessages(
       myUid,
       vaultKey,
       groupRef.current,
       (list) => {
+        setGroupMsgsLoaded(true);
         setMessages(list);
         if (groupLoadErrorRef.current) {
           groupLoadErrorRef.current = false;
@@ -717,7 +718,7 @@ export function GroupDmView({
         const readWatermark = Math.max(lastReadRef.current, myServerRead);
         if (newestIncomingMs > readWatermark && isFocused) {
           lastReadRef.current = newestIncomingMs;
-          markGroupRead(myUid, group.id, newestIncomingMs);
+          markGroupRead(myUid, group.id, newestIncomingMs, curGroup.lastDeliveredAt?.[myUid] ?? 0);
         }
       },
       (err) => {
@@ -757,7 +758,7 @@ export function GroupDmView({
     if (!focusMessageId) return;
     const idx = mergedMessages.findIndex((m) => m.id === focusMessageId);
     if (idx === -1) {
-      if (!loading && !error) {
+      if (groupMsgsLoaded && !error) {
         onFocusHandled?.();
       }
       return;
@@ -780,29 +781,52 @@ export function GroupDmView({
       highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
       onFocusHandled?.();
     }
-  }, [focusMessageId, mergedMessages, visibleLimit, searchOpen, filterMode, onFocusHandled]);
+  }, [focusMessageId, mergedMessages, visibleLimit, searchOpen, filterMode, groupMsgsLoaded, error, onFocusHandled]);
 
   const jumpToMessage = useCallback(
     (id: string) => {
       const idx = mergedMessages.findIndex((m) => m.id === id);
       if (idx === -1) return;
+      let deferred = false;
+      if (searchOpen || filterMode !== "all") {
+        setSearchOpen(false);
+        setSearchQuery("");
+        setFilterMode("all");
+        deferred = true;
+      }
       const needed = mergedMessages.length - idx;
       if (needed > visibleLimit) {
         setVisibleLimit(needed + 20);
-        window.setTimeout(() => {
-          const delayedEl = document.getElementById(`grp-msg-${id}`);
-          delayedEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-        }, 60);
-      } else {
-        const el = document.getElementById(`grp-msg-${id}`);
-        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+        deferred = true;
       }
-      setHighlightedId(id);
-      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      if (deferred) {
+        pendingJumpIdRef.current = id;
+        return;
+      }
+      const el = document.getElementById(`grp-msg-${id}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(id);
+        if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+      } else {
+        pendingJumpIdRef.current = id;
+      }
     },
-    [mergedMessages, visibleLimit]
+    [mergedMessages, visibleLimit, searchOpen, filterMode]
   );
+
+  useEffect(() => {
+    const id = pendingJumpIdRef.current;
+    if (!id) return;
+    const el = document.getElementById(`grp-msg-${id}`);
+    if (!el) return;
+    pendingJumpIdRef.current = null;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedId(id);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1600);
+  }, [mergedMessages, visibleLimit, searchOpen, searchQuery, filterMode]);
 
   useEffect(() => {
     return () => {
@@ -1545,7 +1569,10 @@ export function GroupDmView({
 
   const handleSendVoiceNote = (file: File) => {
     setIsRecording(false);
-    if (uploadState) return;
+    if (uploadState) {
+      emitUiHint("Upload in progress", "Wait for the current upload to finish before sending a voice message.", "warning");
+      return;
+    }
     void commitSend(
       [{ id: `gv-${Date.now()}`, file, kind: "audio", reviewed: true }],
       ""
@@ -2806,7 +2833,7 @@ export function GroupDmView({
                       aria-label="Insert emoji"
                       aria-expanded={emojiOpen}
                       title="Emoji"
-                      onMouseDown={(e) => e.stopPropagation()}
+                      onPointerDown={(e) => e.stopPropagation()}
                       onClick={() => setEmojiOpen((v) => !v)}
                     >
                       <Smile size={17} strokeWidth={1.9} />

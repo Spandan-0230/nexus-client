@@ -6,6 +6,7 @@ const MAX_FALLBACK_BUCKETS = 2000;
 const UPSTASH_COOLDOWN_MS = 60_000;
 const fallbackBuckets = new Map<string, { count: number; resetAt: number }>();
 let upstashCooldownUntil = 0;
+let upstashProbeInFlight = false;
 
 function inMemoryLimited(key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
@@ -54,7 +55,14 @@ export async function checkDistributedRateLimit(
   // 1. Optional Upstash Redis REST backend (zero SDK bloat)
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.trim().replace(/\/+$/, "");
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
-  if (redisUrl && redisToken && Date.now() >= upstashCooldownUntil) {
+  const isProbingAfterCooldown = upstashCooldownUntil > 0;
+  if (
+    redisUrl &&
+    redisToken &&
+    Date.now() >= upstashCooldownUntil &&
+    !(isProbingAfterCooldown && upstashProbeInFlight)
+  ) {
+    if (isProbingAfterCooldown) upstashProbeInFlight = true;
     try {
       const ttlSecs = Math.max(1, Math.ceil(windowMs / 1000));
       const res = await fetch(`${redisUrl}/pipeline`, {
@@ -73,6 +81,7 @@ export async function checkDistributedRateLimit(
         const json = (await res.json()) as Array<{ result?: number }>;
         const count = Number(json?.[0]?.result ?? 0);
         if (Number.isFinite(count) && count > 0) {
+          upstashCooldownUntil = 0;
           return count > maxRequests;
         }
       }
@@ -80,6 +89,8 @@ export async function checkDistributedRateLimit(
     } catch {
       upstashCooldownUntil = Date.now() + UPSTASH_COOLDOWN_MS;
       // Fall through to Firestore counter
+    } finally {
+      if (isProbingAfterCooldown) upstashProbeInFlight = false;
     }
   }
 

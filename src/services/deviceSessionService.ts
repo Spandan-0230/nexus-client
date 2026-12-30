@@ -205,6 +205,7 @@ export function startDeviceSessionHeartbeat(onRevoked: () => Promise<void> | voi
             .then(() => onRevoked())
             .catch(() => undefined)
             .finally(() => {
+              volatileDeviceId = null;
               try {
                 localStorage.removeItem(DEVICE_ID_KEY);
               } catch {

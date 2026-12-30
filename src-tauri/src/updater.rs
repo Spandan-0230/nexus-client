@@ -799,21 +799,39 @@ pub fn download_and_install(
            \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
            goto copyloop\r\n\
          )\r\n\
+         set /a MTRIES=0\r\n\
+         :moveloop\r\n\
          del /Q \"%BAK%\" >NUL 2>NUL\r\n\
          move /Y \"%DST%\" \"%BAK%\" >NUL 2>NUL\r\n\
          if errorlevel 1 (\r\n\
-           set /a CTRIES+=1\r\n\
-           if %CTRIES% GEQ 11 goto copyfailed\r\n\
+           set /a MTRIES+=1\r\n\
+           if %MTRIES% GEQ 11 goto copyfailed\r\n\
            \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
-           goto copyloop\r\n\
+           goto moveloop\r\n\
          )\r\n\
+         set /a RTRIES=0\r\n\
+         :swaploop\r\n\
          move /Y \"%NEW%\" \"%DST%\" >NUL 2>NUL\r\n\
          if errorlevel 1 (\r\n\
-           move /Y \"%BAK%\" \"%DST%\" >NUL 2>NUL\r\n\
-           goto copyfailed\r\n\
+           set /a RTRIES+=1\r\n\
+           if %RTRIES% GEQ 6 goto rollback\r\n\
+           \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
+           goto swaploop\r\n\
          )\r\n\
          del /Q \"%BAK%\" >NUL 2>NUL\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
+         goto launch\r\n\
+         :rollback\r\n\
+         set /a BTRIES=0\r\n\
+         :rollbackloop\r\n\
+         move /Y \"%BAK%\" \"%DST%\" >NUL 2>NUL\r\n\
+         if errorlevel 1 (\r\n\
+           set /a BTRIES+=1\r\n\
+           if %BTRIES% GEQ 11 goto copyfailed\r\n\
+           \"{ping}\" 127.0.0.1 -n 2 >NUL\r\n\
+           goto rollbackloop\r\n\
+         )\r\n\
+         goto copyfailed\r\n\
          :launch\r\n\
          start \"\" \"%DST%\"\r\n\
          del /Q \"%~f0\" >NUL 2>NUL\r\n\
@@ -822,7 +840,7 @@ pub fn download_and_install(
          echo failed>\"%FAIL%\"\r\n\
          del /Q \"%NEW%\" >NUL 2>NUL\r\n\
          del /Q \"%SRC%\" >NUL 2>NUL\r\n\
-         start \"\" \"%DST%\"\r\n\
+         if exist \"%DST%\" start \"\" \"%DST%\"\r\n\
          del /Q \"%~f0\" >NUL 2>NUL\r\n",
         src = src_escaped,
         dst = dst_escaped,

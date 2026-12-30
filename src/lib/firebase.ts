@@ -21,8 +21,7 @@ export const auth = getAuth(firebaseApp);
 const isAndroidWebView =
   typeof window !== "undefined" &&
   ("NexusAndroidAuth" in window ||
-    (/Android/i.test(navigator.userAgent || "") &&
-      /\bwv\b|Version\/[\d.]+/i.test(navigator.userAgent || "")));
+    (/Android/i.test(navigator.userAgent || "") && /;\s*wv\b/i.test(navigator.userAgent || "")));
 
 function createFirestore(): Firestore {
   // Default in-memory Firestore cache avoids WebView2/Android persistentLocalCache

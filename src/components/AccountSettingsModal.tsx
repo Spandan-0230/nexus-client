@@ -98,7 +98,11 @@ export function AccountSettingsModal({
     if (tab !== "email" || emailStep !== "verify") return;
     if (emailResendEndsAt <= Date.now() && emailExpiresEndsAt <= Date.now()) return;
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= emailResendEndsAt && now >= emailExpiresEndsAt) {
+        window.clearInterval(timer);
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [tab, emailStep, emailResendEndsAt, emailExpiresEndsAt]);

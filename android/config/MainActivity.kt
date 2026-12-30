@@ -82,9 +82,12 @@ class MainActivity : TauriActivity() {
   @Volatile private var pendingUpdateApkPath: String? = null
   @Volatile private var pendingCameraFile: java.io.File? = null
   @Volatile private var pendingCameraUri: Uri? = null
+  @Volatile private var pendingCameraPhotoJs: String? = null
   private val updateInProgress = AtomicBoolean(false)
   private val fcmEpoch = java.util.concurrent.atomic.AtomicLong(0L)
-  @Volatile private var pendingDeleteTokenTask: com.google.android.gms.tasks.Task<Void>? = null
+  private val pendingTokenCleanups = java.util.concurrent.atomic.AtomicInteger(0)
+  private val tokenWaiterLock = Any()
+  private val tokenFetchWaiters = mutableListOf<() -> Unit>()
   private val secureRandom = SecureRandom()
 
   private val notificationPermissionLauncher = registerForActivityResult(
@@ -129,7 +132,7 @@ class MainActivity : TauriActivity() {
     pendingCameraUri = null
     if (!success || file == null || !file.exists() || file.length() <= 0L) {
       try { file?.delete() } catch (_: Exception) {}
-      evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-cancelled'));")
+      dispatchCameraJs("window.dispatchEvent(new CustomEvent('nexus-camera-cancelled'));")
       return@registerForActivityResult
     }
     lifecycleScope.launch(Dispatchers.IO) {
@@ -139,7 +142,7 @@ class MainActivity : TauriActivity() {
           .put("name", "camera-${System.currentTimeMillis()}.jpg")
           .put("mimeType", "image/jpeg")
           .put("base64", encoded)
-        evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
+        dispatchCameraJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
       } catch (e: Exception) {
         Log.w(TAG, "Camera photo read failed: ${e.message}")
         dispatchCameraPhotoError("Could not process captured photo.")
@@ -149,9 +152,26 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun dispatchCameraJs(script: String) {
+    val task = Runnable {
+      val wv = attachedWebView
+      if (wv != null) {
+        pendingCameraPhotoJs = null
+        wv.evaluateJavascript(script, null)
+      } else {
+        pendingCameraPhotoJs = script
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      task.run()
+    } else {
+      runOnUiThread(task)
+    }
+  }
+
   private fun dispatchCameraPhotoError(message: String) {
     val payload = JSONObject().put("error", message)
-    evaluateJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
+    dispatchCameraJs("window.dispatchEvent(new CustomEvent('nexus-camera-photo',{detail:${payload}}));")
   }
 
   private fun launchNativeCamera() {
@@ -354,22 +374,34 @@ class MainActivity : TauriActivity() {
     ViewCompat.requestApplyInsets(contentView)
 
     savedInstanceState?.getString("pending_camera_path")?.let { path ->
-      val f = File(path)
-      if (f.canonicalPath.startsWith(File(cacheDir, "camera").canonicalPath + File.separator)) {
-        pendingCameraFile = f
+      try {
+        val f = File(path)
+        if (f.canonicalPath.startsWith(File(cacheDir, "camera").canonicalPath + File.separator)) {
+          pendingCameraFile = f
+        }
+      } catch (_: Exception) {
+        // Ignore malformed saved path
       }
     }
     savedInstanceState?.getString("pending_update_apk_path")?.let { path ->
-      val f = File(path)
-      if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath + File.separator)) {
-        pendingUpdateApkPath = f.absolutePath
+      try {
+        val f = File(path)
+        if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath + File.separator)) {
+          pendingUpdateApkPath = f.absolutePath
+        }
+      } catch (_: Exception) {
+        // Ignore malformed saved path
       }
     } ?: run {
       getSharedPreferences("nexus_updater", Context.MODE_PRIVATE)
         .getString("pending_update_apk_path", null)?.let { path ->
-          val f = File(path)
-          if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath + File.separator)) {
-            pendingUpdateApkPath = f.absolutePath
+          try {
+            val f = File(path)
+            if (f.canonicalPath.startsWith(File(cacheDir, "updates").canonicalPath + File.separator)) {
+              pendingUpdateApkPath = f.absolutePath
+            }
+          } catch (_: Exception) {
+            // Ignore malformed saved path
           }
         }
     }
@@ -378,8 +410,9 @@ class MainActivity : TauriActivity() {
       override fun handleOnBackPressed() {
         val wv = attachedWebView
         if (wv == null) {
+          if (isFinishing || isDestroyed || isStateSavedSafe()) return
           isEnabled = false
-          onBackPressedDispatcher.onBackPressed()
+          runCatching { onBackPressedDispatcher.onBackPressed() }
           isEnabled = true
           return
         }
@@ -484,6 +517,7 @@ class MainActivity : TauriActivity() {
         false
       }
     } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
       false
     }
   }
@@ -547,6 +581,7 @@ class MainActivity : TauriActivity() {
             false
           }
         }
+        // Block non-gesture subframe navigations so embedded content cannot silently launch intents.
         if (url.startsWith("https://", ignoreCase = true) && (request.isForMainFrame || request.hasGesture())) {
           val clean = url.trim()
           if (clean.contains('\\') || clean.any { it.isWhitespace() || it.code < 0x20 }) return true
@@ -619,6 +654,14 @@ class MainActivity : TauriActivity() {
     attachedWebView = webView
     installWebViewOriginGuard(webView)
     webView.addJavascriptInterface(NexusAuthBridge(), "NexusAndroidAuth")
+    pendingCameraPhotoJs?.let { script ->
+      pendingCameraPhotoJs = null
+      webView.post {
+        if (attachedWebView === webView && !isFinishing && !isDestroyed) {
+          webView.evaluateJavascript(script, null)
+        }
+      }
+    }
     Log.i(TAG, "NexusAndroidAuth JS bridge attached in ${SystemClock.elapsedRealtime() - attachStartMs}ms")
 
     // Pre-warm CredentialManager, Google ID classes, and notification channel off the main thread.
@@ -696,9 +739,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
-    if (activeInstanceRef?.get() === this) {
-      isActivityForeground = false
-    }
+    // Keep isActivityForeground = true until onStop() so translucent permission dialogs,
+    // Credential Manager sheets, or brief overlays do not fire duplicate heads-up pushes.
     super.onPause()
   }
 
@@ -906,7 +948,15 @@ class MainActivity : TauriActivity() {
           packageName,
           PackageManager.GET_SIGNING_CERTIFICATES
         )
-        if (archiveInfo.longVersionCode <= currentInfo.longVersionCode) return false
+        val isValidVersion = if (archiveInfo.longVersionCode > currentInfo.longVersionCode) {
+          true
+        } else if (archiveInfo.longVersionCode == currentInfo.longVersionCode) {
+          // Tauri maps prerelease and final builds of the same X.Y.Z to identical versionCode.
+          isNewerSemver(archiveInfo.versionName ?: "", currentInfo.versionName ?: "")
+        } else {
+          false
+        }
+        if (!isValidVersion) return false
         val newSigs = archiveInfo.signingInfo?.apkContentsSigners?.map {
           MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
         }?.toSet() ?: return false
@@ -924,7 +974,14 @@ class MainActivity : TauriActivity() {
         @Suppress("DEPRECATION")
         val currentInfo = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
         @Suppress("DEPRECATION")
-        if (archiveInfo.versionCode <= currentInfo.versionCode) return false
+        val isValidVersion = if (archiveInfo.versionCode > currentInfo.versionCode) {
+          true
+        } else if (archiveInfo.versionCode == currentInfo.versionCode) {
+          isNewerSemver(archiveInfo.versionName ?: "", currentInfo.versionName ?: "")
+        } else {
+          false
+        }
+        if (!isValidVersion) return false
         @Suppress("DEPRECATION")
         val newSigs = archiveInfo.signatures?.map {
           MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
@@ -1045,19 +1102,24 @@ class MainActivity : TauriActivity() {
   }
 
   private fun isNewerSemver(candidate: String, current: String): Boolean {
-    val parse = { s: String ->
-      val core = s.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+')
-      val parts = core.split(".")
-      if (parts.size < 3) null else {
-        val nums = parts.take(3).map { it.toIntOrNull() }
-        if (nums.any { it == null || it < 0 }) null else Triple(nums[0]!!, nums[1]!!, nums[2]!!)
+    return NexusUpdateJobService.isNewer(candidate, current)
+  }
+
+  private fun beginTokenCleanupOp(): () -> Unit {
+    pendingTokenCleanups.incrementAndGet()
+    val finished = AtomicBoolean(false)
+    return {
+      if (finished.compareAndSet(false, true)) {
+        if (pendingTokenCleanups.decrementAndGet() <= 0) {
+          val waiters = synchronized(tokenWaiterLock) {
+            val copy = tokenFetchWaiters.toList()
+            tokenFetchWaiters.clear()
+            copy
+          }
+          for (w in waiters) w()
+        }
       }
     }
-    val c = parse(candidate) ?: return false
-    val cur = parse(current) ?: return false
-    if (c.first != cur.first) return c.first > cur.first
-    if (c.second != cur.second) return c.second > cur.second
-    return c.third > cur.third
   }
 
   private fun fetchAndCacheFcmToken() {
@@ -1083,9 +1145,23 @@ class MainActivity : TauriActivity() {
         }
       }
     }
-    val delTask = pendingDeleteTokenTask
-    if (delTask != null && !delTask.isComplete) {
-      delTask.addOnCompleteListener { runFetch() }
+    if (pendingTokenCleanups.get() > 0) {
+      val started = AtomicBoolean(false)
+      val trigger = {
+        if (started.compareAndSet(false, true)) runFetch()
+      }
+      synchronized(tokenWaiterLock) {
+        tokenFetchWaiters.add(trigger)
+      }
+      // Bounded fallback so a hung deleteToken() can never stall new sign-in pushes forever.
+      android.os.Handler(Looper.getMainLooper()).postDelayed({
+        synchronized(tokenWaiterLock) { tokenFetchWaiters.remove(trigger) }
+        trigger()
+      }, 3000L)
+      if (pendingTokenCleanups.get() <= 0) {
+        synchronized(tokenWaiterLock) { tokenFetchWaiters.remove(trigger) }
+        trigger()
+      }
     } else {
       runFetch()
     }
@@ -1591,25 +1667,34 @@ class MainActivity : TauriActivity() {
       pendingConversationId = null
       activeOpenConversationId = null
       pendingUpdateApkPath = null
-      try { pendingCameraFile?.delete() } catch (_: Exception) {}
+      pendingCameraPhotoJs = null
+      val staleCamFile = pendingCameraFile
       pendingCameraFile = null
       pendingCameraUri = null
+      NexusMessagingService.bumpNotifEpoch(applicationContext)
       evaluateJs("delete window.__nexusFcmToken; delete window.__nexusPendingConversationId;")
-      NexusMessagingService.clearToken(applicationContext)
-      NexusMessagingService.clearAllNotificationState(applicationContext)
-      try {
-        NotificationManagerCompat.from(applicationContext).cancelAll()
-      } catch (_: Exception) {
-        // Non-fatal
+      val finishIo = beginTokenCleanupOp()
+      lifecycleScope.launch(Dispatchers.IO) {
+        try {
+          try { staleCamFile?.delete() } catch (_: Exception) {}
+          NexusMessagingService.clearToken(applicationContext)
+          NexusMessagingService.clearAllNotificationState(applicationContext)
+          try {
+            NotificationManagerCompat.from(applicationContext).cancelAll()
+          } catch (_: Exception) {
+            // Non-fatal
+          }
+        } finally {
+          finishIo()
+        }
       }
+      val finishDel = beginTokenCleanupOp()
       try {
         val task = FirebaseMessaging.getInstance().deleteToken()
-        pendingDeleteTokenTask = task
-        task.addOnCompleteListener {
-          if (pendingDeleteTokenTask === task) pendingDeleteTokenTask = null
-        }
+        task.addOnCompleteListener { finishDel() }
+        android.os.Handler(Looper.getMainLooper()).postDelayed({ finishDel() }, 3000L)
       } catch (_: Exception) {
-        // Non-fatal
+        finishDel()
       }
     }
 
@@ -1953,7 +2038,7 @@ class MainActivity : TauriActivity() {
         val safeMime =
           if (Regex("^[a-z0-9.+-]+/[a-z0-9.+-]+$").matches(rawMime)) rawMime else "application/octet-stream"
         val isImage = safeMime.startsWith("image/") && safeMime != "image/svg+xml"
-        val folderLabel = if (isImage) "Pictures/Nexus" else "Downloads/Nexus"
+        val folderLabel = if (isImage) "Pictures/Nexus" else "Download/Nexus"
         var resolvedName = cleanName
         var savedUriString = ""
 
@@ -2084,18 +2169,23 @@ class MainActivity : TauriActivity() {
       val trimmed = uriString.trim()
       if (!trimmed.startsWith("content://")) return false
       val safeMime = mimeType.substringBefore(';').trim().lowercase().ifEmpty { "application/octet-stream" }
-      if (BLOCKED_OPEN_MIMES.contains(safeMime) || safeMime == "*/*") {
+      if (BLOCKED_OPEN_MIMES.contains(safeMime) || safeMime.endsWith("/*")) {
         return false
       }
       return try {
         val uri = Uri.parse(trimmed)
         val authority = uri.authority?.lowercase() ?: return false
         val ownAuthority = "${packageName}.fileprovider".lowercase()
-        val allowedAuthority =
-          authority == ownAuthority ||
-            authority == "media" ||
-            authority == "com.android.providers.media.documents"
+        val allowedAuthority = authority == ownAuthority || authority == "media"
         if (!allowedAuthority) return false
+        val resolverMime = try {
+          contentResolver.getType(uri)?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        } catch (_: Exception) {
+          ""
+        }
+        if (resolverMime.isNotEmpty() && (BLOCKED_OPEN_MIMES.contains(resolverMime) || resolverMime.endsWith("/*"))) {
+          return false
+        }
         if (authority == ownAuthority) {
           val firstSeg = uri.pathSegments.firstOrNull()?.lowercase() ?: ""
           if (firstSeg !in setOf("saved_pictures", "saved_downloads", "saved_internal")) return false
@@ -2114,10 +2204,14 @@ class MainActivity : TauriActivity() {
               if (!c.moveToFirst()) return@use false
               val ownerPkg = if (!c.isNull(0)) c.getString(0)?.trim().orEmpty() else ""
               val relPath = if (!c.isNull(1)) c.getString(1)?.trim().orEmpty() else ""
-              ownerPkg == packageName ||
-                relPath.startsWith("Pictures/Nexus", ignoreCase = true) ||
-                relPath.startsWith("Download/Nexus", ignoreCase = true) ||
-                relPath.startsWith("Downloads/Nexus", ignoreCase = true)
+              if (ownerPkg.isNotEmpty()) {
+                ownerPkg == packageName
+              } else {
+                relPath.equals("Pictures/Nexus", ignoreCase = true) ||
+                  relPath.startsWith("Pictures/Nexus/", ignoreCase = true) ||
+                  relPath.equals("Download/Nexus", ignoreCase = true) ||
+                  relPath.startsWith("Download/Nexus/", ignoreCase = true)
+              }
             } ?: false
           } catch (_: Exception) {
             false
@@ -2133,6 +2227,7 @@ class MainActivity : TauriActivity() {
         } catch (_: Exception) {
           ""
         }
+        if (authority == "media" && queriedName.isEmpty()) return false
         val displayName = queriedName.ifEmpty { uri.lastPathSegment.orEmpty() }.trimEnd('.', ' ')
         val ext = displayName.substringAfterLast('.', "").trim().lowercase()
         val blockedExts = setOf(

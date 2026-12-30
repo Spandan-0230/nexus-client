@@ -35,7 +35,7 @@
           },
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'none'; script-src 'self' https://www.gstatic.com/firebasejs/11.6.0/; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.googleapis.com https://nexus-client-eta.vercel.app http://127.0.0.1:*; frame-src https://studio-9065238273-1cb46.firebaseapp.com https://accounts.google.com https://github.com; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            "value": "default-src 'none'; script-src 'self' https://www.gstatic.com/firebasejs/11.6.0/ https://apis.google.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.googleapis.com https://nexus-client-eta.vercel.app http://127.0.0.1:*; frame-src https://studio-9065238273-1cb46.firebaseapp.com https://accounts.google.com https://github.com; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
           }
         ]
       }

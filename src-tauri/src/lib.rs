@@ -21,6 +21,8 @@ struct OAuthSessionState {
 
 struct DesktopClosePrefs {
     minimize_to_tray: AtomicBool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    file_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -61,9 +63,16 @@ fn set_minimize_to_tray(
     state: State<'_, DesktopClosePrefs>,
     enabled: bool,
 ) -> bool {
-    state.minimize_to_tray.store(enabled, Ordering::Relaxed);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    save_close_pref(&_app, enabled);
+    {
+        let _guard = state.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+        save_close_pref(&_app, enabled);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+    }
     enabled
 }
 
@@ -714,10 +723,16 @@ fn send_cors_json_response(
     allow_origin: &str,
     body: &str,
 ) {
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let response = if status.starts_with("204") {
+        format!(
+            "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
@@ -1363,6 +1378,8 @@ pub fn run() {
         })
         .manage(DesktopClosePrefs {
             minimize_to_tray: AtomicBool::new(true),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            file_lock: std::sync::Mutex::new(()),
         })
         .setup(|_app| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

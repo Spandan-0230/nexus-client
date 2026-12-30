@@ -866,7 +866,16 @@ async function issueScopedOtp(opts: {
       html: renderOtpEmailHtml(otp, opts.email, opts.username, opts.purpose),
     });
   } catch (mailErr) {
-    await otpRef.delete().catch(() => undefined);
+    // Only delete the OTP doc if it still holds the exact salt/hash we just wrote,
+    // so a slow SMTP error can never wipe a newer concurrent OTP.
+    await db
+      .runTransaction(async (tx) => {
+        const fresh = await tx.get(otpRef);
+        if (fresh.exists && fresh.data()?.salt === salt && fresh.data()?.otpHash === otpHash) {
+          tx.delete(otpRef);
+        }
+      })
+      .catch(() => undefined);
     throw mailErr;
   }
 
@@ -2905,7 +2914,15 @@ app.post("/api/auth/account/purge-expired", async (req, res) => {
       } catch (accountErr) {
         failed += 1;
         logServerError("account/purge-expired/item", accountErr);
-        await docSnap.ref.update({ purgeLeaseUntil: 0 }).catch(() => undefined);
+        // Back off failing accounts instead of resetting lease to 0 so poison-pill docs
+        // never permanently starve newer expired accounts in the next cron run.
+        const prevAttempts = Number(claimed.purgeAttempts ?? 0);
+        await docSnap.ref
+          .update({
+            purgeLeaseUntil: Date.now() + 10 * 60_000,
+            purgeAttempts: Number.isFinite(prevAttempts) ? prevAttempts + 1 : 1,
+          })
+          .catch(() => undefined);
       }
     }
 

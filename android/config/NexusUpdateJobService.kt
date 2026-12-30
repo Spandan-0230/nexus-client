@@ -122,7 +122,7 @@ class NexusUpdateJobService : JobService() {
       return Pair(core, pre)
     }
 
-    private fun isNewer(remote: String, current: String): Boolean {
+    internal fun isNewer(remote: String, current: String): Boolean {
       val (aCore, aPre) = parseSemverParts(remote)
       val (bCore, bPre) = parseSemverParts(current)
       val coreLen = maxOf(aCore.size, bCore.size)
@@ -328,8 +328,12 @@ class NexusUpdateJobService : JobService() {
       .setContentIntent(pendingIntent)
       .build()
 
-    NotificationManagerCompat.from(this).notify(NOTIFICATION_ID_UPDATE, notification)
-    prefs.edit().putString(KEY_LAST_NOTIFIED_VERSION, remoteVer).apply()
-    Log.i(TAG, "Posted closed-app update notification for v$remoteVer")
+    try {
+      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID_UPDATE, notification)
+      prefs.edit().putString(KEY_LAST_NOTIFIED_VERSION, remoteVer).apply()
+      Log.i(TAG, "Posted closed-app update notification for v$remoteVer")
+    } catch (e: SecurityException) {
+      Log.w(TAG, "Skipped update notification (permission denied): ${e.message}")
+    }
   }
 }

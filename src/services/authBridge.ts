@@ -445,7 +445,9 @@ export async function claimQrSession(
     return { status: "error" };
   }
   if (resp.status === 429) return { status: "rate_limited" };
-  if (resp.status === 404 || resp.status === 410) return { status: "expired" };
+  if (resp.status === 403 || resp.status === 404 || resp.status === 410) {
+    return { status: "expired" };
+  }
   if (!resp.ok) return { status: "error" };
   const data = (await resp.json().catch(() => null)) as
     | { status?: string; customToken?: string; uid?: string; username?: string }

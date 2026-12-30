@@ -19,10 +19,14 @@ const MAX_SAVE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_BASE64_LEN: usize = 17_000_000;
 #[cfg(target_os = "windows")]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+// Cloud-placeholder allowlist (OneDrive / Storage Sync / Cloud Files API).
+// Everything else (symlinks, mount points, junctions, AppExecLinks, custom tags) is blocked.
 #[cfg(target_os = "windows")]
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_STORAGE_SYNC: u32 = 0x8000_0015;
 #[cfg(target_os = "windows")]
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+#[cfg(target_os = "windows")]
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x9000_001A;
 #[cfg(target_os = "windows")]
 const MAX_RECORDED_DOWNLOADS: usize = 200;
 
@@ -199,7 +203,17 @@ fn get_reparse_tag(path: &Path) -> Option<u32> {
     if path.parent().is_none() {
         return None;
     }
-    let wide = to_wide_null(&path.to_string_lossy());
+    let raw_str = path.to_string_lossy();
+    let trimmed = raw_str.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let query_path = if trimmed.len() >= 248 && !trimmed.starts_with(r"\\?\") {
+        format!(r"\\?\{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let wide = to_wide_null(&query_path);
     unsafe {
         let mut data: win_ffi::WIN32_FIND_DATAW = std::mem::zeroed();
         let handle = win_ffi::FindFirstFileW(wide.as_ptr(), &mut data);
@@ -216,6 +230,13 @@ fn get_reparse_tag(path: &Path) -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
+fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
+    tag == IO_REPARSE_TAG_STORAGE_SYNC
+        || tag == IO_REPARSE_TAG_ONEDRIVE
+        || (tag & !0x0000_F000) == IO_REPARSE_TAG_CLOUD_MASK
+}
+
+#[cfg(target_os = "windows")]
 fn has_reparse_point_in_chain(path: &Path) -> bool {
     let mut cur = Some(path);
     while let Some(p) = cur {
@@ -226,17 +247,11 @@ fn has_reparse_point_in_chain(path: &Path) -> bool {
                     return true;
                 }
                 if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    // Only block symlinks and directory junctions; allow Windows 11 OneDrive /
-                    // cloud-placeholder reparse tags (IO_REPARSE_TAG_CLOUD*) so Known Folder Move works.
+                    // Allowlist only known Windows OneDrive / cloud-placeholder tags so Known
+                    // Folder Move works while symlinks, junctions, and unknown tags are blocked.
                     match get_reparse_tag(p) {
-                        Some(tag)
-                            if tag == IO_REPARSE_TAG_SYMLINK
-                                || tag == IO_REPARSE_TAG_MOUNT_POINT =>
-                        {
-                            return true;
-                        }
-                        Some(_) => {}
-                        None => return true,
+                        Some(tag) if is_allowed_cloud_reparse_tag(tag) => {}
+                        _ => return true,
                     }
                 }
             }
@@ -563,7 +578,18 @@ fn sanitize_filename(name: &str) -> String {
         trimmed.to_string()
     };
     if is_windows_reserved_name(&base) {
-        let mut s: String = format!("_{base}").chars().take(120).collect();
+        let candidate = if let Some((stem, ext)) = base.rsplit_once('.') {
+            if !ext.is_empty() && ext.len() + 2 < 120 {
+                let max_stem = 120 - ext.len() - 2; // '_' + '.' + ext
+                let trimmed_stem: String = stem.chars().take(max_stem).collect();
+                format!("_{trimmed_stem}.{ext}")
+            } else {
+                format!("_{base}").chars().take(120).collect()
+            }
+        } else {
+            format!("_{base}").chars().take(120).collect()
+        };
+        let mut s = candidate;
         while s.ends_with('.') || s.ends_with(' ') {
             s.pop();
         }
@@ -760,7 +786,21 @@ mod win_ffi {
 }
 
 #[cfg(target_os = "windows")]
-pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<String>, String> {
+struct CoUninitGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl Drop for CoUninitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                win_ffi::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn pick_save_path(default_name: &str, _hwnd_owner: isize) -> Result<Option<String>, String> {
     let safe_name = sanitize_filename(default_name);
     // Run GetSaveFileNameW on a dedicated STA thread so it never collides with MTA Tokio workers.
     let handle = std::thread::spawn(move || -> Result<Option<String>, String> {
@@ -778,10 +818,11 @@ pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<St
         unsafe {
             let hr =
                 win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
-            let should_uninit = hr >= 0;
+            let _com_guard = CoUninitGuard(hr >= 0);
             let mut ofn: win_ffi::OPENFILENAMEW = std::mem::zeroed();
             ofn.l_struct_size = std::mem::size_of::<win_ffi::OPENFILENAMEW>() as u32;
-            ofn.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
+            // Use NULL owner across threads to avoid cross-thread Win32 owner-window deadlocks.
+            ofn.hwnd_owner = std::ptr::null_mut();
             ofn.lpstr_filter = filter.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
@@ -796,7 +837,7 @@ pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<St
                 ofn.lpstr_def_ext = ext.as_ptr();
             }
             let ok = win_ffi::GetSaveFileNameW(&mut ofn);
-            let result = if ok == 0 {
+            if ok == 0 {
                 Ok(None)
             } else {
                 let path = from_wide_buf(&file_buf);
@@ -813,11 +854,7 @@ pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<St
                     }
                     Ok(Some(validated.to_string_lossy().to_string()))
                 }
-            };
-            if should_uninit {
-                win_ffi::CoUninitialize();
             }
-            result
         }
     });
     handle
@@ -826,7 +863,7 @@ pub fn pick_save_path(default_name: &str, hwnd_owner: isize) -> Result<Option<St
 }
 
 #[cfg(target_os = "windows")]
-pub fn pick_save_folder(hwnd_owner: isize) -> Result<Option<String>, String> {
+pub fn pick_save_folder(_hwnd_owner: isize) -> Result<Option<String>, String> {
     // Run SHBrowseForFolderW on a dedicated STA thread so it never collides with
     // MTA-initialized Tokio worker threads.
     let handle = std::thread::spawn(move || -> Result<Option<String>, String> {
@@ -837,15 +874,15 @@ pub fn pick_save_folder(hwnd_owner: isize) -> Result<Option<String>, String> {
         unsafe {
             let hr =
                 win_ffi::CoInitializeEx(std::ptr::null_mut(), win_ffi::COINIT_APARTMENTTHREADED);
-            let should_uninit = hr >= 0;
+            let _com_guard = CoUninitGuard(hr >= 0);
             let mut bi: win_ffi::BROWSEINFOW = std::mem::zeroed();
-            bi.hwnd_owner = hwnd_owner as *mut std::ffi::c_void;
+            bi.hwnd_owner = std::ptr::null_mut();
             bi.psz_display_name = display_buf.as_mut_ptr();
             bi.lpsz_title = title.as_ptr();
             bi.ul_flags = win_ffi::BIF_RETURNONLYFSDIRS | win_ffi::BIF_NEWDIALOGSTYLE;
 
             let pidl = win_ffi::SHBrowseForFolderW(&mut bi);
-            let result = if pidl.is_null() {
+            if pidl.is_null() {
                 Ok(None)
             } else {
                 let ok = win_ffi::SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
@@ -871,11 +908,7 @@ pub fn pick_save_folder(hwnd_owner: isize) -> Result<Option<String>, String> {
                         Ok(Some(validated.to_string_lossy().to_string()))
                     }
                 }
-            };
-            if should_uninit {
-                win_ffi::CoUninitialize();
             }
-            result
         }
     });
     handle
@@ -969,6 +1002,9 @@ pub fn save_bytes_in_folder(
     let bytes = decode_base64(data_base64)?;
     if bytes.is_empty() || bytes.len() > MAX_SAVE_BYTES {
         return Err("File size is outside allowed download limits.".to_string());
+    }
+    if has_reparse_point_in_chain(&dir) {
+        return Err("Saving through links or junctions is not allowed.".to_string());
     }
     let dest = create_unique_file_and_write(&dir, file_name, &bytes)?;
     record_downloaded_path(&dest);

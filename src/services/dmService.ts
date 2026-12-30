@@ -34,7 +34,7 @@ import {
 } from "firebase/firestore";
 import { auth, db, isFirestoreAssertionError } from "../lib/firebase";
 import { registerLogoutHook } from "./authBridge";
-import { getPrivacyPrefs, subscribePrivacyPrefs } from "./privacyService";
+import { getPrivacyPrefs, isPrivacyLoggingOut, subscribePrivacyPrefs } from "./privacyService";
 import {
   canEditMessage,
   classifyAttachment,
@@ -302,16 +302,18 @@ function maybeSyncConversationKeyToAndroid(
   const sig = `${conversationId}|${myKeySig}|${peerPublicJwk.x}:${peerPublicJwk.y}`;
   if (syncedAndroidNotifKeys.has(sig)) return;
   syncedAndroidNotifKeys.add(sig);
+  const startEpoch = dmCacheEpoch;
   void deriveConversationSharedKeyBytes(myPrivateKey, peerPublicJwk, conversationId)
     .then((raw) => {
       try {
+        if (startEpoch !== dmCacheEpoch) return;
         bridge.syncConversationKey?.(conversationId, bytesToBase64(raw));
       } finally {
         raw.fill(0);
       }
     })
     .catch(() => {
-      syncedAndroidNotifKeys.delete(sig);
+      if (startEpoch === dmCacheEpoch) syncedAndroidNotifKeys.delete(sig);
     });
 }
 
@@ -681,6 +683,7 @@ export function subscribeMyPublicPrivacy(
   return onSnapshot(
     doc(db, "public_profiles", uid),
     (snap) => {
+      if (snap.metadata.hasPendingWrites) return;
       onPrivacy(snap.exists() ? snap.data()?.allowNonFriendMessages === true : false);
     },
     () => undefined
@@ -1128,7 +1131,7 @@ export function startPresenceHeartbeat(uid: string): () => void {
   }
 
   const writePresence = (online: boolean) => {
-    if (stopped && online) return;
+    if (online && (stopped || isPrivacyLoggingOut() || auth.currentUser?.uid !== uid)) return;
     const shareLastSeen = getPrivacyPrefs().shareLastSeen;
     if (online && !shareLastSeen) {
       online = false;
@@ -1225,7 +1228,7 @@ export function startPresenceHeartbeat(uid: string): () => void {
   }
 
   const unsubPrivacy = subscribePrivacyPrefs(() => {
-    if (stopped) return;
+    if (stopped || isPrivacyLoggingOut() || auth.currentUser?.uid !== uid) return;
     const share = getPrivacyPrefs().shareLastSeen;
     const visible = typeof document === "undefined" || document.visibilityState === "visible";
     state!.lastSentOnline = null;
@@ -3249,7 +3252,12 @@ export async function sendDmMessage(
       console.error(`[NexusDM] sendDmMessage failed at stage=${stage} code=${code} ${diag}`, err);
     }
     const wrappedErr = new Error(
-      formatFirestoreError(err, "Could not send this message right now. Please try again.")
+      formatFirestoreError(
+        err,
+        code === "permission-denied"
+          ? "Could not send this message right now. If this keeps happening, check your device date and time and try again."
+          : "Could not send this message right now. Please try again."
+      )
     ) as Error & { code?: string };
     if (code) wrappedErr.code = code;
     throw wrappedErr;

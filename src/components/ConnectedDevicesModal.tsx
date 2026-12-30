@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, Globe, Loader2, LogOut, Monitor, Pencil, QrCode, Smartphone, X } from "lucide-react";
 import { toUserErrorMessage } from "../services/authBridge";
@@ -36,6 +36,13 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const currentId = getOrCreateLocalDeviceId();
   const showQrScanButton = isAndroidClient();
 
@@ -44,11 +51,11 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     setError(null);
     try {
       const list = await listConnectedDevices();
-      setDevices(list);
+      if (mountedRef.current) setDevices(list);
     } catch (err) {
-      setError(toUserErrorMessage(err, "Could not load devices."));
+      if (mountedRef.current) setError(toUserErrorMessage(err, "Could not load devices."));
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, []);
 
@@ -75,15 +82,16 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     setError(null);
     try {
       const savedName = await renameConnectedDevice(deviceId, editDraft);
+      if (!mountedRef.current) return;
       setDevices((prev) =>
         prev.map((d) => (d.deviceId === deviceId ? { ...d, name: savedName } : d))
       );
       setEditingId(null);
       setEditDraft("");
     } catch (err) {
-      setError(toUserErrorMessage(err, "Could not rename device."));
+      if (mountedRef.current) setError(toUserErrorMessage(err, "Could not rename device."));
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
@@ -92,12 +100,13 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
     setError(null);
     try {
       await revokeConnectedDevice(deviceId);
+      if (!mountedRef.current) return;
       setConfirmDisconnectId(null);
       setDevices((prev) => prev.filter((d) => d.deviceId !== deviceId));
     } catch (err) {
-      setError(toUserErrorMessage(err, "Could not disconnect device."));
+      if (mountedRef.current) setError(toUserErrorMessage(err, "Could not disconnect device."));
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
@@ -134,7 +143,12 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
 
         <div className="dash-devices-body">
           {showQrScanButton && (
-            <button type="button" className="dash-devices-scan-btn" onClick={onOpenQrScanner}>
+            <button
+              type="button"
+              className="dash-devices-scan-btn"
+              disabled={busyId !== null}
+              onClick={onOpenQrScanner}
+            >
               <QrCode size={16} strokeWidth={2} />
               <span>Scan QR code to link a device</span>
             </button>
@@ -168,6 +182,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
                             type="text"
                             maxLength={48}
                             autoFocus
+                            disabled={busyId !== null}
                             className="dash-nick-input"
                             value={editDraft}
                             placeholder="Device name"
@@ -194,6 +209,7 @@ export function ConnectedDevicesModal({ onClose, onOpenQrScanner }: ConnectedDev
                             type="button"
                             className="dash-ci-close-btn"
                             aria-label="Cancel rename"
+                            disabled={busyId !== null}
                             onClick={() => setEditingId(null)}
                           >
                             <X size={13} strokeWidth={2} />

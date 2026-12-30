@@ -256,7 +256,11 @@ export function QrLoginPanel({ onAuthenticated }: QrLoginPanelProps) {
 
   if (isMobile) return null;
 
-  const isOverlayState = status === "expired" || status === "offline" || status === "approving";
+  const isOverlayState =
+    status === "expired" ||
+    status === "offline" ||
+    status === "approving" ||
+    status === "error";
 
   return (
     <aside className="qr-panel" aria-label="QR code authentication">

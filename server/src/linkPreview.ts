@@ -658,14 +658,14 @@ export async function fetchSafeLinkPreview(rawUrl: string): Promise<LinkPreviewR
 
   const html = response.body.toString("utf8");
   const current = response.finalUrl;
-  const htmlLower = html.toLowerCase();
   let rawTitle = "";
-  const titleOpen = htmlLower.indexOf("<title");
-  if (titleOpen !== -1) {
-    const titleGt = htmlLower.indexOf(">", titleOpen + 6);
-    const titleClose = titleGt !== -1 ? htmlLower.indexOf("</title>", titleGt + 1) : -1;
-    if (titleGt !== -1 && titleClose !== -1 && titleClose - (titleGt + 1) <= 300) {
-      rawTitle = html.slice(titleGt + 1, titleClose);
+  const titleOpenMatch = /<title(?:\s[^>]{0,200})?>/i.exec(html);
+  if (titleOpenMatch) {
+    const contentStart = titleOpenMatch.index + titleOpenMatch[0].length;
+    const windowSlice = html.slice(contentStart, contentStart + 320);
+    const titleCloseMatch = /<\/title\s*>/i.exec(windowSlice);
+    if (titleCloseMatch && titleCloseMatch.index <= 300) {
+      rawTitle = windowSlice.slice(0, titleCloseMatch.index);
     }
   }
   const title =
@@ -746,12 +746,68 @@ export function hasValidRasterImageMagic(buf: Buffer, contentType: string): bool
     );
   }
   if (mime === "image/avif") {
-    if (buf.length < 12) return false;
+    if (buf.length < 16) return false;
+    const boxSize = buf.readUInt32BE(0);
     if (buf.subarray(4, 8).toString("ascii") !== "ftyp") return false;
-    const brand = buf.subarray(8, 12).toString("ascii");
-    return brand === "avif" || brand === "avis";
+    const boxEnd = boxSize === 0 ? buf.length : Math.min(buf.length, boxSize);
+    if (boxEnd < 16) return false;
+    const major = buf.subarray(8, 12).toString("ascii");
+    if (major === "avif" || major === "avis") return true;
+    if (major === "mif1" || major === "msf1") {
+      for (let off = 16; off + 4 <= boxEnd; off += 4) {
+        const compat = buf.subarray(off, off + 4).toString("ascii");
+        if (compat === "avif" || compat === "avis") return true;
+      }
+    }
+    return false;
   }
   return false;
+}
+
+function readBmffBoxDimensions(
+  buf: Buffer,
+  start: number,
+  end: number,
+  depth: number,
+  out: Array<{ w: number; h: number }>
+): void {
+  if (depth > 6 || out.length >= 16) return;
+  let off = start;
+  let boxes = 0;
+  while (off + 8 <= end && boxes < 128 && out.length < 16) {
+    boxes += 1;
+    let size = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString("ascii");
+    let hdrSize = 8;
+    if (size === 1) {
+      if (off + 16 > end) return;
+      const hi = buf.readUInt32BE(off + 8);
+      const lo = buf.readUInt32BE(off + 12);
+      if (hi !== 0) return;
+      size = lo;
+      hdrSize = 16;
+    } else if (size === 0) {
+      size = end - off;
+    }
+    if (size < hdrSize || off + size > end) return;
+    const payloadStart = off + hdrSize;
+    const boxEnd = off + size;
+    if (type === "ispe") {
+      if (boxEnd - payloadStart >= 12) {
+        const w = buf.readUInt32BE(payloadStart + 4);
+        const h = buf.readUInt32BE(payloadStart + 8);
+        out.push({ w, h });
+      }
+    } else if (type === "meta") {
+      // meta is a FullBox (4-byte version/flags header)
+      if (payloadStart + 4 <= boxEnd) {
+        readBmffBoxDimensions(buf, payloadStart + 4, boxEnd, depth + 1, out);
+      }
+    } else if (type === "iprp" || type === "ipco") {
+      readBmffBoxDimensions(buf, payloadStart, boxEnd, depth + 1, out);
+    }
+    off = boxEnd;
+  }
 }
 
 const MAX_PREVIEW_IMAGE_DIM = 8192;
@@ -771,8 +827,15 @@ export function hasSafeRasterImageDimensions(buf: Buffer, contentType: string): 
     return check(buf.readUInt16LE(6), buf.readUInt16LE(8));
   }
   if (mime === "image/bmp") {
-    if (buf.length < 26) return false;
-    return check(Math.abs(buf.readInt32LE(18)), Math.abs(buf.readInt32LE(22)));
+    if (buf.length < 22) return false;
+    const dibSize = buf.readUInt32LE(14);
+    if (dibSize === 12) {
+      return check(buf.readUInt16LE(18), buf.readUInt16LE(20));
+    }
+    if (dibSize >= 40 && buf.length >= 26) {
+      return check(Math.abs(buf.readInt32LE(18)), Math.abs(buf.readInt32LE(22)));
+    }
+    return false;
   }
   if (mime === "image/webp") {
     if (buf.length < 21) return false;
@@ -825,15 +888,35 @@ export function hasSafeRasterImageDimensions(buf: Buffer, contentType: string): 
     const count = Math.min(buf.readUInt16LE(4), 32);
     if (count === 0 || buf.length < 6 + count * 16) return false;
     for (let i = 0; i < count; i += 1) {
-      const w = buf[6 + i * 16] || 256;
-      const h = buf[6 + i * 16 + 1] || 256;
+      const entryOff = 6 + i * 16;
+      const w = buf[entryOff] || 256;
+      const h = buf[entryOff + 1] || 256;
       if (!check(w, h)) return false;
+      const imgSize = buf.readUInt32LE(entryOff + 8);
+      const imgOff = buf.readUInt32LE(entryOff + 12);
+      if (imgOff + 24 <= buf.length && imgSize >= 24 && imgOff + imgSize <= buf.length) {
+        if (
+          buf[imgOff] === 0x89 &&
+          buf[imgOff + 1] === 0x50 &&
+          buf[imgOff + 2] === 0x4e &&
+          buf[imgOff + 3] === 0x47 &&
+          buf[imgOff + 4] === 0x0d &&
+          buf[imgOff + 5] === 0x0a &&
+          buf[imgOff + 6] === 0x1a &&
+          buf[imgOff + 7] === 0x0a
+        ) {
+          if (buf.subarray(imgOff + 12, imgOff + 16).toString("ascii") !== "IHDR") return false;
+          if (!check(buf.readUInt32BE(imgOff + 16), buf.readUInt32BE(imgOff + 20))) return false;
+        }
+      }
     }
     return true;
   }
   if (mime === "image/avif") {
-    // Allow valid AVIF headers while transfer size remains capped at MAX_IMAGE_BYTES (2 MB).
-    return true;
+    const dims: Array<{ w: number; h: number }> = [];
+    readBmffBoxDimensions(buf, 0, buf.length, 0, dims);
+    if (dims.length === 0) return false;
+    return dims.every((d) => check(d.w, d.h));
   }
   return false;
 }

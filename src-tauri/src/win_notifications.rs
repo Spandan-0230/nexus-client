@@ -442,7 +442,15 @@ fn write_badge_png(badge_key: &str, b64: &str) -> Option<PathBuf> {
     let content_tag = format!("{:08x}", h as u32);
     let path = badges_dir.join(format!("{safe_key}_{content_tag}.png"));
     if path.exists() {
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+        #[cfg(target_os = "windows")]
+        let opened = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(&path)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let opened = fs::OpenOptions::new().write(true).open(&path);
+        if let Ok(f) = opened {
             let _ = f.set_modified(SystemTime::now());
         }
         return Some(path);
@@ -492,9 +500,11 @@ fn path_to_file_uri(path: &Path) -> String {
 
 fn is_unsafe_xml_char(ch: char) -> bool {
     let cp = ch as u32;
+    // Preserve U+200D (ZWJ) so multi-codepoint ZWJ emojis render properly in Windows toasts.
     (cp < 0x20 && ch != '\n' && ch != '\r' && ch != '\t')
         || (0x7F..=0x9F).contains(&cp)
-        || (0x200B..=0x200F).contains(&cp)
+        || (0x200B..=0x200C).contains(&cp)
+        || (0x200E..=0x200F).contains(&cp)
         || (0x202A..=0x202E).contains(&cp)
         || (0x2060..=0x2069).contains(&cp)
         || (0xFDD0..=0xFDEF).contains(&cp)

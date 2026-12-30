@@ -831,15 +831,23 @@ export function subscribeGroupMessages(
     { includeMetadataChanges: true },
     async (snap) => {
       const mySeq = (seq += 1);
+      let unlockError: unknown = null;
       const gKeyBundle = await resolveMyGroupKeyBundle(
         myUid,
         vaultKey,
         group.id,
         group.myWrappedKey
-      ).catch(() => null);
+      ).catch((err) => {
+        unlockError = err;
+        return null;
+      });
       if (!gKeyBundle) {
         if (!disposed && mySeq === seq) {
-          onError("Could not unlock this encrypted group.");
+          const msg =
+            unlockError instanceof Error && unlockError.message.includes("encryption key changed")
+              ? unlockError.message
+              : "Could not unlock this encrypted group.";
+          onError(msg);
         }
         return;
       }
@@ -957,16 +965,17 @@ export async function sendGroupMessage(
   const gKey = await resolveMyGroupKey(myUid, vaultKey, group.id, group.myWrappedKey);
   if (!gKey) throw new Error("Could not unlock this encrypted group.");
 
-  const now = opts?.createdAtMs ?? Math.floor(Date.now());
-  const msgId = opts?.clientMessageId || `${now}-${crypto.randomUUID().slice(0, 8)}`;
-  const timestamp = opts?.timestamp || formatShortTime(now);
+  const now = Math.floor(Date.now());
+  const msgCreatedAtMs = opts?.createdAtMs ?? now;
+  const msgId = opts?.clientMessageId || `${msgCreatedAtMs}-${crypto.randomUUID().slice(0, 8)}`;
+  const timestamp = opts?.timestamp || formatShortTime(msgCreatedAtMs);
   onOptimistic?.({
     id: msgId,
     groupId: group.id,
     authorUid: myUid,
     text: trimmed,
     timestamp,
-    createdAtMs: now,
+    createdAtMs: msgCreatedAtMs,
     replyTo,
     attachments,
     deliveryStatus: "sending",
@@ -985,7 +994,7 @@ export async function sendGroupMessage(
       id: msgId,
       text: trimmed,
       timestamp,
-      createdAtMs: now,
+      createdAtMs: msgCreatedAtMs,
       ...(replyTo ? { replyTo } : {}),
       ...(hasAtt ? { attachments } : {}),
     }),
@@ -1915,19 +1924,26 @@ export async function markGroupDelivered(
   }
 }
 
-export function markGroupRead(myUid: string, groupId: string, msgMs: number): void {
+export function markGroupRead(
+  myUid: string,
+  groupId: string,
+  msgMs: number,
+  knownMyDeliveredAt = 0
+): void {
   if (!myUid || !groupId) return;
   const key = `${myUid}:${groupId}`;
   const wallNow = Math.floor(Date.now());
   const rawMsgMs = Number.isFinite(msgMs) && msgMs > 0 ? Math.floor(msgMs) : wallNow;
   const readTs = Math.max(wallNow, Math.min(rawMsgMs, wallNow + MAX_GROUP_CLOCK_SKEW_MS));
   const readReceiptsOn = getPrivacyPrefs().readReceiptsEnabled;
+  const alreadyDelivered =
+    knownMyDeliveredAt >= rawMsgMs || (lastGroupDeliveredAt.get(key) ?? 0) >= rawMsgMs;
 
   if (!readReceiptsOn) {
     void recordGroupPrivateLastSeen(myUid, groupId, Math.max(rawMsgMs, readTs)).catch(() => undefined);
     // Only write lastDeliveredAt if delivery watermark actually advances, and cap to msg time
     // (never wall-clock open time) so peers cannot infer when you opened the group.
-    if ((lastGroupDeliveredAt.get(key) ?? 0) >= rawMsgMs) return;
+    if (alreadyDelivered) return;
     const prevDelivered = lastGroupDeliveredAt.get(key);
     lastGroupDeliveredAt.set(key, rawMsgMs);
     const safeDeliveredMs = Math.min(rawMsgMs, wallNow);
@@ -1949,16 +1965,23 @@ export function markGroupRead(myUid: string, groupId: string, msgMs: number): vo
   const prevRead = lastGroupReadAtSent.get(key);
   const prevDelivered = lastGroupDeliveredAt.get(key);
   lastGroupReadAtSent.set(key, rawMsgMs);
-  lastGroupDeliveredAt.set(key, Math.max(prevDelivered ?? 0, rawMsgMs));
-  void updateDoc(doc(db, "groups", groupId), {
+  if (!alreadyDelivered) {
+    lastGroupDeliveredAt.set(key, Math.max(prevDelivered ?? 0, rawMsgMs));
+  }
+  const patch: Record<string, unknown> = {
     [`lastReadAt.${myUid}`]: readTs,
-    [`lastDeliveredAt.${myUid}`]: readTs,
     updatedAt: serverTimestamp(),
-  }).catch((err) => {
+  };
+  if (!alreadyDelivered) {
+    patch[`lastDeliveredAt.${myUid}`] = readTs;
+  }
+  void updateDoc(doc(db, "groups", groupId), patch).catch((err) => {
     if (prevRead === undefined) lastGroupReadAtSent.delete(key);
     else lastGroupReadAtSent.set(key, prevRead);
-    if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
-    else lastGroupDeliveredAt.set(key, prevDelivered);
+    if (!alreadyDelivered) {
+      if (prevDelivered === undefined) lastGroupDeliveredAt.delete(key);
+      else lastGroupDeliveredAt.set(key, prevDelivered);
+    }
     if (import.meta.env.DEV) {
       console.warn("[NexusGroup] markGroupRead failed:", err);
     }
@@ -2022,7 +2045,7 @@ export async function addGroupMember(
     group.myWrappedKey && group.myWrappedKey.fromUid !== myUid
       ? await getCachedGroupProfile(group.myWrappedKey.fromUid)
       : null;
-  if (senderProf?.identityPubKey) {
+  if (senderProf?.identityPubKey && senderProf.uid !== myUid) {
     const senderTofu = await checkOrPinPeerKey(myUid, senderProf.uid, senderProf.identityPubKey);
     if (senderTofu.status === "changed") {
       throw new Error(
@@ -2141,6 +2164,14 @@ export async function addGroupMember(
       if (!senderProf?.identityPubKey) {
         throw new Error("Could not unlock this encrypted group.");
       }
+      if (senderProf.uid !== myUid) {
+        const senderTofu = await checkOrPinPeerKey(myUid, senderProf.uid, senderProf.identityPubKey);
+        if (senderTofu.status === "changed") {
+          throw new Error(
+            `@${senderProf.username}'s encryption key changed. Verify their safety number before updating group keys.`
+          );
+        }
+      }
     } else {
       throw new Error("Could not unlock this encrypted group.");
     }
@@ -2184,16 +2215,21 @@ export async function removeGroupMember(
       ensureVaultIdentityKeyPair(myUid, vaultKey),
       ...fetchUids.map((u) => getCachedGroupProfile(u).catch(() => null)),
     ]);
+    const remainingSet = new Set(remainingCandidate.filter((u) => u !== myUid));
     const memberPubs: Record<string, IdentityPublicKeyJwk> = {};
     for (let idx = 0; idx < fetchUids.length; idx += 1) {
       const u = fetchUids[idx];
       const p = profiles[idx];
       if (p?.identityPubKey) {
-        const tofu = await checkOrPinPeerKey(myUid, u, p.identityPubKey);
-        if (tofu.status === "changed") {
-          throw new Error(
-            `@${p.username}'s encryption key changed. Verify their safety number in your DM before rotating group keys.`
-          );
+        // Only enforce TOFU on remaining recipients; never block kicking/rotating
+        // because a removed/departed extraFromUid rotated or reset their key.
+        if (remainingSet.has(u)) {
+          const tofu = await checkOrPinPeerKey(myUid, u, p.identityPubKey);
+          if (tofu.status === "changed") {
+            throw new Error(
+              `@${p.username}'s encryption key changed. Verify their safety number in your DM before rotating group keys.`
+            );
+          }
         }
         memberPubs[u] = p.identityPubKey;
       }

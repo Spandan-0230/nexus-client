@@ -94,12 +94,6 @@ export function QuickSwitcherModal({ entries, onClose }: QuickSwitcherModalProps
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Tab") {
-                // Keep focus inside quick switcher
-                e.preventDefault();
-                inputRef.current?.focus();
-                return;
-              }
               if (filtered.length === 0) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();

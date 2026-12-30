@@ -9,22 +9,26 @@ import {
 const ACTION_STORAGE_KEY = "nexus_auth_action_v1";
 
 function loadActionParams() {
-  const qs = new URLSearchParams(window.location.search);
-  const qMode = (qs.get("mode") || "").trim();
-  const qOob = (qs.get("oobCode") || "").trim();
-  const qUid = (qs.get("uid") || "").trim();
-  const qToken = (qs.get("token") || "").trim();
-  if (qMode || qOob || qUid || qToken) {
+  if (window.location.search) {
+    const qs = new URLSearchParams(window.location.search);
+    const qMode = (qs.get("mode") || "").trim();
+    const qOob = (qs.get("oobCode") || "").trim();
+    const qUid = (qs.get("uid") || "").trim();
+    const qToken = (qs.get("token") || "").trim();
     const captured = {
       mode: qMode,
       oobCode: qOob,
       recoveryUid: qUid,
       recoveryToken: qToken
     };
-    try {
-      sessionStorage.setItem(ACTION_STORAGE_KEY, JSON.stringify(captured));
-    } catch {
-      // ignore storage restrictions
+    if (qMode || qOob || qUid || qToken) {
+      try {
+        sessionStorage.setItem(ACTION_STORAGE_KEY, JSON.stringify(captured));
+      } catch {
+        // ignore storage restrictions
+      }
+    } else {
+      clearSavedActionParams();
     }
     return captured;
   }

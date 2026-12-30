@@ -230,10 +230,17 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
 
   // Browser preview fallback (read-only status)
   const currentVersion = await getCurrentAppVersion();
-  const resp = await fetch(
-    "https://github.com/Spandan-0230/nexus-client/releases/latest/download/latest.json",
-    { cache: "no-store" }
-  );
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  let resp: Response;
+  try {
+    resp = await fetch(
+      "https://github.com/Spandan-0230/nexus-client/releases/latest/download/latest.json",
+      { cache: "no-store", signal: controller.signal }
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
   if (!resp.ok) {
     throw new Error(
       resp.status === 404

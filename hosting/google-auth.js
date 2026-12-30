@@ -137,6 +137,8 @@ async function deliverLoopbackCallback(path, payload, fallbackQuery) {
   }
 }
 
+let pendingCallback = null;
+
 continueBtn.addEventListener("click", async () => {
   if (!callbackPort || !oauthState || !providerKey) {
     statusEl.className = "status err";
@@ -150,6 +152,27 @@ continueBtn.addEventListener("click", async () => {
 
   continueBtn.disabled = true;
   statusEl.className = "status";
+
+  // If the previous attempt authenticated successfully but loopback delivery failed,
+  // retry just the callback delivery instead of forcing another OAuth popup.
+  if (pendingCallback) {
+    statusEl.textContent = "Retrying return to Nexus...";
+    const resent = await deliverLoopbackCallback(
+      "/callback",
+      pendingCallback.payload,
+      pendingCallback.query
+    );
+    if (resent) {
+      pendingCallback = null;
+      finishInBrowserTab(`${providerLabel} sign-in complete.`);
+    } else {
+      continueBtn.disabled = false;
+      statusEl.className = "status err";
+      statusEl.textContent = "Could not return credentials to Nexus. Reopen sign-in from the app.";
+    }
+    return;
+  }
+
   statusEl.textContent = `Opening ${providerLabel} sign-in...`;
 
   try {
@@ -168,17 +191,17 @@ continueBtn.addEventListener("click", async () => {
     }
 
     descEl.textContent = `${providerLabel} verified! Returning to Nexus...`;
-    const sent = await deliverLoopbackCallback(
-      "/callback",
-      { idToken, accessToken, state: oauthState },
-      `idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}&state=${encodeURIComponent(oauthState)}`
-    );
+    const cbPayload = { idToken, accessToken, state: oauthState };
+    const cbQuery = `idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}&state=${encodeURIComponent(oauthState)}`;
+    const sent = await deliverLoopbackCallback("/callback", cbPayload, cbQuery);
     if (sent) {
       finishInBrowserTab(`${providerLabel} sign-in complete.`);
     } else {
+      pendingCallback = { payload: cbPayload, query: cbQuery };
       continueBtn.disabled = false;
+      continueLabel.textContent = "Retry returning to Nexus";
       statusEl.className = "status err";
-      statusEl.textContent = "Could not return credentials to Nexus. Reopen sign-in from the app.";
+      statusEl.textContent = "Could not return credentials to Nexus. Click Retry or reopen sign-in from the app.";
     }
   } catch (err) {
     if (err?.code === "auth/account-exists-with-different-credential") {
@@ -197,17 +220,17 @@ continueBtn.addEventListener("click", async () => {
       }
 
       descEl.textContent = "Account exists for this email. Returning to Nexus to link your login...";
-      const sent = await deliverLoopbackCallback(
-        "/callback",
-        { idToken, accessToken, conflictProvider: providerKey, linkEmail, state: oauthState },
-        `idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}&conflictProvider=${encodeURIComponent(providerKey)}&linkEmail=${encodeURIComponent(linkEmail)}&state=${encodeURIComponent(oauthState)}`
-      );
+      const cbPayload = { idToken, accessToken, conflictProvider: providerKey, linkEmail, state: oauthState };
+      const cbQuery = `idToken=${encodeURIComponent(idToken)}&accessToken=${encodeURIComponent(accessToken)}&conflictProvider=${encodeURIComponent(providerKey)}&linkEmail=${encodeURIComponent(linkEmail)}&state=${encodeURIComponent(oauthState)}`;
+      const sent = await deliverLoopbackCallback("/callback", cbPayload, cbQuery);
       if (sent) {
         finishInBrowserTab("Returning to Nexus to link your login.");
       } else {
+        pendingCallback = { payload: cbPayload, query: cbQuery };
         continueBtn.disabled = false;
+        continueLabel.textContent = "Retry returning to Nexus";
         statusEl.className = "status err";
-        statusEl.textContent = "Could not return credentials to Nexus. Reopen sign-in from the app.";
+        statusEl.textContent = "Could not return credentials to Nexus. Click Retry or reopen sign-in from the app.";
       }
       return;
     }

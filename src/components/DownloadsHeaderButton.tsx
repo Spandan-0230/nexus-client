@@ -190,57 +190,62 @@ export function DownloadsHeaderButton() {
                     <div
                       key={item.id}
                       className={`nx-dl-row ${isDone ? "is-clickable" : ""} ${isFail ? "is-failed" : ""}`}
-                      role={isDone ? "button" : undefined}
-                      tabIndex={isDone ? 0 : undefined}
                       title={isFail ? (item.error || "Download failed") : (item.path || item.error || item.name)}
-                      onClick={() => {
-                        if (isDone) void openDownloadItem(item);
-                      }}
-                      onKeyDown={(e) => {
-                        if (isDone && (e.key === "Enter" || e.key === " ")) {
-                          e.preventDefault();
-                          void openDownloadItem(item);
-                        }
-                      }}
                     >
-                      <div className="nx-dl-row-icon">
-                        {isDone ? (
-                          <Check size={13} strokeWidth={2.4} />
-                        ) : isFail ? (
-                          <AlertCircle size={13} strokeWidth={2.2} />
-                        ) : isCancelled ? (
-                          <X size={13} strokeWidth={2.2} />
-                        ) : (
-                          <Download size={13} strokeWidth={2.1} />
-                        )}
-                      </div>
+                      <div
+                        className="nx-dl-row-main"
+                        style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}
+                        role={isDone ? "button" : undefined}
+                        tabIndex={isDone ? 0 : undefined}
+                        onClick={() => {
+                          if (isDone) void openDownloadItem(item);
+                        }}
+                        onKeyDown={(e) => {
+                          if (isDone && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault();
+                            void openDownloadItem(item);
+                          }
+                        }}
+                      >
+                        <div className="nx-dl-row-icon">
+                          {isDone ? (
+                            <Check size={13} strokeWidth={2.4} />
+                          ) : isFail ? (
+                            <AlertCircle size={13} strokeWidth={2.2} />
+                          ) : isCancelled ? (
+                            <X size={13} strokeWidth={2.2} />
+                          ) : (
+                            <Download size={13} strokeWidth={2.1} />
+                          )}
+                        </div>
 
-                      <div className="nx-dl-row-body">
-                        <span className="nx-dl-row-name">{item.name}</span>
-                        {isActive ? (
-                          <>
-                            <div className="nx-dl-bar">
-                              <span
-                                className="nx-dl-bar-fill"
-                                style={{ width: `${item.progressPct}%` }}
-                              />
-                            </div>
-                            <span className="nx-dl-row-meta">
-                              {item.progressPct}% · {formatSpeed(item.speedBps)} · {formatEta(item.etaSecs)}
+                        <div className="nx-dl-row-body">
+                          <span className="nx-dl-row-name">{item.name}</span>
+                          {isActive ? (
+                            <>
+                              <div className="nx-dl-bar">
+                                <span
+                                  className="nx-dl-bar-fill"
+                                  style={{ width: `${item.progressPct}%` }}
+                                />
+                              </div>
+                              <span className="nx-dl-row-meta">
+                                {item.progressPct}% · {formatSpeed(item.speedBps)} · {formatEta(item.etaSecs)}
+                              </span>
+                            </>
+                          ) : isFail ? (
+                            <span className="nx-dl-row-meta is-error">
+                              {item.error || "Download failed"}
                             </span>
-                          </>
-                        ) : isFail ? (
-                          <span className="nx-dl-row-meta is-error">
-                            {item.error || "Download failed"}
-                          </span>
-                        ) : isCancelled ? (
-                          <span className="nx-dl-row-meta">Cancelled</span>
-                        ) : (
-                          <span className="nx-dl-row-meta">
-                            {formatFileSize(item.size)}
-                            {item.path ? ` · ${item.path}` : ""}
-                          </span>
-                        )}
+                          ) : isCancelled ? (
+                            <span className="nx-dl-row-meta">Cancelled</span>
+                          ) : (
+                            <span className="nx-dl-row-meta">
+                              {formatFileSize(item.size)}
+                              {item.path ? ` · ${item.path}` : ""}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       {isActive && (

@@ -723,13 +723,14 @@ export function SelfDmView({
           setSearchOpen(false);
         }
       } else {
+        const sentIds = new Set(list.map((pf) => pf.id));
         await sendPromise;
-        setDraft("");
-        setReplyTarget(null);
+        setDraft((prev) => (prev === prevDraft ? "" : prev));
+        setReplyTarget((prev) => (prev === prevReply ? null : prev));
         for (const pf of list) {
           if (pf.previewUrl) URL.revokeObjectURL(pf.previewUrl);
         }
-        setPendingFiles([]);
+        setPendingFiles((prev) => prev.filter((pf) => !sentIds.has(pf.id)));
         if (isFiltered) {
           setSearchQuery("");
           setSearchOpen(false);
@@ -793,7 +794,11 @@ export function SelfDmView({
 
   const handleSendVoiceNote = (file: File) => {
     setIsRecording(false);
-    if (vaultStatus !== "unlocked" || sending) return;
+    if (vaultStatus !== "unlocked") return;
+    if (sending) {
+      emitUiHint("Upload in progress", "Wait for the current message to finish before sending a voice note.", "warning");
+      return;
+    }
     setSending(true);
     setComposerError(null);
     const replyToSend = replyTarget ?? undefined;
@@ -1337,6 +1342,7 @@ export function SelfDmView({
                     className="input-control dash-vault-input dash-mono-input"
                     type="text"
                     autoFocus
+                    disabled={vaultSubmitting}
                     placeholder="NX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
                     value={recoveryInput}
                     onChange={(e) => {
@@ -1353,6 +1359,7 @@ export function SelfDmView({
                     className="input-control dash-vault-input dash-mono-input"
                     type="text"
                     autoFocus
+                    disabled={vaultSubmitting}
                     placeholder="Type RESET to confirm"
                     value={resetConfirmText}
                     onChange={(e) => {
@@ -1370,6 +1377,7 @@ export function SelfDmView({
                   <input
                     className="input-control dash-vault-input"
                     type={showPass ? "text" : "password"}
+                    disabled={vaultSubmitting}
                     autoFocus={vaultStatus === "needs_setup" || unlockMode === "unlock"}
                     autoComplete={
                       vaultStatus === "needs_setup" || unlockMode === "recover"
@@ -1404,6 +1412,7 @@ export function SelfDmView({
                   <input
                     className="input-control dash-vault-input"
                     type={showPass ? "text" : "password"}
+                    disabled={vaultSubmitting}
                     autoComplete="new-password"
                     placeholder={
                       unlockMode === "recover"
@@ -1467,6 +1476,7 @@ export function SelfDmView({
               <button
                 type="button"
                 className="dash-rec-email-btn dash-vault-alt-btn"
+                disabled={vaultSubmitting}
                 onClick={() => switchUnlockMode("recover")}
               >
                 <KeyRound size={13} strokeWidth={2} />
@@ -1486,6 +1496,7 @@ export function SelfDmView({
                     <button
                       type="button"
                       className="dash-vault-link"
+                      disabled={vaultSubmitting}
                       onClick={() => switchUnlockMode("recover")}
                     >
                       Forgot passphrase?
@@ -1497,6 +1508,7 @@ export function SelfDmView({
                   <button
                     type="button"
                     className="dash-vault-link"
+                    disabled={vaultSubmitting}
                     onClick={() => switchUnlockMode("unlock")}
                   >
                     Back to passphrase unlock
@@ -1507,6 +1519,7 @@ export function SelfDmView({
                   <button
                     type="button"
                     className="dash-vault-link dash-vault-link--danger"
+                    disabled={vaultSubmitting}
                     onClick={() => switchUnlockMode("reset")}
                   >
                     Reset vault
@@ -2105,7 +2118,7 @@ export function SelfDmView({
             {selectMode ? (
               <MultiSelectBar
                 selectedCount={selectedIds.size}
-                deletableCount={selectedMessages.length}
+                deletableCount={selectedMessages.filter((m) => m.deliveryStatus !== "sending").length}
                 busy={bulkBusy}
                 onCopy={handleBulkCopy}
                 onForward={onForward ? handleBulkForward : undefined}
@@ -2255,7 +2268,7 @@ export function SelfDmView({
                       aria-label="Insert emoji"
                       aria-expanded={emojiOpen}
                       title="Emoji"
-                      onMouseDown={(e) => e.stopPropagation()}
+                      onPointerDown={(e) => e.stopPropagation()}
                       onClick={() => setEmojiOpen((prev) => !prev)}
                     >
                       <Smile size={16.5} strokeWidth={1.85} />

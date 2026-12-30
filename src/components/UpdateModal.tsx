@@ -59,7 +59,7 @@ export function UpdateModal({
       if (p.stage === "error") {
         setBusyInstall(false);
         setError(toUserErrorMessage(p.error ? new Error(p.error) : null, "Update failed."));
-      } else if (p.stage === "permission_required" || p.stage === "installing") {
+      } else if (p.stage === "permission_required") {
         setBusyInstall(false);
       }
     });

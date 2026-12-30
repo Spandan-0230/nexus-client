@@ -39,6 +39,13 @@ const IDB_TIMEOUT_MS = 4000;
  * Shared classifier for outbox send errors that can never succeed on retry
  * and should be evicted from IndexedDB immediately.
  */
+export function isOutboxKeyChangedError(err: unknown): boolean {
+  const msg = (
+    err instanceof Error ? err.message : typeof err === "string" ? err : ""
+  ).toLowerCase();
+  return msg.includes("encryption key changed");
+}
+
 export function isPermanentOutboxError(err: unknown): boolean {
   const code =
     typeof err === "object" && err !== null && "code" in err
@@ -57,15 +64,28 @@ export function isPermanentOutboxError(err: unknown): boolean {
   const msg = (
     err instanceof Error ? err.message : typeof err === "string" ? err : ""
   ).toLowerCase();
+  if (msg.includes("encryption key changed")) {
+    return false;
+  }
+  if (
+    (code === "failed-precondition" || code === "firestore/failed-precondition") &&
+    !msg.includes("index")
+  ) {
+    return true;
+  }
   return (
     msg.includes("permission-denied") ||
     msg.includes("permission denied") ||
     msg.includes("insufficient permissions") ||
-    msg.includes("blocked") ||
-    msg.includes("declined") ||
+    msg.includes("cannot send messages in a blocked conversation") ||
+    msg.includes("this conversation is blocked") ||
+    msg.includes("this message request was declined") ||
     msg.includes("exceeds the") ||
     msg.includes("cannot be empty") ||
     msg.includes("no longer available") ||
+    msg.includes("not a member") ||
+    msg.includes("could not unlock this encrypted group") ||
+    msg.includes("hasn't set up encrypted chat") ||
     msg.includes("only accepts messages from friends") ||
     msg.includes("account has been deleted") ||
     msg.includes("user has been deleted") ||

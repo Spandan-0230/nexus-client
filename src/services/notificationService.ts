@@ -212,7 +212,7 @@ function sanitizePrefs(raw: unknown): NotificationPreferences {
   const mutedUntilByConv: Record<string, number | null> = {};
   if (obj.mutedUntilByConv && typeof obj.mutedUntilByConv === "object") {
     for (const [k, v] of Object.entries(obj.mutedUntilByConv as Record<string, unknown>)) {
-      if (!k || k.length > 128) continue;
+      if (!k || k.length > 260) continue;
       if (v === null) {
         mutedUntilByConv[k] = null;
       } else if (typeof v === "number" && Number.isFinite(v) && v > now) {
@@ -1156,9 +1156,13 @@ interface StoredGroupDeliveredState {
 let cachedGrpDeliveredUid: string | null = null;
 let cachedGrpDeliveredState: StoredGroupDeliveredState | null = null;
 
+const DM_DELIVERED_BUF_PREFIX = "nexus_dm_delivered_buf_v1:";
+const bufferedDmDeliveredEntries: Array<{ k?: string; c?: string; cat?: string; t?: number }> = [];
+
 function clearDeliveredGroupNotifMemory(): void {
   cachedGrpDeliveredUid = null;
   cachedGrpDeliveredState = null;
+  bufferedDmDeliveredEntries.length = 0;
 }
 
 function loadGroupDeliveredState(uid: string): StoredGroupDeliveredState {
@@ -1266,18 +1270,57 @@ export function drainAndroidDeliveredGroupNotifs(uid: string): void {
       if (bufferedDmDeliveredEntries.length > 200) {
         bufferedDmDeliveredEntries.splice(0, bufferedDmDeliveredEntries.length - 200);
       }
+      // Persist immediately in uid-scoped storage so early dispose/logout cannot lose
+      // or bleed drained DM/request watermarks across accounts.
+      try {
+        if (typeof localStorage !== "undefined") {
+          const bufKey = `${DM_DELIVERED_BUF_PREFIX}${uid}`;
+          const existingRaw = localStorage.getItem(bufKey);
+          const existing = existingRaw
+            ? (JSON.parse(existingRaw) as Array<{ k?: string; c?: string; cat?: string; t?: number }>)
+            : [];
+          const merged = [
+            ...(Array.isArray(existing) ? existing : []),
+            ...dmEntries,
+          ].slice(-200);
+          localStorage.setItem(bufKey, JSON.stringify(merged));
+        }
+      } catch {
+        // ignore storage quota errors
+      }
     }
   } catch {
     // ignore malformed bridge JSON
   }
 }
 
-const bufferedDmDeliveredEntries: Array<{ k?: string; c?: string; cat?: string; t?: number }> = [];
-
 export function consumeBufferedAndroidDeliveredDmEntries(
   uid: string
 ): Array<{ k?: string; c?: string; cat?: string; t?: number }> {
   drainAndroidDeliveredGroupNotifs(uid);
-  if (bufferedDmDeliveredEntries.length === 0) return [];
-  return bufferedDmDeliveredEntries.splice(0, bufferedDmDeliveredEntries.length);
+  let persisted: Array<{ k?: string; c?: string; cat?: string; t?: number }> = [];
+  if (uid) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const bufKey = `${DM_DELIVERED_BUF_PREFIX}${uid}`;
+        const raw = localStorage.getItem(bufKey);
+        if (raw) {
+          localStorage.removeItem(bufKey);
+          const parsed = JSON.parse(raw) as unknown;
+          if (Array.isArray(parsed)) {
+            persisted = parsed as Array<{ k?: string; c?: string; cat?: string; t?: number }>;
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const inMem =
+    bufferedDmDeliveredEntries.length > 0
+      ? bufferedDmDeliveredEntries.splice(0, bufferedDmDeliveredEntries.length)
+      : [];
+  if (persisted.length === 0) return inMem;
+  if (inMem.length === 0) return persisted;
+  return [...persisted, ...inMem].slice(-200);
 }

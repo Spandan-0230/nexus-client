@@ -69,6 +69,7 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     setLoadError(false);
     if (!audio) return;
     let probingInfinity = false;
+    let probeTimer: number | null = null;
     let disposed = false;
     const onTime = () => {
       if (probingInfinity) {
@@ -95,7 +96,8 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
         probingInfinity = true;
         try {
           audio.currentTime = 1e101;
-          window.setTimeout(() => {
+          probeTimer = window.setTimeout(() => {
+            probeTimer = null;
             if (probingInfinity && !disposed) {
               probingInfinity = false;
               if (audio.paused) {
@@ -157,6 +159,10 @@ export function VoiceNotePlayer({ src, name, sizeLabel, onDownload }: VoiceNoteP
     audio.addEventListener("error", onError);
     return () => {
       disposed = true;
+      if (probeTimer !== null) {
+        window.clearTimeout(probeTimer);
+        probeTimer = null;
+      }
       audio.pause();
       if (activeVoiceAudio === audio) activeVoiceAudio = null;
       audio.removeEventListener("timeupdate", onTime);

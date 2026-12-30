@@ -142,6 +142,12 @@ jobs:
                   elif ch in ("=", ":", "#", "!"):
                       out.append("\\" + ch)
                       leading = False
+                  elif cp > 0xFFFF:
+                      u = cp - 0x10000
+                      hi = 0xD800 + (u >> 10)
+                      lo = 0xDC00 + (u & 0x3FF)
+                      out.append(f"\\u{hi:04x}\\u{lo:04x}")
+                      leading = False
                   elif cp < 0x20 or cp > 0x7E:
                       out.append(f"\\u{cp:04x}")
                       leading = False
@@ -201,5 +207,8 @@ jobs:
       - name: Generate latest.json and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NOTES: ${{ github.event.inputs.notes || format('Nexus {0} release.', github.ref_name) }}
-        run: node scripts/release.mjs --publish --notes "$NOTES"
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          NOTES="${INPUT_NOTES:-Nexus v${PKG_VER} release.}"
+          node scripts/release.mjs --publish --notes="$NOTES"

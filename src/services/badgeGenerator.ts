@@ -37,13 +37,26 @@ const AVATAR_PALETTES: Array<[string, string, string]> = [
   ["#23232e", "#121218", "#53536b"],
 ];
 
-function hashString(input: string): number {
+function hashString(input: string): string {
+  let h1 = 2166136261;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= code;
+    h2 = Math.imul(h2, 2246822507);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function hashIndex(input: string, mod: number): number {
   let h = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
     h ^= input.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return h >>> 0;
+  return (h >>> 0) % mod;
 }
 
 function sanitizeKey(raw: string): string {
@@ -202,17 +215,36 @@ export async function generateNotificationBadgeWithAvatar(opts: {
     return generateNotificationBadge(opts);
   }
 
-  const key = sanitizeKey(`v3_pfp_${opts.category}_${hashString(safeUrl).toString(16)}`);
+  const key = sanitizeKey(`v3_pfp_${opts.category}_${hashString(safeUrl)}`);
   const cached = badgeCache.get(key);
   if (cached) return { key, pngBase64: cached };
 
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("decode failed"));
+      const timer = window.setTimeout(() => {
+        el.onload = null;
+        el.onerror = null;
+        reject(new Error("decode timeout"));
+      }, 5000);
+      el.onload = () => {
+        window.clearTimeout(timer);
+        resolve(el);
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error("decode failed"));
+      };
       el.src = safeUrl;
     });
+    if (
+      img.naturalWidth <= 0 ||
+      img.naturalHeight <= 0 ||
+      img.naturalWidth > 4096 ||
+      img.naturalHeight > 4096
+    ) {
+      return generateNotificationBadge(opts);
+    }
     const canvas = document.createElement("canvas");
     canvas.width = BADGE_SIZE;
     canvas.height = BADGE_SIZE;
@@ -278,9 +310,9 @@ export function generateNotificationBadge(opts: {
   const labelSource = isGroup
     ? (opts.groupName || opts.senderName || "G").trim()
     : (opts.senderName || "N").replace(/^@+/, "").trim();
-  const initial = (labelSource.charAt(0) || "N").toUpperCase();
+  const initial = (Array.from(labelSource)[0] || "N").toUpperCase();
   const colorSeed = isGroup ? opts.groupName || labelSource : opts.senderName || labelSource;
-  const paletteIdx = hashString(colorSeed.toLowerCase() || "nexus") % AVATAR_PALETTES.length;
+  const paletteIdx = hashIndex(colorSeed.toLowerCase() || "nexus", AVATAR_PALETTES.length);
   const key = sanitizeKey(`v2_${opts.category}_${initial}_${paletteIdx}`);
 
   const cached = badgeCache.get(key);
